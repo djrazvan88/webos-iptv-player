@@ -533,7 +533,7 @@ export class TabBar {
     if (!this.el) return;
     morph(this.el, html`
       <div class="tab-bar-inner" data-nav-container>
-        <span class="tab-bar-title">${isFireTvNative() ? 'IPTV Player' : CONFIG.APP_NAME}<span class="tab-bar-credit">${CONFIG.APP_CREDIT}</span></span>
+        <span class="tab-bar-title">${isFireTvNative() ? 'IPTV Player' : CONFIG.APP_NAME}<span class="tab-bar-credit">${CONFIG.APP_CREDIT}</span><span class="tab-bar-version">v${CONFIG.VERSION}</span></span>
         ${this.sections.filter((s) => s.id !== 'search').map((s) => {
           const activeCls = s.id === this.active ? 'active' : '';
           return html`

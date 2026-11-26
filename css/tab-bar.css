@@ -233,3 +233,13 @@ html:not(.keyboard-nav) .search-icon:hover::after {
   letter-spacing: 0.02em;
   margin-top: 2px;
 }
+
+/* Versione installata, sotto la firma */
+.tab-bar-version {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+  opacity: 0.8;
+  margin-top: 1px;
+}

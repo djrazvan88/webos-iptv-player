@@ -55,6 +55,7 @@ describe('TabBar', () => {
     const title = document.querySelector('.tab-bar-title');
     expect(title?.firstChild?.textContent).toBe('webOS IPTV Player');
     expect(title?.querySelector('.tab-bar-credit')?.textContent).toBe('creato da Filip Razvan');
+    expect(title?.querySelector('.tab-bar-version')?.textContent).toBe('v0.0.0-test');
     expect(items()).toEqual(['Live', 'Guide', 'Movies', 'Series', 'Settings', 'Search']);
     expect(focusedLabel()).toBe(null); // shown but not focused → no ring
     expect(document.body.classList.contains('tabbar-docked')).toBe(true);
