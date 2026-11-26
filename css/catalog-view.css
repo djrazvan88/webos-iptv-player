@@ -28,11 +28,12 @@
 .catalog-loading,
 .catalog-empty { display: flex; align-items: center; justify-content: center; height: 100%; }
 
-.catalog-browse { position: relative; padding: 0; overflow: hidden; }
+/* The hero reaches up under the transparent tab bar (96px). */
+.catalog-browse { position: relative; padding: 0; overflow: visible; }
 
 .catalog-hero {
   position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
+  top: -96px; left: 0; right: 0; bottom: 0;
   background-size: cover;
   background-position: center 28%;
   background-color: var(--bg-primary);
@@ -76,10 +77,16 @@
 .catalog-rail { margin-bottom: 28px; }
 .catalog-rail-title { margin: 0 0 12px; font-size: 30px; font-weight: 600; color: var(--text-primary); }
 .catalog-rail-track { display: flex; gap: 20px; overflow-x: auto; padding: 12px 12px 20px; margin: 0 -12px; }
+/* Rails and the browse page scroll by focus and pointer edge scroll; a rail
+   bar would also shrink the fixed-height category rail and add a vertical
+   one, and the page bar would cut into the full-bleed hero. Chrome 121+
+   ignores the webkit rule once scrollbar-color or scrollbar-width applies;
+   Chromium 53 ignores scrollbar-width and keeps the webkit rule. */
+/* stylelint-disable-next-line plugin/no-unsupported-browser-features */
+.catalog-rails, .catalog-rail-track { scrollbar-width: none; }
+.catalog-rails::-webkit-scrollbar, .catalog-rail-track::-webkit-scrollbar { display: none; }
 .catalog-rails-body .catalog-rail-track { margin-left: -80px; padding-left: 80px; }
-/* The bar starts at the keyline the posters rest on, not the bleed edge. */
-.catalog-rails-body .catalog-rail-track::-webkit-scrollbar-track { margin-left: 80px; }
-.catalog-category-rail { height: 152px; display: block; overflow-anchor: none; }
+.catalog-category-rail { height: 152px; display: block; overflow-y: hidden; overflow-anchor: none; }
 .catalog-category-rail-spacer { position: relative; height: 120px; }
 .catalog-category-rail-cell {
   position: absolute;
@@ -89,7 +96,7 @@
 }
 
 .catalog-grid-title { margin: 0 0 24px; font-size: 44px; font-weight: 700; color: var(--text-primary); }
-.catalog-grid-count { margin-left: 20px; font-size: 26px; font-weight: 400; color: var(--text-secondary); }
+.catalog-grid-count { margin-left: 20px; font-size: 26px; font-weight: var(--font-weight-text); color: var(--text-secondary); }
 .catalog-sort {
   display: flex;
   flex-wrap: wrap;
@@ -118,13 +125,14 @@
 .catalog-sort-direction-icon svg { width: 100%; height: 100%; }
 .catalog-grid-track { position: relative; width: 100%; }
 .catalog-grid-cell { position: absolute; width: 220px; height: 371px; }
+.catalog-grid-captioned .catalog-grid-cell { height: 395px; }
 
 .catalog-tile { width: 220px; flex: 0 0 auto; cursor: pointer; }
 .catalog-tile-placeholder { cursor: default; }
 .catalog-poster-wrap {
   position: relative;
   width: 220px; height: 330px;
-  border-radius: 12px; overflow: hidden;
+  border-radius: calc(var(--radius) * 1.5); overflow: hidden;
   background: var(--catalog-surface);
 }
 .catalog-poster { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -133,6 +141,21 @@
   margin-top: 10px; font-size: 22px; color: var(--text-primary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* A Continue Watching series: two cards fan out to its right. The cards sit
+   on the tile, not the poster wrap, whose overflow would clip them. */
+.catalog-tile-stack { position: relative; z-index: 0; }
+.catalog-tile-stack::before,
+.catalog-tile-stack::after {
+  content: '';
+  position: absolute; left: 0; z-index: -1;
+  border-radius: calc(var(--radius) * 1.5);
+  background: var(--catalog-stack);
+}
+.catalog-tile-stack::before { top: 12px; width: 228px; height: 306px; opacity: var(--catalog-stack-near-opacity); }
+.catalog-tile-stack::after { top: 24px; width: 236px; height: 282px; opacity: var(--catalog-stack-far-opacity); }
+/* Room for the fanned cards beside the next tile's focus ring. */
+#view-series [data-rail-key="continue"] .catalog-rail-track { gap: 32px; }
+.catalog-tile-sub { font-size: 18px; line-height: 24px; color: var(--text-muted); }
 .catalog-tile.focused,
 .catalog-cat.focused {
   box-shadow: none;
@@ -155,7 +178,7 @@
 .catalog-cat {
   width: 300px; height: 120px; flex: 0 0 auto;
   display: flex; align-items: center; justify-content: center;
-  border-radius: 12px; background: var(--catalog-surface); border: 3px solid transparent;
+  border-radius: calc(var(--radius) * 1.5); background: var(--catalog-surface); border: 3px solid transparent;
   font-size: 26px; color: var(--text-primary); text-align: center; padding: 0 16px;
   box-sizing: border-box;
 }
@@ -165,29 +188,133 @@
   box-shadow: 0 0 0 6px rgb(var(--catalog-focus-rgb) / 0.25);
 }
 
-.movies-detail { display: flex; gap: 56px; }
-.detail-poster-wrap {
-  width: 360px; height: 540px; flex: 0 0 auto;
-  border-radius: 16px; overflow: hidden; background: var(--catalog-surface);
-}
 .detail-body { flex: 1 1 auto; max-width: 1280px; }
-.detail-title { margin: 0 0 12px; font-size: 56px; font-weight: 700; color: var(--text-primary); }
+.detail-title { margin: 0 0 16px; font-size: 64px; font-weight: 800; line-height: 1.05; color: var(--text-primary); }
+/* Clamp by lines, which scale with the text size, and end on an ellipsis: two
+   for the title, so a long name never pushes the low-anchored copy up under
+   the tab bar, and three for the plot. */
+.detail-title,
+.detail-plot {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.detail-title { -webkit-line-clamp: 2; }
+.detail-plot { -webkit-line-clamp: 3; }
 .detail-meta { font-size: 26px; color: var(--text-secondary); margin-bottom: 24px; }
-.detail-plot { max-width: 1000px; font-size: 28px; line-height: 1.5; color: var(--text-primary); margin: 0 0 24px; }
-.detail-cast { max-width: 1000px; font-size: 24px; color: var(--text-secondary); margin-bottom: 8px; }
+.detail-plot {
+  max-width: 1000px;
+  font-size: 28px; line-height: 1.5; color: var(--text-primary); margin: 0 0 24px;
+}
+.detail-cast {
+  max-width: 1000px; font-size: 22px; color: var(--text-secondary); margin-bottom: 8px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .detail-label { color: var(--text-primary); font-weight: 600; margin-right: 8px; }
+.detail-title-label { margin: -4px 0 20px; }
+.detail-title-label .program-translation-label.is-title { font-size: 22px; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
+.detail-actions + .detail-cast { margin-top: 32px; }
+
+/* A title's art layer fills the view and reaches up under the transparent
+   tab bar (96px): its backdrop, or without one the poster at the right.
+   The copy sits on the scrim; a movie anchors it low-left, and a series'
+   episodes scroll over the fixed art. */
+.detail-backdrop,
+.detail-backdrop-scrim {
+  position: absolute;
+  top: -96px; left: 0; right: 0; bottom: 0;
+}
+.detail-backdrop {
+  background-size: cover;
+  background-position: center top;
+  background-color: var(--bg-primary);
+}
+/* The scrim holds strong under the 1000px copy column (to ~58%) before fading. */
+.detail-backdrop-scrim {
+  background:
+    linear-gradient(90deg, rgb(var(--catalog-hero-scrim-rgb) / 0.95) 0%, rgb(var(--catalog-hero-scrim-rgb) / 0.9) 50%, rgb(var(--catalog-hero-scrim-rgb) / 0.8) 58%, transparent 86%),
+    linear-gradient(0deg, var(--bg-primary) 0%, transparent 45%);
+}
+.detail-poster-art {
+  position: absolute;
+  top: 40px; right: 80px;
+  width: 400px; height: 600px;
+  border-radius: calc(var(--radius) * 1.5); overflow: hidden;
+  background: var(--catalog-surface);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+.movies-detail { position: relative; padding: 0; overflow: visible; }
+.movies-detail .detail-body {
+  position: absolute;
+  left: 80px; bottom: 60px;
+  width: 1280px; max-width: none;
+}
+.series-detail { position: relative; padding-top: 280px; }
 .detail-btn {
   display: inline-flex; align-items: center; gap: 10px;
-  padding: 14px 20px; border-radius: 10px; border: 3px solid transparent;
+  padding: 14px 20px; border-radius: calc(var(--radius) * 1.25); border: 3px solid transparent;
   background: var(--catalog-control); color: var(--text-primary); font-size: 24px; font-weight: 600;
   white-space: nowrap; cursor: pointer;
 }
-.detail-btn-primary { background: var(--accent, #3ea6ff); color: #fff; }
+.detail-btn-primary { background: var(--accent-dim); color: #fff; }
 .detail-btn-danger { color: var(--danger); }
 .detail-btn.focused { border-color: var(--text-primary); }
 .detail-btn-icon { display: inline-flex; width: 28px; height: 28px; flex: 0 0 auto; }
 .detail-btn-icon svg { width: 100%; height: 100%; }
+.detail-btn-code { font-weight: var(--font-weight-text); }
+.detail-btn-primary { position: relative; overflow: hidden; }
+.detail-btn-progress {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 5px;
+  background: rgba(255, 255, 255, 0.3);
+}
+.detail-btn-progress > span { display: block; height: 100%; background: #fff; }
+
+/* Round secondary actions. The focused one's name slides out beside it and
+   pushes the rest along. The row takes the line's leftover width but never
+   less than its circles plus its longest name, so a row short of room for
+   the names wraps whole onto its own line instead of cutting them, and an
+   opening name never wraps it. The spacing is each button's own padding,
+   not a gap, so a pointer crossing the row always rests on a button and
+   never drops the open name. */
+.detail-icon-row {
+  flex: 1 1 0%; display: flex; align-items: center;
+  min-width: calc(74px * var(--icon-count, 1) - 12px + var(--name-width, 0px) + 22px);
+}
+/* Playback and title actions sit apart, without indenting a wrapped row. */
+.detail-actions > .detail-btn:last-of-type { margin-right: 12px; }
+.detail-icon-btn {
+  display: flex; align-items: center; flex: 0 1 auto; min-width: 74px; height: 62px; padding: 0 12px 0 0;
+  border: 0; background: none; color: var(--text-primary); cursor: pointer;
+}
+.detail-icon-btn:last-child { min-width: 62px; padding-right: 0; }
+button.detail-icon-btn.focused { box-shadow: none; }
+.detail-icon-btn.danger { color: var(--danger); }
+.detail-icon-circle {
+  display: flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 62px; height: 62px; box-sizing: border-box; border-radius: 50%;
+  border: 3px solid transparent; background: var(--catalog-control);
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+.detail-icon-circle svg { width: 28px; height: 28px; }
+/* On reads like an episode's watched mark: a white glyph on an accent circle. */
+.detail-icon-btn.on .detail-icon-circle { border-color: var(--accent); background: var(--accent-dim); color: #fff; }
+.detail-icon-btn.focused .detail-icon-circle {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px var(--focus-glow), 0 0 20px var(--focus-glow);
+}
+/* The ring's accent would vanish into an on circle's accent border. */
+.detail-icon-btn.on.focused .detail-icon-circle { border-color: var(--text-primary); }
+.detail-icon-label {
+  flex: 0 1 auto; min-width: 0; width: 0; overflow: hidden; white-space: nowrap;
+  opacity: 0; font-size: 24px; font-weight: 600;
+  transition: width 200ms ease-out, padding 200ms ease-out, opacity 200ms ease-out;
+}
+.detail-icon-row.names-instant .detail-icon-label { transition: none; }
+.detail-icon-btn.focused .detail-icon-label,
+.detail-icon-btn.name-held .detail-icon-label {
+  width: calc(var(--name-width, 600px) + 22px); padding: 0 8px 0 14px; opacity: 1; text-overflow: ellipsis;
+}
 .watchlist-glyph.set { fill: currentColor; }
 .watchlist-glyph.unset {
   fill: none;
@@ -196,31 +323,49 @@
   stroke-linejoin: round;
 }
 
-/* Series detail: a compact header (poster + season selector) over an episode list.
-   The whole page scrolls in .catalog-view (like the movie detail), so the header
-   scrolls away with the episodes; the virtualizer treats it as leading size. */
+/* Series detail: a header (copy + season selector) over an episode list. The
+   page scrolls in .catalog-view over the fixed art, so the header scrolls away
+   with the episodes; the virtualizer treats it as leading size. */
 .series-detail { display: block; }
-.series-detail-head { display: flex; gap: 56px; margin-bottom: 32px; }
-.series-detail-poster { width: 260px; height: 390px; }
+/* Tall enough to clear the poster card (40 + 600px) whether or not it shows,
+   so the episodes never move when it comes or goes. */
+.series-detail-head { display: flex; min-height: 352px; margin-bottom: 32px; }
 
 .series-seasons { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 24px; }
+/* Loading, failure, and no-episode notes take the season row's slot. */
+.series-detail-head .catalog-hint { margin-top: 24px; font-size: 26px; }
+.series-episodes .catalog-hint { font-size: 26px; }
 .series-season-btn {
-  padding: 12px 28px; border-radius: 10px; border: 3px solid transparent;
+  padding: 12px 28px; border-radius: calc(var(--radius) * 1.25); border: 3px solid transparent;
   background: var(--catalog-control); color: var(--text-primary); font-size: 26px; font-weight: 600; cursor: pointer;
 }
-.series-season-btn.active { background: var(--accent, #3ea6ff); color: #fff; }
-.series-season-btn.focused { border-color: var(--text-primary); }
+.series-season-btn.active { border-color: var(--accent); background: var(--accent-dim); color: #fff; }
+/* Beat the global accent ring, which would match the selected season's border. */
+.series-season-btn.focused { border-color: var(--text-primary) !important; }
 
 .series-episodes { position: relative; overflow-anchor: none; }
 .series-episodes-spacer { position: relative; width: 100%; }
-.series-episode-cell { position: absolute; left: 0; right: 0; }
+.series-episode-cell { position: absolute; left: 0; right: 0; display: flex; align-items: stretch; gap: 16px; }
+.series-episode-cell .episode-row { flex: 1 1 auto; min-width: 0; }
+.episode-mark {
+  flex: 0 0 auto; width: 88px; padding: 0; border-radius: calc(var(--radius) * 1.5); border: 3px solid transparent;
+  background: var(--catalog-surface); color: var(--text-secondary); cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+}
+.episode-mark svg { width: 36px; height: 36px; }
+/* Watched reads like a title's watched badge: a white check on an accent circle. */
+.episode-mark.watched svg {
+  box-sizing: border-box; width: 44px; height: 44px; padding: 9px;
+  border-radius: 50%; background: var(--accent-dim); color: #fff;
+}
+.episode-mark.focused { border-color: var(--focus-ring); }
 .episode-row {
   box-sizing: border-box;
   display: flex; gap: 20px; align-items: flex-start;
-  padding: 20px 24px; border-radius: 12px; background: var(--catalog-surface);
+  padding: 20px 24px; border-radius: calc(var(--radius) * 1.5); background: var(--catalog-surface);
   border: 3px solid transparent; cursor: pointer;
 }
-.episode-row.focused { border-color: var(--accent, #3ea6ff); }
+.episode-row.focused { border-color: var(--focus-ring); }
 .episode-badge { display: inline-flex; width: 32px; height: 32px; flex: 0 0 auto; color: var(--text-secondary); margin-top: 4px; }
 .episode-badge svg { width: 100%; height: 100%; }
 .episode-body { flex: 1 1 auto; min-width: 0; }
@@ -229,7 +374,7 @@
 .episode-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .episode-resume {
   font-size: 20px; font-weight: 600; color: #fff;
-  background: var(--accent, #3ea6ff); border-radius: 6px; padding: 2px 12px;
+  background: var(--accent-dim); border-radius: calc(var(--radius) * 0.75); padding: 2px 12px;
 }
 .episode-meta { font-size: 22px; color: var(--text-secondary); margin-top: 6px; }
 .episode-plot {
@@ -288,18 +433,6 @@
   background: var(--bg-tertiary);
 }
 .catalog-progress-fill { height: 100%; background: var(--accent); }
-.catalog-next-badge {
-  position: absolute;
-  bottom: 10px;
-  left: 10px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  background: var(--accent);
-  color: #fff;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1.2;
-}
 .catalog-remove-mark {
   position: absolute;
   top: 10px;
@@ -322,3 +455,55 @@
 .catalog-remove-mark.focused path { stroke: #fff; }
 .catalog-poster-wrap .lock-badge ~ .catalog-remove-mark { right: 58px; }
 .catalog-remove-mark svg { width: 100%; height: 100%; }
+
+/* Watched and hidden marks. A watched title carries a solid check badge
+   opposite the lock badge; a watched episode a muted pill. */
+.catalog-watched-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 40px;
+  height: 40px;
+  padding: 8px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: var(--accent-dim);
+  color: #fff;
+}
+.catalog-watched-badge svg { display: block; width: 100%; height: 100%; }
+.episode-watched {
+  font-size: 20px; font-weight: 600; color: var(--text-secondary);
+  background: var(--catalog-control); border-radius: calc(var(--radius) * 0.75); padding: 2px 12px;
+}
+
+/* Category grid filters share the sort row. Each label wraps with its control,
+   and a long genre stays one line: the genre menu scrolls on its own, so
+   revealing an option never scrolls the grid under it. */
+.catalog-filter-group { display: flex; align-items: center; gap: 16px; }
+.catalog-sort .catalog-filter-genre .dropdown { max-width: 360px; }
+.catalog-sort .catalog-filter-genre .dropdown-current {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.catalog-sort .catalog-filter-genre .dropdown-menu { max-height: 560px; }
+.catalog-filter-search { position: relative; display: block; width: calc(400px * var(--font-scale)); }
+.catalog-filter-icon {
+  position: absolute;
+  top: 50%;
+  left: 16px;
+  width: calc(24px * var(--font-scale));
+  height: calc(24px * var(--font-scale));
+  margin-top: calc(-12px * var(--font-scale));
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.catalog-filter-icon svg { display: block; width: 100%; height: 100%; }
+/* The same 22px type and padding as the dropdown triggers, so the row's heights match. */
+.catalog-filter-input.settings-input {
+  box-sizing: border-box;
+  padding-left: calc(28px + 24px * var(--font-scale));
+  font-size: 22px;
+  line-height: 1.4;
+}

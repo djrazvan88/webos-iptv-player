@@ -48,8 +48,8 @@
   bottom: 20px;
   left: 40px;
   right: 40px;
-  background: rgba(30, 30, 50, 0.75);
-  border-radius: 12px;
+  background: var(--overlay-bg);
+  border-radius: calc(var(--radius) * 1.5);
   padding: 16px 32px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(16px);
@@ -77,6 +77,16 @@
   color: var(--text-primary);
 }
 
+/* A custom theme can turn the glass blur off (theme-service sets the attribute). */
+[data-overlay-blur="off"] .player-osd,
+[data-overlay-blur="off"] .player-sidebar,
+[data-overlay-blur="off"] .player-menu,
+[data-overlay-blur="off"] .subs-overlay,
+[data-overlay-blur="off"] .subs-offset-card,
+[data-overlay-blur="off"] .number-entry {
+  backdrop-filter: none;
+}
+
 /* Frosted — opaque light glass. Cohesive with light themes; over dark video it
    reads as a bright card. */
 [data-overlay="frosted"] .player-osd,
@@ -86,7 +96,7 @@
 [data-overlay="frosted"] .subs-offset-card,
 [data-overlay="frosted"] .number-entry,
 [data-overlay="frosted"] .live-preview-message {
-  background: rgba(244, 246, 249, 0.85);
+  background: var(--overlay-frosted-bg);
   border-color: rgba(0, 0, 0, 0.1);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
   --text-primary: #1f2430;
@@ -119,7 +129,7 @@
   width: 48px;
   height: 48px;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
 }
 
 .osd-channel-name {
@@ -139,7 +149,7 @@
   font-size: 18px;
   font-weight: 700;
   padding: 2px 10px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   color: #fff;
   letter-spacing: 0.5px;
 }
@@ -154,7 +164,7 @@
   font-size: 18px;
   font-weight: 600;
   padding: 2px 10px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   background: var(--overlay-chip);
   color: var(--text-primary);
 }
@@ -187,7 +197,7 @@
   width: 120px;
   height: 80px;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   flex-shrink: 0;
 }
 
@@ -197,9 +207,20 @@
 }
 
 .osd-programme-title {
+  display: flex;
+  align-items: center;
   font-size: 30px;
   font-weight: 500;
   margin-bottom: 2px;
+}
+
+/* The title gives way to the translate hint at the row's end, never the hint to it. */
+.osd-programme-title-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .osd-programme-time {
@@ -213,6 +234,31 @@
 .osd-remaining {
   color: var(--text-muted);
   font-size: 22px;
+}
+
+.osd-translate {
+  flex: none;
+  margin-left: auto;
+  padding-left: 24px;
+}
+
+/* The button's padding and border overhang the title line, so the row keeps its height. */
+.osd-programme-title .osd-translate {
+  margin-top: -8px;
+  margin-bottom: -8px;
+}
+
+.osd-programme-title .program-translation-label {
+  margin-left: 16px;
+}
+
+.osd-translate .edit-hint {
+  font-size: 20px;
+}
+
+.osd-translate .edit-action:hover {
+  color: var(--text-primary);
+  background: var(--overlay-chip);
 }
 
 .osd-progress-row {
@@ -256,6 +302,7 @@
   padding: 15px 0;
   background-clip: content-box;
   overflow: visible;
+  position: relative;
 }
 
 .osd-progress[data-seekbar] .osd-progress-bar {
@@ -277,6 +324,89 @@
   box-shadow: 0 0 8px var(--accent-glow);
 }
 
+/* Seek preview: a hollow knob at the pending target (held Left/Right or the
+   pointer over the bar) and a bubble above it with the server's preview frame,
+   the target time, and the jump size. */
+.osd-scrub-host {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.osd-scrub {
+  position: absolute;
+  top: 50%;
+  width: 0;
+  height: 0;
+}
+
+.osd-scrub::before {
+  content: '';
+  position: absolute;
+  left: -11px;
+  top: -11px;
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border: 4px solid var(--accent);
+  border-radius: 50%;
+  background: var(--bg-secondary);
+}
+
+.osd-scrub-bubble {
+  position: absolute;
+  left: 0;
+  bottom: 26px;
+  padding: 8px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.25);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  white-space: nowrap;
+}
+
+.osd-scrub-thumb {
+  position: relative;
+  overflow: hidden;
+  margin-bottom: 8px;
+  border-radius: calc(var(--radius) * 0.75);
+  background: #000;
+}
+
+.osd-scrub-image {
+  position: absolute;
+  max-width: none;
+}
+
+.osd-scrub-image--fit {
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.osd-scrub-label {
+  padding: 0 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.osd-scrub-time {
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.osd-scrub-delta {
+  margin-left: 12px;
+  font-size: 22px;
+  color: var(--text-secondary);
+}
+
 /* Live DVR (timeshift) row: play/pause + "behind live" offset + Go-to-Live. The
    play/pause button (.osd-dvr-btn) is also used in the catch-up progress row. */
 .osd-dvr-btn {
@@ -296,6 +426,13 @@
   width: 28px;
   height: 28px;
   display: block;
+}
+
+/* Episode skips flank play/pause; at either end of the series one stays,
+   disabled, so play/pause doesn't move. */
+.osd-episode-btn:disabled {
+  cursor: default;
+  opacity: 0.38;
 }
 
 /* Resync A/V button — reuses the play/pause icon-button sizing. */
@@ -395,16 +532,56 @@
 }
 
 .osd-next-episode {
-  padding: 8px 0;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+/* The episode still, as tall as the text beside it; without one the text
+   starts at the panel's edge. */
+.osd-next-episode .osd-next-episode-thumb {
+  width: 384px;
+  height: 216px;
+  border-radius: var(--radius);
+  background: var(--overlay-chip);
+}
+
+.osd-next-episode .osd-next-episode-thumb.is-poster {
+  width: 144px;
+}
+
+.osd-next-episode-body {
+  flex: 1;
+  min-width: 0;
 }
 
 .osd-next-episode-label {
-  margin-bottom: 4px;
-  color: var(--accent);
+  color: var(--text-secondary);
   font-size: 20px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 2px;
   text-transform: uppercase;
+}
+
+.osd-next-episode-title,
+.osd-vod-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.osd-next-episode-title {
+  margin-top: 4px;
+}
+
+/* An episode's "S1 E2 · Title" under its series name, playing or up next. */
+.osd-vod-detail {
+  color: var(--text-secondary);
+  font-size: 28px;
+}
+
+.osd-channel + .osd-vod-detail {
+  margin: -6px 0 10px;
 }
 
 .osd-next-episode-time {
@@ -415,23 +592,39 @@
 
 .osd-next-episode-actions {
   display: flex;
-  gap: 16px;
+  gap: 12px;
   margin-top: 16px;
 }
 
 .osd-next-episode-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 10px 20px;
   border: 1px solid var(--overlay-chip);
-  border-radius: 6px;
+  border-radius: var(--radius);
   background: var(--overlay-chip);
   color: var(--text-primary);
+  font-family: inherit;
   font-size: 22px;
+  font-weight: 600;
   cursor: pointer;
+}
+
+.osd-next-episode-icon {
+  display: inline-flex;
+  width: calc(22px * var(--font-scale));
+  height: calc(22px * var(--font-scale));
+}
+
+.osd-next-episode-icon svg {
+  width: 100%;
+  height: 100%;
 }
 
 .osd-next-episode-actions button:first-child {
   border-color: var(--accent);
-  background: var(--accent);
+  background: var(--accent-dim);
   color: #fff;
 }
 
@@ -612,7 +805,7 @@
 }
 
 .player-sidebar .sidebar-group-item.active.focused {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   background: rgb(var(--accent-rgb) / 0.2);
 }
 
@@ -634,6 +827,13 @@
   object-fit: contain;
 }
 
+.player-sidebar .sidebar-group-icon .group-fallback-icon {
+  width: 1.25em;
+  height: 1.25em;
+  display: block;
+  transform: translate(-0.09em, -0.07em);
+}
+
 .player-sidebar .sidebar-group-name {
   flex: 1;
   min-width: 0;
@@ -649,7 +849,7 @@
   padding: 2px 6px;
   color: var(--text-secondary);
   background: var(--overlay-chip);
-  border-radius: 10px;
+  border-radius: calc(var(--radius) * 1.25);
   font-size: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -675,7 +875,7 @@
 
 .player-sidebar .sidebar-search-input.focused,
 .player-sidebar .sidebar-search-input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   background: rgba(255, 255, 255, 0.1);
 }
 
@@ -712,9 +912,9 @@
 
 .player-sidebar .sidebar-tab.focused {
   color: var(--accent);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--focus-ring);
   background: rgb(var(--accent-rgb) / 0.16);
-  box-shadow: inset 0 0 0 2px var(--accent);
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
 }
 
 .player-sidebar .sidebar-channel-list {
@@ -761,7 +961,7 @@
 
 .player-sidebar .sidebar-ch-item.playing.focused {
   background: rgb(var(--accent-rgb) / 0.2);
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .player-sidebar .sidebar-ch-item .ch-num {
@@ -785,13 +985,13 @@
   width: 40px;
   height: 40px;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
 }
 
 .player-sidebar .sidebar-ch-item .ch-logo-placeholder {
   width: 40px;
   height: 40px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   background: var(--bg-tertiary);
   display: flex;
   align-items: center;
@@ -883,6 +1083,7 @@
 .player-menu .menu-header h2 {
   font-size: 28px;
   color: var(--accent);
+  overflow-wrap: break-word; /* a long one-word title (de at text size 150) stays inside the panel */
 }
 
 .player-menu .menu-header .menu-subtitle {
@@ -952,12 +1153,16 @@
 .menu-icon.subtitle { color: #1abc9c; }
 .menu-icon.speed { color: #f5b041; }
 .menu-icon.sleep { color: #8fa8ff; }
+.menu-icon.aspect { color: #f06292; }
+.menu-icon.quality { color: #5dade2; }
 .menu-icon svg { display: block; width: 22px; height: 22px; }
 /* Deeper shades for the light Frosted panel; the row label carries the meaning. */
 [data-overlay="frosted"] .menu-icon.audio { color: #8e44ad; }
 [data-overlay="frosted"] .menu-icon.subtitle { color: #00897b; }
 [data-overlay="frosted"] .menu-icon.speed { color: #d35400; }
 [data-overlay="frosted"] .menu-icon.sleep { color: #3f51b5; }
+[data-overlay="frosted"] .menu-icon.aspect { color: #c2185b; }
+[data-overlay="frosted"] .menu-icon.quality { color: #1f6fa8; }
 
 /* Current audio track shown on the "Audio Track" row */
 .player-menu .menu-item-value {
@@ -981,6 +1186,17 @@
   font-weight: 700;
 }
 
+/* An action that is never checked marks itself with the AI icon in the check column. */
+.player-menu .menu-check.menu-check-ai {
+  color: inherit;
+}
+
+.player-menu .menu-check-ai .ai-icon {
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: 0;
+}
+
 .player-menu .menu-check.menu-back {
   color: var(--text-primary);
   font-size: 26px;
@@ -993,6 +1209,24 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* An AI translation: the name truncates; its "· AI · EN" note never does. */
+.player-menu .menu-track-label.menu-track-ai {
+  display: flex;
+  align-items: baseline;
+}
+
+.player-menu .menu-track-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.player-menu .menu-track-note {
+  flex: none;
+  margin-left: 0.25em;
 }
 
 .player-menu .menu-item.unavailable {
@@ -1013,7 +1247,7 @@
   width: 1100px;
   max-height: 600px;
   background: rgba(30, 30, 50, 0.95);
-  border-radius: 12px;
+  border-radius: calc(var(--radius) * 1.5);
   padding: 24px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(16px);
@@ -1041,12 +1275,12 @@
   color: var(--text-primary);
   background: var(--bg-tertiary);
   border: 2px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius);
   outline: none;
 }
 
 .subs-search-input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .subs-list {
@@ -1062,7 +1296,7 @@
   padding: 12px 16px;
   font-size: 22px;
   color: var(--text-secondary);
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   margin-bottom: 4px;
   cursor: pointer;
 }
@@ -1124,8 +1358,8 @@
   pointer-events: auto;
   min-width: 360px;
   padding: 32px 40px;
-  border-radius: 12px;
-  background: rgba(30, 30, 50, 0.75);
+  border-radius: calc(var(--radius) * 1.5);
+  background: var(--overlay-bg);
   backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: var(--text-primary);
@@ -1165,6 +1399,6 @@
 .subs-offset-reset.focused,
 .subs-offset-reset:hover {
   background: var(--accent-dim);
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   color: #fff;
 }

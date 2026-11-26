@@ -23,6 +23,13 @@ export const CONFIG = {
   DEFAULT_PLAYLIST_REFRESH_INTERVAL_MS: 6 * 60 * 60 * 1000,
   WORKER_IDLE_TERMINATION_MS: 1000,
   PLAYLIST_CACHE_WRITE_DELAY_MS: 1200,
+  // Channels still arriving re-render the list at most this often; each
+  // render competes with the arriving batches for the main thread.
+  PLAYLIST_ARRIVAL_RENDER_MS: 1000,
+  // The load progress text and bar update at most this often.
+  PLAYLIST_PROGRESS_UPDATE_MS: 250,
+  // Without a known size, the load bar covers 63% of the way per this many bytes.
+  PLAYLIST_PROGRESS_SCALE_BYTES: 32 * 1024 * 1024,
   DEFAULT_EPG_REFRESH_INTERVAL_MS: 6 * 60 * 60 * 1000,
   REMINDER_SCAN_INTERVAL: 30 * 1000,
   CHANNEL_SCROLLBAR_HIDE_MS: 900,
@@ -33,12 +40,21 @@ export const CONFIG = {
     // Longer than a native smooth reveal takes to bring its row in on a TV.
     REVEAL_SETTLE_MS: 800,
     EDGE_SCROLL_DWELL_MS: 400,
+    // A round detail action's name stays open this long after the pointer
+    // slips off it onto nothing, so a wobbling hand doesn't make it collapse.
+    ICON_NAME_HOLD_MS: 400,
+    // How long a round detail action's name takes to slide open (CSS matches).
+    ICON_NAME_SLIDE_MS: 200,
     EDGE_SCROLL_ZONE_PX: 64,
     // Edge scroll starts slow for precise stops and eases up to the top
     // speed over the ramp while the pointer stays on the same edge.
     EDGE_SCROLL_MIN_SPEED_PX_PER_SECOND: 600,
     EDGE_SCROLL_MAX_SPEED_PX_PER_SECOND: 2400,
     EDGE_SCROLL_RAMP_MS: 2500,
+    // The Guide's timeline edge-scrolls in steps, a row or a half hour,
+    // slow enough to stop on the one wanted, on the same ramp.
+    TIMELINE_EDGE_MIN_STEPS_PER_SECOND: 2,
+    TIMELINE_EDGE_MAX_STEPS_PER_SECOND: 8,
     // A track that reached its end under a resting pointer may still grow,
     // such as search results loading more: watch it this long to resume.
     EDGE_SCROLL_PARK_MS: 3000,
@@ -52,10 +68,35 @@ export const CONFIG = {
     DEFAULT_PLAYER_OSD_TIMEOUT_MS: 5000,
     BUFFER_LENGTH: 30,
     MANIFEST_TIMEOUT: 5000,
+    // Streams remembered per session as offering no variant choice, so a
+    // Video quality skips their master read.
+    NO_CHOICE_MEMORY: 500,
     MANIFEST_MAX_BYTES: 256 * 1024,
     // Long live SegmentTimelines need a larger budget so the parser receives
     // complete MPD XML.
     MPD_MAX_BYTES: 1024 * 1024,
+    // A master or MPD the page was refused is read again through the bundled
+    // service, which may still be starting. DASH, and HLS whose Video quality
+    // needs the variants, hold the Luna load for it, so their budget is shorter.
+    MANIFEST_SERVICE_GRACE_MS: 3000,
+    DASH_MANIFEST_SERVICE_TIMEOUT: 2500,
+    DASH_MANIFEST_SERVICE_GRACE_MS: 500,
+    // Opening a loopback proxy session; the first open may cold-start the service.
+    PROXY_OPEN_TIMEOUT: 5000,
+    PROXY_FIRST_OPEN_TIMEOUT: 8000,
+    // Longer than the service's own 5 s settingsservice wait, so its answer wins.
+    ASPECT_RATIO_TIMEOUT: 7000,
+    // Per load: retries of a videooutput write that found no connected media
+    // or failed.
+    ASPECT_RATIO_RETRY_MS: 1000,
+    ASPECT_RATIO_RETRIES: 3,
+    // Under the service's 2-minute idle expiry, so a paused player keeps its session.
+    PROXY_TOUCH_INTERVAL: 45000,
+    // A channel with HTTP headers starts no further step after this long, so
+    // a dead stream does not wait out every step's deadline.
+    HEADER_CHAIN_CAP_MS: 25000,
+    // Desktop preview: the standalone service's proxy port (IPTV_PROXY_PORT).
+    DEV_PROXY_PORT: 47390,
     // mediaOption selects the native MPEG-DASH transport deterministically;
     // bare delegates selection to URI typefinding for provider compatibility.
     DASH_SOURCE: 'mediaOption' as 'mediaOption' | 'bare',
@@ -64,7 +105,23 @@ export const CONFIG = {
     // full-width number does not feel stalled once it can no longer grow.
     DEFAULT_NUMBER_ENTRY_OSD_TIMEOUT_MS: 1200,
     CHANNEL_NUMBER_MAX_DIGITS: 4,  // fallback cap until the channel count is known
-    SEEK_STEP: 30,              // seconds per Left/Right press while seeking catch-up or live DVR
+    // Seconds per consecutive Left/Right press while seeking VOD, catch-up, or
+    // live DVR; the step grows the longer the user keeps pressing one way.
+    SEEK_STEPS: [10, 30, 60, 120, 300] as readonly number[], // seconds; one tier per SEEK_STEP_HOLD held
+    SEEK_STEP_HOLD: 500, // ms of one direction held before the step grows a tier
+    SEEK_MAX_STEP_FRACTION: 0.05, // a step never exceeds this share of the seekable span
+    SEEK_COMMIT_DELAY: 800, // ms after the last press before the accumulated seek is applied
+    // Keys stop a seek target short of the end, so a held Right never
+    // finishes a movie or drops a catch-up back to live.
+    SEEK_END_PAD: 2, // seconds
+    // A playlist channel naming a movie file seeks only below this length;
+    // a longer one is a live stream reporting a placeholder duration.
+    MOVIE_FILE_MAX_DURATION: 24 * 60 * 60, // seconds
+    MOVIE_FILE_RESUME_MAX_ITEMS: 50,       // resume points kept for playlist movie files
+    SEEK_PREVIEW_WIDTH: 320,    // px; the seek-bar preview frame (and the thumbnail size we ask servers for)
+    SEEK_PREVIEW_DEBOUNCE: 150, // ms between preview image requests while the target moves
+    SEEK_PREVIEW_FETCH_TIMEOUT: 8000, // ms for a thumbnail manifest or sidecar
+    SUBTITLE_FETCH_TIMEOUT: 10000, // ms for one self-rendered subtitle playlist or segment
     HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before giving up → next channel
     STALL_POLL_MS: 2000,        // native stall watchdog: currentTime poll interval
     STALL_FREEZE_TICKS: 5,      // ~10s frozen before the first in-place reload
@@ -91,6 +148,25 @@ export const CONFIG = {
     SUBTITLE_OFFSET_MAX: 60,    // max |offset| the adjuster allows (seconds)
     SUBTITLE_SEARCH_TIMEOUT: 8000, // ms one online provider may take before the merged search gives up on it
     UP_NEXT_COUNTDOWN: 10,      // seconds before the queued episode/movie starts automatically
+    EPISODE_SKIP_SETTLE_MS: 600, // CH presses within this land on one episode before its stream starts
+    LUNA_MEDIA_PLACEHOLDER: 'resources/black.mp4',
+    LUNA_MEDIA_WINDOW_TIMEOUT_MS: 3000, // placeholder clip load + getForegroundAppInfo budget
+    LUNA_MEDIA_WINDOW_POLL_MS: 100,     // video.mediaId / window ID poll cadence
+    // Window lookup, load, and the first playing must finish within this, below
+    // STARTUP_TIMEOUT so the fallback <video> still gets its own chance.
+    LUNA_MEDIA_DEADLINE_MS: 12000,
+    LUNA_MEDIA_CALL_TIMEOUT_MS: 5000,   // one unanswered Luna call counts as failed
+    LUNA_MEDIA_FORCE_PLAY_MS: 2500,     // no loadCompleted after subscribe: send play anyway
+    LUNA_MEDIA_METADATA_WAIT_MS: 2000,  // hold loadedmetadata for sourceInfo's duration
+    LUNA_MEDIA_SEEK_TIMEOUT_MS: 5000,   // no seekDone within this ends the seek anyway
+    LUNA_MEDIA_PLACEHOLDER_QUIET_MS: 2000, // placeholder events stay hidden this long after restore
+    LUNA_MEDIA_TRANSIENT_FAILURES: 2,   // transient fallbacks before a channel stays off Luna
+    LUNA_MEDIA_NO_WINDOW_LIMIT: 3,      // no_window fallbacks (any channel) before Luna is off for the session
+    LUNA_MEDIA_CLOCK_STEP_MS: 1500,     // the playback clock runs on at most this far past a UMS position
+    LUNA_MEDIA_AUDIO_EVENT_MS: 1000,    // a successful selectTrack without trackSelected counts after this
+    LUNA_MEDIA_FROZEN_MS: 4000,         // playing time this long unchanged reports a stall to the watchdog
+    LUNA_MEDIA_DISPLAY_WIDTH: 1920,     // setDisplayWindow's app coordinate space
+    PLAYREADY_UNLOAD_WAIT_MS: 2000,     // a DRM load waits this long for an earlier client's unload
   },
 
   EPG: {
@@ -104,6 +180,14 @@ export const CONFIG = {
     MAX_RETAINED_PROGRAMMES: 120_000,
     // Visibility and mapping edits arrive one per keypress; coalesce them.
     CHANNEL_CHANGE_RELOAD_DELAY: 2000,
+    // AI program genres stopped by a channel or lock edit start over once edits pause this long.
+    GENRE_RESTART_DELAY_MS: 5000,
+    // Longest stretch of reading the cached guide before input gets a turn.
+    CACHE_DECODE_SLICE_MS: 16,
+    // A guide whose feed ended early is fetched again no sooner than this,
+    // unless forced: a feed that always ends early would otherwise reload on
+    // every Guide visit.
+    INCOMPLETE_RETRY_MS: 30 * 60 * 1000,
   },
 
   // Xtream Movies/Series catalog + resume tuning.
@@ -113,8 +197,22 @@ export const CONFIG = {
     CATALOG_LOAD_BUDGET_MS: 60 * 1000,
     CATALOG_LOAD_CONCURRENCY: 2,
     ACCOUNT_MAX_BYTES: 1024 * 1024,      // account/server metadata response budget
+    // How long a playlist load, once its headers arrive, still waits for the panel
+    // clock before stamping catch-up without it.
+    CATCHUP_CLOCK_WAIT_MS: 5000,
     CATEGORY_MAX_BYTES: 2 * 1024 * 1024, // category-list response budget
     CATALOG_MAX_BYTES: 32 * 1024 * 1024, // full or per-category stream-list budget
+    // One streamed request for a whole catalog; the worker keeps only parsed items.
+    WHOLE_CATALOG_MAX_BYTES: 256 * 1024 * 1024,
+    WHOLE_CATALOG_TIMEOUT_MS: 5 * 60 * 1000,
+    WHOLE_CATALOG_HEADERS_TIMEOUT_MS: 2 * 60 * 1000,
+    // After a failure that may clear up, or with stale categories, try the
+    // whole request again this much later rather than every launch or never.
+    WHOLE_CATALOG_RETRY_MS: 30 * 60 * 1000,
+    // The worker's cache write of a whole catalog; a slow TV needs tens of seconds.
+    HELD_WRITE_TIMEOUT_MS: 2 * 60 * 1000,
+    // How long the worker keeps a list it sent, waiting for the page to cache it.
+    HELD_LIST_MS: 2 * 60 * 1000,
     DETAIL_MAX_BYTES: 8 * 1024 * 1024,   // VOD/series detail and episode response budget
     BACKGROUND_REFRESH_CONCURRENCY: 2,   // stale catalog lists re-fetched at once; the rest queue
     RAIL_CATEGORIES: 6,                  // categories preloaded as rails in the browse view
@@ -143,6 +241,8 @@ export const CONFIG = {
   SEARCH: {
     // Budget for the worker's IndexedDB reads before the page posts the index instead.
     CACHE_READ_TIMEOUT_MS: 1200,
+    // A whole catalog record read off the UI thread, while other results already show.
+    CATALOG_READ_TIMEOUT_MS: 60_000,
     // Documents per index message when the page posts a source itself, one per frame.
     INDEX_CHUNK_SIZE: 2000,
     // Largest share of the free cache room one stored index may take.
@@ -156,10 +256,20 @@ export const CONFIG = {
     PREWARM_READ_TIMEOUT_MS: 10_000,
     // Latest the background index build waits for an idle period.
     PREWARM_IDLE_TIMEOUT_MS: 5000,
-    INITIAL_RESULTS: 200,       // first ranked results published per group
-    EXPANSION_FACTOR: 5,        // grow retained results near a virtual window boundary
-    RESULT_CAP: 50_000,         // final per-group cap after progressive expansion
+    RESULTS: 100,               // ranked results shown per group
+    // Fuzzy matches join a group's ranking while it has fewer direct matches.
+    FUZZY_FILL: 200,
+    DELIVERED_KEEP: 2_000,      // record items kept per group before a new epoch
     HISTORY_MAX_ENTRIES: 10,    // recent searches kept
+    // AI query expansion waits for typing to pause this long.
+    EXPANSION_DELAY_MS: 700,
+    EXPANSION_MAX: 6,           // AI alternatives kept per query
+  },
+
+  NETWORK: {
+    // A download times out when it makes no progress for its own timeout; this
+    // only bounds one that keeps trickling in.
+    DOWNLOAD_CAP_MS: 15 * 60 * 1000,
   },
 
   CHANNEL_HEALTH: {

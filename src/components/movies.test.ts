@@ -1,17 +1,30 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Action, PlaylistEntry, ResumeEntry, VodItem, WatchlistEntry, WatchlistKind } from '../types';
 import type { CatalogSortPreference } from '../utils/catalog-sort';
 
 const { catalogMock, storageMock, watchlistState, toastMock } = vi.hoisted(() => {
-  const watchlistState = { entries: [] as WatchlistEntry[] };
+  const watchlistState = {
+    entries: [] as WatchlistEntry[],
+    marks: {} as Record<string, { watched?: boolean; hidden?: boolean }>,
+  };
   return {
     catalogMock: { loadVodCategories: vi.fn(), loadVodStreams: vi.fn(), loadVodInfo: vi.fn() },
     watchlistState,
     storageMock: {
+      getLlmConfig: vi.fn(() => ({ baseUrl: 'http://host/v1', model: 'm1' })),
       getCatalogSort: vi.fn((): CatalogSortPreference => ({ by: 'default', direction: 'asc' })),
       setCatalogSort: vi.fn((_kind: 'vod' | 'series', _sort: CatalogSortPreference) => true),
       getResumeList: vi.fn(() => [] as unknown[]),
+      catalogMarkIds: vi.fn((_accountId: string, kind: string, flag: 'watched' | 'hidden') =>
+        new Set(Object.keys(watchlistState.marks)
+          .filter(key => key.split('|')[0] === kind && watchlistState.marks[key][flag])
+          .map(key => key.split('|')[1]))),
+      setCatalogMark: vi.fn((_accountId: string, kind: string, itemId: string,
+        flags: { watched?: boolean; hidden?: boolean }) => {
+        watchlistState.marks[`${kind}|${itemId}`] = { ...watchlistState.marks[`${kind}|${itemId}`], ...flags };
+      }),
+      isWatched: vi.fn(() => false),
       getResume: vi.fn((): ResumeEntry | null => null),
       clearResume: vi.fn(),
       getWatchlist: vi.fn(() => watchlistState.entries),
@@ -33,6 +46,15 @@ const { catalogMock, storageMock, watchlistState, toastMock } = vi.hoisted(() =>
     toastMock: { showToast: vi.fn() },
   };
 });
+const { llmMock } = vi.hoisted(() => ({
+  llmMock: { isReady: vi.fn(() => false), translateVod: vi.fn() },
+}));
+vi.mock('../services/llm/llm-service', () => ({ LlmService: { isReady: llmMock.isReady } }));
+// Each item of a batch answered as the tests set the one-item answer.
+vi.mock('../services/vod-translation', () => ({
+  translateVods: (items: unknown[], target: string, signal: AbortSignal) => Promise.all(items.map(item =>
+    Promise.resolve(llmMock.translateVod(item, target, signal)).then((text: unknown) => ({ text }), (error: unknown) => ({ error })))),
+}));
 vi.mock('../services/xtream-catalog', () => catalogMock);
 vi.mock('../services/storage-service', () => ({ StorageService: storageMock }));
 vi.mock('./toast', () => ({ showToast: toastMock.showToast }));
@@ -42,6 +64,8 @@ import { Focus, Tier } from '../navigation/focus-scope';
 import { FocusRing } from '../navigation/focus-ring';
 import { VirtualGrid } from '../utils/virtual-grid';
 import { ParentalControlService } from '../services/parental-control';
+import { ProgramTranslation, resetProgramTranslationForTests, TRANSLATION_DWELL_MS } from './program-translation';
+import { LlmError } from '../services/llm/client';
 
 const account: PlaylistEntry = {
   id: 'x1', name: 'X', url: 'http://host:8080', source: 'xtream', xtream: { username: 'u', password: 'p' },
@@ -98,6 +122,7 @@ beforeEach(() => {
   storageMock.getCatalogSort.mockReturnValue({ by: 'default', direction: 'asc' });
   storageMock.setCatalogSort.mockReturnValue(true);
   watchlistState.entries = [];
+  watchlistState.marks = {};
   container = document.createElement('div');
   document.body.appendChild(container);
 });
@@ -113,6 +138,14 @@ async function openWith(cats = [{ id: '1', name: 'Cat A' }], streams = [vod('10'
 }
 
 describe('Movies browse + grid', () => {
+  it('shows a tile\'s poster alone, with the initial only for a title without one', async () => {
+    await openWith(undefined, [{ ...vod('10', 'Movie One'), poster: 'http://host/p.jpg' }, vod('11', 'Bare')]);
+    const posterTile = container.querySelector('.catalog-tile[data-item-id="10"] .catalog-poster-wrap')!;
+    expect(posterTile.querySelector('img.catalog-poster')?.getAttribute('src')).toBe('http://host/p.jpg');
+    expect(posterTile.querySelector('.catalog-poster-empty')).toBeNull();
+    expect(container.querySelector('.catalog-tile[data-item-id="11"] .catalog-poster-empty')?.textContent).toBe('B');
+  });
+
   describe('collection management', () => {
     function savedTitles(count: number): void {
       watchlistState.entries = Array.from({ length: count }, (_, i) => ({
@@ -493,6 +526,110 @@ describe('Movies browse + grid', () => {
     expect(container.querySelector('.catalog-tile[data-item-id="10"]')?.textContent).toContain('Movie One');
   });
 
+  describe('hero backdrop', () => {
+    const images: Array<{ url: string; onload: (() => void) | null; onerror: (() => void) | null }> = [];
+    const image = (url: string) => images.find((img) => img.url === url);
+    beforeEach(() => {
+      images.length = 0;
+      vi.stubGlobal('Image', class {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        url = '';
+        set src(value: string) { this.url = value; images.push(this); }
+      });
+    });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+    const m1 = () => ({ ...vod('10', 'Movie One'), poster: 'http://host/p1.jpg', backdrop: 'http://host/b1.jpg' });
+    const m2 = () => ({ ...vod('11', 'Movie Two'), poster: 'http://host/p2.jpg', backdrop: 'http://host/b2.jpg' });
+    const hover = (id: string) => container.querySelector(`.catalog-tile[data-item-id="${id}"]`)!
+      .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+
+    it('swaps the poster for the backdrop once focus has rested and it loads', async () => {
+      vi.useFakeTimers();
+      await openWith([{ id: '1', name: 'Cat A' }], [m1(), m2()]);
+      hover('10');
+      const hero = container.querySelector<HTMLElement>('.catalog-hero')!;
+      expect(hero.style.backgroundImage).toContain('p1.jpg');
+      vi.advanceTimersByTime(400);
+      image('http://host/b1.jpg')!.onload!();
+      expect(hero.style.backgroundImage).toContain('b1.jpg');
+    });
+
+    it('keeps the hero\'s wait running through a re-render of the same hero', async () => {
+      vi.useFakeTimers();
+      const { view } = await openWith([{ id: '1', name: 'Cat A' }], [m1(), m2()]);
+      hover('11');
+      vi.advanceTimersByTime(300);
+      view.refreshPlaybackState();
+      vi.advanceTimersByTime(100);
+      expect(images.map((img) => img.url)).toContain('http://host/b2.jpg');
+    });
+
+    it('starts no backdrop download for a tile focus only passes over', async () => {
+      vi.useFakeTimers();
+      await openWith([{ id: '1', name: 'Cat A' }], [m1(), m2()]);
+      hover('10');
+      vi.advanceTimersByTime(100);
+      hover('11');
+      vi.advanceTimersByTime(400);
+      expect(images.map((img) => img.url)).toEqual(['http://host/b2.jpg']);
+    });
+
+    it('opens a detail on the hero\'s compact backdrop while the original loads', async () => {
+      catalogMock.loadVodInfo.mockReturnValue(new Promise(() => {}));
+      const tmdb = 'https://image.tmdb.org/t/p/original/b.jpg';
+      vi.useFakeTimers();
+      const { view } = await openWith([{ id: '1', name: 'Cat A' }], [m1(), { ...m2(), backdrop: tmdb }]);
+      hover('11');
+      vi.advanceTimersByTime(400);
+      image('https://image.tmdb.org/t/p/w1280/b.jpg')!.onload!();
+      pressKey(view, 'select');
+      const backdrop = () => container.querySelector<HTMLElement>('.detail-backdrop')!.style.backgroundImage;
+      expect(backdrop()).toContain('w1280/b.jpg');
+      image(tmdb)!.onload!();
+      expect(backdrop()).toContain('original/b.jpg');
+    });
+
+    it('keeps the compact backdrop when the original fails', async () => {
+      catalogMock.loadVodInfo.mockResolvedValue(null);
+      const tmdb = 'https://image.tmdb.org/t/p/original/b.jpg';
+      vi.useFakeTimers();
+      const { view } = await openWith([{ id: '1', name: 'Cat A' }],
+        [m1(), { ...m2(), poster: 'http://host/p2.jpg', backdrop: tmdb }]);
+      hover('11');
+      vi.advanceTimersByTime(400);
+      image('https://image.tmdb.org/t/p/w1280/b.jpg')!.onload!();
+      pressKey(view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      image(tmdb)!.onerror!();
+      image('http://host/p2.jpg')?.onload?.();
+      expect(container.querySelector<HTMLElement>('.detail-backdrop')!.style.backgroundImage).toContain('w1280/b.jpg');
+      expect(container.querySelector('.detail-poster-art')).toBeNull();
+    });
+
+    it('starts no hero backdrop download once a detail has opened', async () => {
+      catalogMock.loadVodInfo.mockReturnValue(new Promise(() => {}));
+      const tmdb = 'https://image.tmdb.org/t/p/original/b.jpg';
+      vi.useFakeTimers();
+      const { view } = await openWith([{ id: '1', name: 'Cat A' }], [m1(), { ...m2(), backdrop: tmdb }]);
+      hover('11');
+      pressKey(view, 'select');
+      vi.advanceTimersByTime(400);
+      expect(images.map((img) => img.url)).not.toContain('https://image.tmdb.org/t/p/w1280/b.jpg');
+    });
+
+    it('does not paint a backdrop that loads after focus moved on', async () => {
+      vi.useFakeTimers();
+      await openWith([{ id: '1', name: 'Cat A' }], [m1(), m2()]);
+      hover('10');
+      vi.advanceTimersByTime(400);
+      hover('11');
+      image('http://host/b1.jpg')!.onload!();
+      expect(container.querySelector<HTMLElement>('.catalog-hero')!.style.backgroundImage).toContain('p2.jpg');
+    });
+  });
+
   it('updates the hero title and backdrop to the focused movie', async () => {
     const m1 = { accountId: 'x1', streamId: '10', name: 'Movie One', poster: 'http://host/p1.jpg', rating: '', categoryId: '1', containerExtension: 'mp4' };
     const m2 = { accountId: 'x1', streamId: '11', name: 'Movie Two', poster: 'http://host/p2.jpg', rating: '', categoryId: '1', containerExtension: 'mp4' };
@@ -603,6 +740,280 @@ describe('Movies browse + grid', () => {
       view.handleAction('down');
       expect(detail().querySelector('.focused')?.getAttribute('data-key'))
         .toBe(button.getAttribute('data-key'));
+    });
+  });
+
+  describe('category filters and marks', () => {
+    const titles = [
+      { ...vod('10', 'Alpha One'), genre: 'g1, g2' },
+      { ...vod('11', 'Bravo'), genre: 'g2' },
+      { ...vod('12', 'Charlie One'), genre: 'g3' },
+    ];
+    const names = () => Array.from(container.querySelectorAll('.catalog-grid .catalog-tile-name'))
+      .map(el => el.textContent);
+    async function openGrid() {
+      catalogMock.loadVodInfo.mockResolvedValue(null);
+      const opened = await openWith([{ id: '1', name: 'Cat A' }], titles);
+      container.querySelector<HTMLElement>('.catalog-see-all[data-category-id="1"], .catalog-cat[data-category-id="1"]')
+        ?.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      opened.view.focusScope.track(JSON.stringify(['browse', 'cat:1', 'all:1']));
+      (opened.view as unknown as { openGrid(id: string): Promise<void> }).openGrid('1');
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      return opened;
+    }
+    function pickOption(view: Movies, dropdownId: string, value: string) {
+      // jsdom's selector engine misreads an attribute value of "hidden".
+      const option = Array.from(container.querySelectorAll<HTMLElement>(`#${dropdownId} [data-dropdown-value]`))
+        .find(el => el.dataset.dropdownValue === value)!;
+      view.focusScope.track(JSON.stringify(['grid', '', option.getAttribute('data-key')]));
+      view.handleAction('select');
+    }
+
+    it('filters a category by genre, by watched state, and by a search in it', async () => {
+      watchlistState.marks['vod|11'] = { watched: true };
+      const { view } = await openGrid();
+      expect(names()).toEqual(['Alpha One', 'Bravo', 'Charlie One']);
+      expect(container.querySelector('.catalog-tile[data-item-id="11"] .catalog-watched-badge')).not.toBeNull();
+      const genres = Array.from(container.querySelectorAll('#movies-grid-genre .dropdown-option'))
+        .map(el => el.textContent);
+      expect(genres).toEqual(['All genres', 'g1', 'g2', 'g3']);
+
+      // Options carry the genre's index: g1 is the second genre, "g2".
+      pickOption(view, 'movies-grid-genre', 'g1');
+      expect(names()).toEqual(['Alpha One', 'Bravo']);
+      pickOption(view, 'movies-grid-show', 'unwatched');
+      expect(names()).toEqual(['Alpha One']);
+      pickOption(view, 'movies-grid-genre', 'all');
+      pickOption(view, 'movies-grid-show', 'all');
+
+      vi.useFakeTimers();
+      try {
+        const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+        input.value = 'one';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        vi.advanceTimersByTime(300);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(names()).toEqual(['Alpha One', 'Charlie One']);
+      const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+      input.value = 'zz';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      // Enter applies the search at once, without waiting out the typing delay.
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      expect(names()).toEqual([]);
+      expect(container.querySelector('.catalog-grid .catalog-hint')?.textContent).toBe('No titles match these filters.');
+    });
+
+    it('hides a title from its category until it is shown again from Hidden', async () => {
+      const { view } = await openGrid();
+      await view.openItem(account, titles[1], vi.fn());
+      view.focusScope.track(JSON.stringify(['detail', '', 'hide']));
+      view.handleAction('select');
+      expect(storageMock.setCatalogMark).toHaveBeenCalledWith('x1', 'vod', '11', { hidden: true });
+      expect(container.querySelector('.movies-detail [data-action="hide"]')?.textContent).toContain('Unhide');
+
+      await view.open(account);
+      expect(Array.from(container.querySelectorAll('[data-rail-key="cat:1"] .catalog-tile-name'))
+        .map(el => el.textContent)).toEqual(['Alpha One', 'Charlie One']);
+      await (view as unknown as { openGrid(id: string): Promise<void> }).openGrid('1');
+      pickOption(view, 'movies-grid-show', 'hidden');
+      expect(names()).toEqual(['Bravo']);
+    });
+
+    it('keeps the ring on the search box while it has the caret, then follows the pointer', async () => {
+      await openGrid();
+      const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+      input.focus();
+      const tile = container.querySelector<HTMLElement>('.catalog-grid .catalog-tile[data-item-id="12"]')!;
+      tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      Focus.flush();
+      expect(tile.classList.contains('focused')).toBe(false);
+      input.blur();
+      Focus.flush();
+      expect(tile.classList.contains('focused')).toBe(true);
+    });
+
+    it('keeps the ring where it was when something above takes the keys from the search box', async () => {
+      const { view } = await openGrid();
+      const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+      view.focusScope.track(JSON.stringify(['grid', '', 'filter-query']));
+      view.handleAction('select');
+      expect(document.activeElement).toBe(input);
+      container.querySelector<HTMLElement>('.catalog-grid .catalog-tile[data-item-id="12"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      const before = view.focusScope.focusKey;
+      const elsewhere = Focus.register({ id: 'test.elsewhere', root: document.body });
+      Focus.push(elsewhere);
+      Focus.flush();
+      expect(document.activeElement).not.toBe(input);
+      expect(view.focusScope.focusKey).toBe(before);
+      Focus.pop(elsewhere);
+    });
+
+    it('forgets a control the pointer left while the search box had the caret, which keeps its ring', async () => {
+      await openGrid();
+      const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+      input.focus();
+      input.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      Focus.flush();
+      const tile = container.querySelector<HTMLElement>('.catalog-grid .catalog-tile[data-item-id="12"]')!;
+      tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      tile.dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+      input.dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+      Focus.flush();
+      expect(input.classList.contains('focused')).toBe(true);
+      input.blur();
+      Focus.flush();
+      expect(tile.classList.contains('focused')).toBe(false);
+    });
+
+    it('applies a search the pointer left before it settled, even from a detail it opened', async () => {
+      const { view } = await openGrid();
+      vi.useFakeTimers();
+      try {
+        const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+        input.focus();
+        input.value = 'one';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.blur();
+        expect(names()).toEqual(['Alpha One', 'Charlie One']);
+        input.focus();
+        input.value = 'alpha';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        void view.openItem(account, titles[1], vi.fn());
+        vi.advanceTimersByTime(300);
+      } finally {
+        vi.useRealTimers();
+      }
+      view.handleAction('back');
+      expect(names()).toEqual(['Alpha One']);
+      expect(container.querySelector<HTMLInputElement>('.catalog-filter-input')!.value).toBe('alpha');
+    });
+
+    it('offers the genres of hidden titles while Show lists them', async () => {
+      watchlistState.marks['vod|11'] = { hidden: true };
+      watchlistState.marks['vod|12'] = { hidden: true };
+      const { view } = await openGrid();
+      const genres = () => Array.from(container.querySelectorAll('#movies-grid-genre .dropdown-option'))
+        .map(el => el.textContent);
+      expect(genres()).toEqual(['All genres', 'g1', 'g2']);
+      pickOption(view, 'movies-grid-show', 'hidden');
+      expect(genres()).toEqual(['All genres', 'g2', 'g3']);
+    });
+
+    it('keeps See all on a rail whose hidden titles would otherwise leave no grid', async () => {
+      watchlistState.marks['vod|12'] = { hidden: true };
+      await openWith([{ id: '1', name: 'Cat A' }], titles);
+      expect(container.querySelector('[data-rail-key="cat:1"] .catalog-see-all')).not.toBeNull();
+      for (const title of titles) watchlistState.marks[`vod|${title.streamId}`] = { hidden: true };
+      container.innerHTML = '';
+      Focus.uninstall();
+      await openWith([{ id: '1', name: 'Cat A' }], titles);
+      expect(container.querySelector('[data-rail-key="cat:1"] .catalog-see-all')).not.toBeNull();
+    });
+
+    it('keeps the genre dropdown while its genre still filters the grid', async () => {
+      const { view } = await openGrid();
+      pickOption(view, 'movies-grid-genre', 'g2');
+      expect(names()).toEqual(['Charlie One']);
+      watchlistState.marks['vod|10'] = { hidden: true };
+      watchlistState.marks['vod|11'] = { hidden: true };
+      view.refreshPlaybackState();
+      expect(names()).toEqual(['Charlie One']);
+      expect(container.querySelector('#movies-grid-genre')).not.toBeNull();
+    });
+
+    it('keeps a ring on the filters when clearing the genre drops its dropdown', async () => {
+      watchlistState.marks['vod|11'] = { hidden: true };
+      const { view } = await openGrid();
+      pickOption(view, 'movies-grid-genre', 'g1');
+      pickOption(view, 'movies-grid-show', 'hidden');
+      expect(names()).toEqual(['Bravo']);
+      const all = Array.from(container.querySelectorAll<HTMLElement>('#movies-grid-genre [data-dropdown-value]'))
+        .find(el => el.dataset.dropdownValue === 'all')!;
+      view.focusScope.track(JSON.stringify(['grid', '', all.getAttribute('data-key')]));
+      pressKey(view, 'select');
+      expect(container.querySelector('#movies-grid-genre')).toBeNull();
+      expect(view.focusScope.focusKey).toContain('movies-grid-show');
+    });
+
+    it('moves the hero past a first rail whose titles are all hidden', async () => {
+      watchlistState.marks['vod|10'] = { hidden: true };
+      catalogMock.loadVodCategories.mockResolvedValue([{ id: '1', name: 'Cat A' }, { id: '2', name: 'Cat B' }]);
+      catalogMock.loadVodStreams.mockImplementation((_a: unknown, categoryId: string) =>
+        Promise.resolve([vod(`${categoryId}0`, `Movie ${categoryId}`, categoryId)]));
+      tallScreen();
+      const view = new Movies(container, { onRevealTabBar: vi.fn(), onBack: vi.fn(), onPlayVod: vi.fn() });
+      Focus.setBase(() => view.focusScope);
+      await view.open(account);
+      expect(container.querySelector('.catalog-hero-title')?.textContent).toBe('Movie 2');
+    });
+
+    it('keeps a hidden title out of Continue Watching and the Watchlist', async () => {
+      storageMock.getResumeList.mockReturnValue([{
+        accountId: 'x1', kind: 'vod', itemId: '10', name: 'Alpha One', poster: '', ext: 'mp4',
+        position: 100, duration: 600, updatedAt: 1,
+      }]);
+      watchlistState.entries = [{
+        accountId: 'x1', kind: 'vod', itemId: '10', name: 'Alpha One',
+        poster: '', rating: '', categoryId: '1', containerExtension: 'mp4', addedAt: 1,
+      }];
+      catalogMock.loadVodInfo.mockResolvedValue(null);
+      const { view } = await openWith([{ id: '1', name: 'Cat A' }], titles);
+      expect(container.querySelector('[data-collection-manage="continue"]')).not.toBeNull();
+      const tile = container.querySelector<HTMLElement>('.catalog-tile[data-item-id="10"]')!;
+      tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      view.handleAction('select');
+      await Promise.resolve();
+      view.focusScope.track(JSON.stringify(['detail', '', 'hide']));
+      view.handleAction('select');
+      view.handleAction('back');
+      expect(container.querySelector('[data-collection-manage="continue"]')).toBeNull();
+      expect(container.querySelector('[data-collection-manage="watchlist"]')).toBeNull();
+      expect(container.querySelector('.catalog-tile[data-item-id="10"]')).toBeNull();
+    });
+
+    it('drops a genre filter whose last title was hidden', async () => {
+      const { view } = await openGrid();
+      pickOption(view, 'movies-grid-genre', 'g0');
+      expect(names()).toEqual(['Alpha One']);
+      watchlistState.marks['vod|10'] = { hidden: true };
+      view.refreshPlaybackState();
+      expect(names()).toEqual(['Bravo', 'Charlie One']);
+    });
+
+    it('says when every title of a category is hidden', async () => {
+      for (const title of titles) watchlistState.marks[`vod|${title.streamId}`] = { hidden: true };
+      await openGrid();
+      expect(container.querySelector('.catalog-grid .catalog-hint')?.textContent)
+        .toBe('Every title here is hidden. Choose Show: Hidden to see them.');
+    });
+
+    it('drops a search still being typed when another category opens', async () => {
+      const { view } = await openGrid();
+      vi.useFakeTimers();
+      try {
+        const input = container.querySelector<HTMLInputElement>('.catalog-filter-input')!;
+        input.value = 'one';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        void (view as unknown as { openGrid(id: string): Promise<void> }).openGrid('1');
+        vi.advanceTimersByTime(300);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(names()).toEqual(['Alpha One', 'Bravo', 'Charlie One']);
+    });
+
+    it('marks a movie watched from its detail', async () => {
+      const { view } = await openGrid();
+      await view.openItem(account, titles[0], vi.fn());
+      view.focusScope.track(JSON.stringify(['detail', '', 'watched']));
+      view.handleAction('select');
+      expect(storageMock.setCatalogMark).toHaveBeenCalledWith('x1', 'vod', '10', { watched: true });
+      expect(storageMock.clearResume).toHaveBeenCalledWith('x1', 'vod', '10');
+      expect(container.querySelector('.movies-detail [data-action="watched"]')?.textContent)
+        .toContain('Mark as not watched');
     });
   });
 
@@ -1017,7 +1428,9 @@ describe('Movies browse + grid', () => {
 
   it('opens the full grid of every category from browse', async () => {
     const view = await eightFullCategories();
-    const fullHeight = new VirtualGrid({ columnStride: 244, rowStride: 395, overscanRows: 0 })
+    const fullHeight = new VirtualGrid({
+      columnStride: 244, rowStride: 395, overscanRows: 0, fallbackViewportWidth: 1760, fallbackViewportHeight: 900,
+    })
       .getTotalSize(50, 1760);
 
     for (let id = 1; id <= 6; id++) {
@@ -1408,6 +1821,244 @@ describe('Movies browse + grid', () => {
 });
 
 describe('Movies detail', () => {
+  describe('art', () => {
+    const images: Array<{ url: string; onload: (() => void) | null; onerror: (() => void) | null }> = [];
+    const image = (url: string) => images.find((img) => img.url === url)!;
+    beforeEach(() => {
+      images.length = 0;
+      // Fake timers, so no 7s stall timer outlives its test.
+      vi.useFakeTimers();
+      vi.stubGlobal('Image', class {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        url = '';
+        set src(value: string) { this.url = value; images.push(this); }
+      });
+    });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+    const backdropStyle = () => container.querySelector<HTMLElement>('.detail-backdrop')!.style.backgroundImage;
+    const posterCard = () => container.querySelector('.detail-poster-art img')?.getAttribute('src') ?? null;
+
+    async function openDetail(backdrop: string, info?: Promise<unknown>) {
+      catalogMock.loadVodInfo.mockReturnValue(info ?? Promise.resolve({
+        plot: 'A plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+        poster: 'http://host/p.jpg', backdrop, subtitles: [], imdbId: '', tmdbId: '', year: 0,
+      }));
+      const opened = await openWith(undefined, [vod('10', 'Movie One')]);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(opened.view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      return opened.view;
+    }
+
+    it('renders the copy at once and loads the backdrop before trying the poster', async () => {
+      await openDetail('http://host/b.jpg');
+      expect(container.querySelector('.detail-plot')?.textContent).toBe('A plot.');
+      expect(images.map((img) => img.url)).toEqual(['http://host/b.jpg']);
+
+      image('http://host/b.jpg').onload!();
+      expect(backdropStyle()).toContain('b.jpg');
+      expect(images.map((img) => img.url)).toEqual(['http://host/b.jpg']);
+      expect(container.querySelector('.detail-poster-art')).toBeNull();
+    });
+
+    it('falls back to the poster when the backdrop fails, keeping the page node', async () => {
+      await openDetail('http://host/gone.jpg');
+      const page = container.querySelector('.movies-detail');
+      image('http://host/gone.jpg').onerror!();
+      image('http://host/p.jpg').onload!();
+      expect(posterCard()).toBe('http://host/p.jpg');
+      expect(container.querySelector('.movies-detail')).toBe(page);
+    });
+
+    it('shows no art at all when both images fail', async () => {
+      await openDetail('http://host/gone.jpg');
+      image('http://host/gone.jpg').onerror!();
+      image('http://host/p.jpg').onerror!();
+      expect(backdropStyle()).toBe('');
+      expect(container.querySelector('.detail-poster-art')).toBeNull();
+    });
+
+    it('keeps the listed backdrop when the details name none', async () => {
+      catalogMock.loadVodInfo.mockResolvedValue({
+        plot: 'A plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+        poster: 'http://host/p.jpg', backdrop: '', subtitles: [], imdbId: '', tmdbId: '', year: 0,
+      });
+      const { view } = await openWith(undefined, [{ ...vod('10', 'Movie One'), backdrop: 'http://host/listed.jpg' }]);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      image('http://host/listed.jpg').onload!();
+      expect(backdropStyle()).toContain('listed.jpg');
+    });
+
+    it('does not paint another account\'s backdrop for a title with the same id', async () => {
+      const view = await openDetail('http://host/b.jpg');
+      image('http://host/b.jpg').onload!();
+      pressKey(view, 'back');
+      catalogMock.loadVodInfo.mockReturnValue(new Promise(() => {}));
+      await view.open({ ...account, id: 'x2' });
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve();
+      expect(backdropStyle()).toBe('');
+    });
+
+    it('waits for the details before trying the poster', async () => {
+      let resolveInfo: (info: unknown) => void = () => {};
+      catalogMock.loadVodInfo.mockReturnValue(new Promise((resolve) => { resolveInfo = resolve; }));
+      const { view } = await openWith(undefined, [{ ...vod('10', 'Movie One'), poster: 'http://host/p.jpg' }]);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve();
+      expect(images).toEqual([]);
+      resolveInfo({
+        plot: 'A plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+        poster: 'http://host/p.jpg', backdrop: 'http://host/b.jpg', subtitles: [], imdbId: '', tmdbId: '', year: 0,
+      });
+      await Promise.resolve(); await Promise.resolve();
+      expect(images.map((img) => img.url)).toEqual(['http://host/b.jpg']);
+    });
+
+    it('tries the poster when the backdrop stalls, and lets a late backdrop replace it', async () => {
+      await openDetail('http://host/slow.jpg');
+      vi.advanceTimersByTime(7000);
+      image('http://host/p.jpg').onload!();
+      expect(posterCard()).toBe('http://host/p.jpg');
+      image('http://host/slow.jpg').onload!();
+      expect(backdropStyle()).toContain('slow.jpg');
+      expect(posterCard()).toBeNull();
+    });
+
+    it('re-renders the detail only for its own art', async () => {
+      catalogMock.loadVodInfo.mockReturnValue(new Promise(() => {}));
+      const { view } = await openWith(undefined,
+        [vod('10', 'Movie One'), { ...vod('11', 'Movie Two'), backdrop: 'http://host/other.jpg' }]);
+      container.querySelector('.catalog-tile[data-item-id="11"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      vi.advanceTimersByTime(400);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      const render = vi.spyOn(view as unknown as { renderDetail(): void }, 'renderDetail');
+      image('http://host/other.jpg').onload!();
+      expect(render).not.toHaveBeenCalled();
+    });
+
+    it('paints art that loaded while Search covered the detail once it shows again', async () => {
+      const view = await openDetail('http://host/b.jpg');
+      container.classList.add('view', 'hidden');
+      image('http://host/b.jpg').onload!();
+      expect(backdropStyle()).toBe('');
+      container.classList.remove('hidden');
+      view.ensureLoaded(account);
+      expect(backdropStyle()).toContain('b.jpg');
+    });
+
+    it('keeps a working listed backdrop when the details name a broken one, and remembers only what loaded', async () => {
+      catalogMock.loadVodInfo.mockResolvedValue({
+        plot: 'A plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+        poster: 'http://host/p.jpg', backdrop: 'http://host/broken.jpg', subtitles: [], imdbId: '', tmdbId: '', year: 0,
+      });
+      const { view } = await openWith(undefined, [{ ...vod('10', 'Movie One'), backdrop: 'http://host/listed.jpg' }]);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      image('http://host/broken.jpg').onerror!();
+      image('http://host/listed.jpg').onload!();
+      expect(backdropStyle()).toContain('listed.jpg');
+      expect(posterCard()).toBeNull();
+    });
+
+    it('retries a failed backdrop when the title is opened again', async () => {
+      const view = await openDetail('http://host/b.jpg');
+      image('http://host/b.jpg').onerror!();
+      pressKey(view, 'back');
+      images.length = 0;
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      expect(images.map((img) => img.url)).toContain('http://host/b.jpg');
+    });
+
+    it('keeps waiting for the details when a quick reopen outlives the first load', async () => {
+      let rejectFirst: (err: unknown) => void = () => {};
+      catalogMock.loadVodInfo
+        .mockReturnValueOnce(new Promise((_, reject) => { rejectFirst = reject; }))
+        .mockReturnValueOnce(new Promise(() => {}));
+      const movie = { ...vod('10', 'Movie One'), poster: 'http://host/p.jpg' };
+      const { view } = await openWith(undefined, [movie]);
+      const open = () => {
+        container.querySelector('.catalog-tile[data-item-id="10"]')!
+          .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+        pressKey(view, 'select');
+      };
+      open();
+      pressKey(view, 'back');
+      open();
+      rejectFirst(new DOMException('aborted', 'AbortError'));
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      (view as unknown as { renderDetail(): void }).renderDetail();
+      expect(images.map((img) => img.url)).not.toContain('http://host/p.jpg');
+    });
+
+    it('falls back to the listed backdrop when the details\' one stalls', async () => {
+      catalogMock.loadVodInfo.mockResolvedValue({
+        plot: 'A plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+        poster: 'http://host/p.jpg', backdrop: 'http://host/stalled.jpg', subtitles: [], imdbId: '', tmdbId: '', year: 0,
+      });
+      const { view } = await openWith(undefined, [{ ...vod('10', 'Movie One'), backdrop: 'http://host/listed.jpg' }]);
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve(); await Promise.resolve();
+      vi.advanceTimersByTime(7000);
+      image('http://host/listed.jpg')!.onload!();
+      expect(backdropStyle()).toContain('listed.jpg');
+    });
+
+    it('keeps a backdrop URL inside its CSS url()', async () => {
+      const url = "http://host/a.jpg');position:fixed;background:red;('";
+      await openDetail(url);
+      image(url).onload!();
+      const backdrop = container.querySelector<HTMLElement>('.detail-backdrop')!;
+      expect(backdrop.style.position).toBe('');
+      expect(backdrop.getAttribute('style')).toContain('a.jpg%27%29');
+    });
+
+    it('loads and paints a backdrop URL with stray whitespace as the same URL', async () => {
+      await openDetail(' http://host/b.jpg\r\n');
+      image('http://host/b.jpg').onload!();
+      expect(backdropStyle()).toBe('url("http://host/b.jpg")');
+    });
+
+    it('does not re-render a hidden view when art loads', async () => {
+      await openDetail('http://host/b.jpg');
+      container.classList.add('view', 'hidden');
+      image('http://host/b.jpg').onload!();
+      expect(backdropStyle()).toBe('');
+    });
+
+    it('paints a reopened title\'s backdrop before its details load', async () => {
+      const view = await openDetail('http://host/b.jpg');
+      image('http://host/b.jpg').onload!();
+      pressKey(view, 'back');
+      catalogMock.loadVodInfo.mockReturnValue(new Promise(() => {}));
+      container.querySelector('.catalog-tile[data-item-id="10"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      pressKey(view, 'select');
+      await Promise.resolve();
+      expect(backdropStyle()).toContain('b.jpg');
+    });
+  });
+
   it('removes only the movie progress and moves focus off the disappearing detail action', async () => {
     storageMock.getResume.mockReturnValue({
       accountId: 'x1', kind: 'vod', itemId: '10', name: 'Title 1', poster: '', ext: 'mp4',
@@ -2013,5 +2664,173 @@ describe('Movies progressive rails', () => {
     expect(container.textContent).toContain('Bravo Movie');
     expect(container.textContent).not.toContain('Alpha Movie');
     expect(container.textContent).not.toContain('Cat 1');
+  });
+});
+
+describe('Movies detail translation', () => {
+  const info = {
+    plot: 'An old plot.', cast: '', director: '', genre: '', releaseDate: '', durationSecs: 0,
+    poster: '', imdbId: '', tmdbId: '', year: 0,
+  };
+  const button = () => container.querySelector<HTMLElement>('.movies-detail [data-key="translate"]');
+  const title = () => container.querySelector('.movies-detail .detail-title')!.textContent;
+  const plot = () => container.querySelector('.movies-detail .detail-plot')!.textContent;
+
+  async function openDetail() {
+    catalogMock.loadVodInfo.mockResolvedValue(info);
+    const { view, handlers } = await openWith();
+    await view.openItem(account, vod('42', 'Movie Alpha'), vi.fn());
+    return { view, handlers };
+  }
+
+  function select(view: Movies, key: string): void {
+    view.focusScope.track(JSON.stringify(['detail', '', key]));
+    Focus.flush();
+    view.handleAction('select');
+  }
+
+  beforeEach(() => {
+    // Earlier tests' views stay on the page, and their late art would ask for their own details.
+    Array.from(document.body.children).forEach(el => { if (el !== container) el.remove(); });
+    vi.useFakeTimers();
+    llmMock.isReady.mockReturnValue(true);
+    llmMock.translateVod.mockResolvedValue({ title: 'Film Alpha', description: 'Eine alte Handlung.' });
+  });
+  afterEach(() => {
+    resetProgramTranslationForTests();
+    llmMock.isReady.mockReturnValue(false);
+    // A view left on the page would still ask for its own detail's translation.
+    container.remove();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('offers Translate only once AI is set up', async () => {
+    llmMock.isReady.mockReturnValue(false);
+    await openDetail();
+    expect(button()).toBeNull();
+  });
+
+  it('translates the title and plot in place, and shows the original again', async () => {
+    const { view } = await openDetail();
+    expect(button()!.textContent).toContain('Translate with AI');
+
+    select(view, 'translate');
+    expect(button()!.classList.contains('on')).toBe(true);
+    expect(button()!.textContent).toContain('Show original');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+
+    expect(llmMock.translateVod).toHaveBeenCalledTimes(1);
+    expect(llmMock.translateVod.mock.calls[0][0]).toEqual({ title: 'Movie Alpha', description: 'An old plot.' });
+    expect(title()).toBe('Film Alpha');
+    expect(plot()).toBe('AI translation · Eine alte Handlung.');
+    expect(container.querySelector('.movies-detail .detail-plot .ai-icon')).not.toBeNull();
+
+    select(view, 'translate');
+    expect(ProgramTranslation.active).toBe(false);
+    expect(title()).toBe('Movie Alpha');
+    expect(plot()).toBe('An old plot.');
+  });
+
+  it('sends nothing for a movie parental controls protect', async () => {
+    vi.spyOn(ParentalControlService, 'protects').mockReturnValue(true);
+    ProgramTranslation.toggle();
+    await openDetail();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(button()).toBeNull();
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+    expect(plot()).toBe('An old plot.');
+  });
+
+  it('asks again for a failed translation when Translate is pressed', async () => {
+    llmMock.translateVod.mockRejectedValueOnce(new LlmError('network', 'offline'));
+    const { view } = await openDetail();
+    select(view, 'translate');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(plot()).toBe('Translation failed · An old plot.');
+    expect(button()!.getAttribute('aria-label')).toBe('Translate with AI');
+    expect(button()!.classList.contains('on')).toBe(false);
+
+    select(view, 'translate');
+    expect(ProgramTranslation.active).toBe(true);
+    // The press asks again at once, without the focus pause.
+    expect(llmMock.translateVod).toHaveBeenCalledTimes(2);
+    expect(plot()).toBe('Translating… · An old plot.');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).toHaveBeenCalledTimes(2);
+    expect(plot()).toBe('AI translation · Eine alte Handlung.');
+  });
+
+  it('files a movie without a category of its own under the rail that lists it', async () => {
+    // Parental controls are on, but its rail is not locked.
+    vi.spyOn(ParentalControlService, 'enabled', 'get').mockReturnValue(true);
+    vi.spyOn(ParentalControlService, 'protects').mockReturnValue(false);
+    catalogMock.loadVodInfo.mockResolvedValue(info);
+    const { view, handlers } = await openWith([{ id: '7', name: 'Cat A' }], [vod('10', 'Movie Alpha', '')]);
+    const tile = container.querySelector<HTMLElement>('[data-rail-key="cat:7"] .catalog-tile[data-item-id="10"]')!;
+    expect(tile.dataset.categoryId).toBe('7');
+    tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(button()).not.toBeNull();
+
+    select(view, 'watchlist');
+    expect(storageMock.toggleWatchlist).toHaveBeenCalledWith(expect.objectContaining({ itemId: '10', categoryId: '7' }));
+    select(view, 'play');
+    expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({ itemId: '10', categoryId: '7' }));
+  });
+
+  it('lends no rail category to another account\'s title with the same id', async () => {
+    vi.spyOn(ParentalControlService, 'enabled', 'get').mockReturnValue(true);
+    vi.spyOn(ParentalControlService, 'protects').mockReturnValue(false);
+    catalogMock.loadVodInfo.mockResolvedValue(info);
+    ProgramTranslation.toggle();
+    const { view } = await openWith([{ id: '7', name: 'Cat A' }], [vod('10', 'Movie Alpha', '')]);
+    const tile = container.querySelector<HTMLElement>('[data-rail-key="cat:7"] .catalog-tile[data-item-id="10"]')!;
+    tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    await vi.advanceTimersByTimeAsync(0);
+    view.handleAction('back');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    llmMock.translateVod.mockClear();
+
+    // A Search deep link to account B's title 10, whose category nothing has listed.
+    const other: PlaylistEntry = { ...account, id: 'x2' };
+    await view.openItem(other, { ...vod('10', 'Movie Bravo', ''), accountId: 'x2' }, vi.fn());
+    expect(title()).toBe('Movie Bravo');
+    expect(button()).toBeNull();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+  });
+
+  it('keeps back a movie without a category of its own that a locked rail lists', async () => {
+    // Only the rail's category is locked; the movie doesn't name it.
+    vi.spyOn(ParentalControlService, 'protects').mockImplementation(request =>
+      JSON.stringify(request).indexOf('"categoryId":"7"') >= 0);
+    catalogMock.loadVodInfo.mockResolvedValue(info);
+    ProgramTranslation.toggle();
+    const { view } = await openWith([{ id: '7', name: 'Cat A' }], [vod('10', 'Movie Alpha', '')]);
+    const tile = container.querySelector<HTMLElement>('[data-rail-key="cat:7"] .catalog-tile[data-item-id="10"]')!;
+        tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(container.querySelector('.movies-detail .detail-plot')).not.toBeNull();
+    expect(button()).toBeNull();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing for a movie played or left before the focus rested', async () => {
+    ProgramTranslation.toggle();
+    const { view, handlers } = await openDetail();
+    select(view, 'play');
+    expect(handlers.onPlayVod).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+
+    view.refreshPlaybackState();
+    view.handleAction('back');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
   });
 });

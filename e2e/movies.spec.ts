@@ -1,5 +1,7 @@
-import { test, expect, routeLiveManifest, neuterVideo, SAMPLE_M3U, enterTab, type Page, pressStepsAndReadPlayer, seedPointer } from './helpers';
+import { test, expect, routeLiveManifest, neuterVideo, SAMPLE_M3U, enterTab, type Page, pressStepsAndReadPlayer, seedPointer, liveLoaded, startClock, runTimers, afterQueuedTasks, CONFIG } from './helpers';
 import { seedXtream } from './fixtures/xtream';
+
+const FOCUS_REPEAT_WINDOW_MS = CONFIG.NAVIGATION.FOCUS_REPEAT_WINDOW_MS;
 
 // A minimal ASS body with one dialogue active from t=0, so assjs renders it as
 // soon as it initializes over the (paused, t=0) video.
@@ -25,7 +27,7 @@ const SAMPLE_ASS = [
 // .srt/.ass URLs serve small bodies.
 async function seedMovies(
   page: import('@playwright/test').Page,
-  opts: { subtitles?: boolean; ass?: boolean; streams?: number } = {},
+  opts: { subtitles?: boolean; ass?: boolean; streams?: number; backdrop?: boolean; name?: string } = {},
 ): Promise<void> {
   await page.route('**/get.php*', (route) =>
     route.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: SAMPLE_M3U }));
@@ -40,7 +42,7 @@ async function seedMovies(
       const streams = opts.streams
         ? Array.from({ length: opts.streams }, (_, i) => (
           { stream_id: 100 + i, name: `Movie ${String(i)}`, stream_icon: '', container_extension: 'mp4', category_id: '1' }))
-        : [{ stream_id: 10, name: 'Movie One', stream_icon: '', container_extension: 'mp4', category_id: '1' }];
+        : [{ stream_id: 10, name: opts.name ?? 'Movie One', stream_icon: '', container_extension: 'mp4', category_id: '1' }];
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(streams) });
     }
     if (url.includes('get_vod_info')) {
@@ -51,6 +53,7 @@ async function seedMovies(
       if (opts.ass) subs.push({ subtitle_id: '2', title: 'ASS 1', language: 'l2',
         url: 'http://host.example.com:8080/subs/10.ass' });
       if (subs.length) info.subtitles = subs;
+      if (opts.backdrop) info.backdrop_path = ['http://host.example.com:8080/b.jpg'];
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ info }) });
     }
     return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
@@ -63,6 +66,11 @@ async function seedMovies(
       return route.fulfill({ status: 200, contentType: 'application/x-subrip',
         body: '1\n00:00:01,000 --> 00:00:04,000\nHello\n\n2\n00:00:05,000 --> 00:00:07,000\nWorld\n' });
     });
+  }
+  // A 1x1 PNG, so the backdrop preload succeeds.
+  if (opts.backdrop) {
+    await page.route('**/b.jpg', (route) => route.fulfill({ status: 200, contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64') }));
   }
   // The movie file itself: a small response so play() doesn't hang the test.
   await page.route('**/movie/**', (route) =>
@@ -85,7 +93,7 @@ async function claimScrollEndQuirk(page: Page): Promise<void> {
 test('keeps the focus ring clear of the rail edge at See all', async ({ page }) => {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await claimScrollEndQuirk(page);
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="100"]')
@@ -101,7 +109,7 @@ test('keeps the focus ring clear of the rail edge at See all', async ({ page }) 
   })).toBeGreaterThanOrEqual(11);
   // On such an engine the room past the last tile must come from content.
   // Drop the padding here to measure what it would scroll to.
-  expect(await seeAll.evaluate((el) => {
+  expect(await seeAll.evaluate((el: HTMLElement) => {
     const track = el.parentElement!;
     track.style.paddingRight = '0';
     const room = track.scrollWidth - (el.offsetLeft + el.offsetWidth - track.offsetLeft);
@@ -115,8 +123,9 @@ test('keeps the focus ring clear of the rail edge at See all', async ({ page }) 
 test('Back to See all jumps straight to it under full animation', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('iptv_animation_mode', JSON.stringify('full')));
   await seedXtream(page, { catalog: 'large' });
+  await startClock(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await expect(page.locator('html')).toHaveAttribute('data-animation', 'full');
   // Walk the rail with the remote, as a viewer would, so See all is scrolled
@@ -141,7 +150,7 @@ test('Back to See all jumps straight to it under full animation', async ({ page 
   await expect(page.locator('#view-movies .catalog-grid-title')).toHaveText('Cat D');
   // Linger past FOCUS_REPEAT_WINDOW_MS, inside which SpatialNav scrolls
   // instantly anyway, as a held key would.
-  await page.waitForTimeout(400);
+  await page.clock.runFor(FOCUS_REPEAT_WINDOW_MS * 2);
   // Read the layout in the same task as Back: the resident browse must have
   // the tile in place already, with no scroll left to replay.
   const placement = await page.evaluate(() => {
@@ -170,7 +179,7 @@ test('loads browse rails only as the remote walks down to them', async ({ page }
     return route.fallback();
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   await expect(movies.locator('[data-rail-key="cat:1"] .catalog-tile[data-item-id="10"]')).toBeVisible();
@@ -202,7 +211,7 @@ test('holds the rails on screen still when the rail at the top fails', async ({ 
     });
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   const fifth = movies.locator('[data-rail-key="cat:5"] .catalog-tile[data-item-id]').first();
@@ -210,8 +219,9 @@ test('holds the rails on screen still when the rail at the top fails', async ({ 
   for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown');
   await expect(fifth).toHaveClass(/focused/);
   const topOf = () => fifth.evaluate((el) => Math.round(el.getBoundingClientRect().top));
-  await expect.poll(async () => { const a = await topOf(); await page.waitForTimeout(150); return a === await topOf(); })
-    .toBe(true);
+  // The rails stand where they stay once every rail but the held one has loaded.
+  await expect(movies.locator('[data-rail-pending]')).toHaveCount(1);
+  await expect(movies.locator('[data-rail-key="cat:3"]')).toHaveAttribute('data-rail-pending', '');
   // The loading rail is the topmost one on screen, so it anchors the scroll.
   const anchored = await movies.locator('.catalog-rails').evaluate((rails) => {
     const top = rails.getBoundingClientRect().top;
@@ -238,7 +248,7 @@ test('Down from mid-rail steps onto a loading rail and keeps its column', async 
     return new Promise<void>((done) => { releaseRail = () => { void route.fallback().then(done); }; });
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   await expect(movies.locator('[data-rail-key="cat:1"] .catalog-tile[data-item-id]').first()).toBeVisible();
@@ -264,7 +274,7 @@ test('Back holds the rails still when a rail above failed while a detail was ope
     });
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   const fifth = movies.locator('[data-rail-key="cat:5"] .catalog-tile[data-item-id]').first();
@@ -272,8 +282,9 @@ test('Back holds the rails still when a rail above failed while a detail was ope
   for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown');
   await expect(fifth).toHaveClass(/focused/);
   const topOf = () => fifth.evaluate((el) => Math.round(el.getBoundingClientRect().top));
-  await expect.poll(async () => { const a = await topOf(); await page.waitForTimeout(150); return a === await topOf(); })
-    .toBe(true);
+  // The rails stand where they stay once every rail but the held one has loaded.
+  await expect(movies.locator('[data-rail-pending]')).toHaveCount(1);
+  await expect(movies.locator('[data-rail-key="cat:3"]')).toHaveAttribute('data-rail-pending', '');
   const before = await topOf();
   await page.keyboard.press('Enter');
   await expect(movies.locator('.catalog-layer-detail')).not.toHaveClass(/catalog-layer-hidden/);
@@ -289,7 +300,7 @@ test('Back holds the rails still when a rail above failed while a detail was ope
 test('Back holds the rails still when the detail added the Watchlist rail above', async ({ page }) => {
   await seedXtream(page, { catalog: 'large' });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   const fourth = movies.locator('[data-rail-key="cat:4"] .catalog-tile[data-item-id]').first();
@@ -299,11 +310,13 @@ test('Back holds the rails still when the detail added the Watchlist rail above'
   await page.keyboard.press('ArrowUp');
   await expect(fourth).toHaveClass(/focused/);
   const topOf = () => fourth.evaluate((el) => Math.round(el.getBoundingClientRect().top));
-  await expect.poll(async () => { const a = await topOf(); await page.waitForTimeout(150); return a === await topOf(); })
-    .toBe(true);
+  // The rails stand where they stay once every rail has loaded.
+  await expect(movies.locator('[data-rail-pending]')).toHaveCount(0);
   const before = await topOf();
   await page.keyboard.press('Enter');
-  const watchlist = movies.locator('.catalog-layer-detail .detail-btn[data-key="watchlist"]');
+  const watchlist = movies.locator('.catalog-layer-detail .detail-icon-btn[data-key="watchlist"]');
+  // The detail re-renders once its info arrives; hover the final button.
+  await expect(movies.locator('.detail-plot')).toContainText('A plot.');
   await expect(watchlist).toBeVisible();
   const label = await watchlist.textContent();
   await watchlist.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -326,7 +339,7 @@ test('a rail that lands under the open sort menu shows once a click closes it', 
     return new Promise<void>((done) => { releaseRail = () => { void route.fallback().then(done); }; });
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const movies = page.locator('#view-movies');
   await expect(movies.locator('[data-rail-key="cat:1"] .catalog-tile[data-item-id]').first()).toBeVisible();
@@ -334,10 +347,11 @@ test('a rail that lands under the open sort menu shows once a click closes it', 
   const rail = movies.locator('[data-rail-key="cat:2"]');
   await trigger.click();
   await expect(movies.locator('.catalog-sort .dropdown.open')).toHaveCount(1);
-  const landed = page.waitForResponse((r) => r.url().includes('category_id=2'));
+  // The catalog logs the rail's list once it has it, just before handing it on.
+  const landed = page.waitForEvent('console', (msg) => /\bfetched \S+\|vod_streams[^|]*\|2 \(/.test(msg.text()));
   releaseRail();
   await landed;
-  await page.waitForTimeout(300);
+  await afterQueuedTasks(page);
   await expect(rail).toHaveAttribute('data-rail-pending', '');
   await trigger.click();
   await expect(movies.locator('.catalog-sort .dropdown.open')).toHaveCount(0);
@@ -348,7 +362,7 @@ test('a rail that lands under the open sort menu shows once a click closes it', 
 test('Left and Right stop at the ends of All categories', async ({ page }) => {
   await seedXtream(page, { catalog: 'large' });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const cats = page.locator('#view-movies .catalog-category-rail .catalog-cat');
   await expect(cats).toHaveCount(8);
@@ -377,7 +391,7 @@ test('Left and Right stop at the ends of All categories', async ({ page }) => {
 test('gives a scroll-end spacer only to flex containers', async ({ page }) => {
   await seedXtream(page, { catalog: 'large' });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await claimScrollEndQuirk(page);
   // Outside a flex container the spacer is an inline box with margins, which
   // Chromium 53 lays out as an extra line that overflows a fixed-height rail.
@@ -403,7 +417,7 @@ test('browse Movies, open a detail, and start playback', async ({ page }) => {
   // auto-eject the player, which would race this test's own Back navigation.
   await neuterVideo(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // Enter Movies via the docked tab bar.
   await enterTab(page, 'movies');
@@ -432,11 +446,52 @@ test('browse Movies, open a detail, and start playback', async ({ page }) => {
   await expect(page.locator('#view-movies .detail-plot')).toContainText('A plot.');
 });
 
+test('the tab bar turns transparent over catalog art and solid again in Live', async ({ page }) => {
+  await seedMovies(page, { backdrop: true });
+  await routeLiveManifest(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  const barBackground = () => page.locator('.tab-bar')
+    .evaluate((el) => getComputedStyle(el, '::after').backgroundImage);
+  expect(await barBackground()).toBe('none');
+
+  await enterTab(page, 'movies');
+  await expect(page.locator('body')).toHaveClass(/tabbar-over-art/);
+  expect(await barBackground()).toContain('gradient');
+
+  await page.locator('.catalog-tile[data-item-id="10"]')
+    .evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
+  await page.keyboard.press('Enter');
+  const backdrop = page.locator('#view-movies .detail-backdrop');
+  await expect(backdrop).toHaveAttribute('style', /b\.jpg/);
+  // The art reaches up under the bar to the top of the screen.
+  expect((await backdrop.boundingBox())!.y).toBe(0);
+  await expect(page.locator('body')).toHaveClass(/tabbar-over-art/);
+
+  await enterTab(page, 'live');
+  await expect(page.locator('body')).not.toHaveClass(/tabbar-over-art/);
+  expect(await barBackground()).toBe('none');
+});
+
+test('a long title at the largest text size stays clear of the tab bar', async ({ page }) => {
+  await seedMovies(page, { backdrop: true, name: 'An Exceptionally Long Movie Title '.repeat(6).trim() });
+  await page.addInitScript(() => { localStorage.setItem('iptv_text_size', JSON.stringify('150')); });
+  await routeLiveManifest(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await enterTab(page, 'movies');
+  await page.locator('.catalog-tile[data-item-id="10"]')
+    .evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#view-movies .detail-plot')).toContainText('A plot.');
+  expect((await page.locator('#view-movies .detail-title').boundingBox())!.y).toBeGreaterThanOrEqual(96);
+});
+
 test('Back walks Movies detail -> browse -> Live instead of ejecting', async ({ page }) => {
   await seedMovies(page);
   await routeLiveManifest(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // Enter Movies via the docked tab bar.
   await enterTab(page, 'movies');
@@ -458,14 +513,14 @@ test('Back walks Movies detail -> browse -> Live instead of ejecting', async ({ 
 
   // Second Back from the browse top level returns to Live.
   await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 });
 
 test('Back from a detail finds browse scrolled and focused as it was left', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('iptv_animation_mode', JSON.stringify('full')));
   await seedMovies(page, { streams: 20 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await expect(page.locator('html')).toHaveAttribute('data-animation', 'full');
   await page.locator('.catalog-tile[data-item-id="100"]')
@@ -503,8 +558,9 @@ test('VOD playback suppresses the live channel sidebar and shows a VOD-only menu
   // Keep VOD alive in the player: neuter the <video> so the empty mock movie
   // file doesn't fire `error` and eject back to Movies before we probe the edges.
   await neuterVideo(page);
+  await startClock(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // Enter Movies, open a detail, and start playback (VOD mode).
   await enterTab(page, 'movies');
@@ -525,7 +581,7 @@ test('VOD playback suppresses the live channel sidebar and shows a VOD-only menu
   // wait) — the sidebar auto-hides, which would mask a wrong show.
   await seedPointer(page);
   await page.mouse.move(10, 540);
-  await page.waitForTimeout(200);
+  await runTimers(page, 200);
   expect(await page.locator('#player-sidebar.visible').count()).toBe(0);
 
   // The right edge opens the VOD menu with playback speed, but never the live
@@ -551,7 +607,7 @@ test('VOD Right opens the menu while the OSD is hidden and seeks while it shows'
   await routeLiveManifest(page);
   await neuterVideo(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="10"]')
@@ -592,11 +648,13 @@ test('VOD Right opens the menu while the OSD is hidden and seeks while it shows'
 
   // OK with the OSD hidden reveals it: canSeek() is false while the OSD is
   // hidden, so OK runs osd.toggle() rather than pausing. With the OSD up,
-  // Right seeks forward and leaves the menu shut.
+  // Right marks a seek target, leaves the menu shut, and seeks once the
+  // presses settle.
   await page.keyboard.press('Enter');
   await expect(osd).not.toHaveClass(/hidden/);
   await page.keyboard.press('ArrowRight');
-  await expect.poll(seeks).toEqual([30]);
+  await expect(osd.locator('.osd-scrub-time')).toHaveText('0:10');
+  await expect.poll(seeks).toEqual([10]);
   await expect(menu).toBeHidden();
 });
 
@@ -605,7 +663,7 @@ async function startFakeVod(page: Page): Promise<void> {
   await routeLiveManifest(page);
   await neuterVideo(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="10"]')
@@ -638,6 +696,7 @@ test('the pointer at the right edge opens the VOD player menu', async ({ page })
 });
 
 const [ENTER, RIGHT, BACK, YELLOW] = [13, 39, 461, 405];
+const SEEK_COMMIT_DELAY_MS = CONFIG.PLAYER.SEEK_COMMIT_DELAY;
 
 test('VOD Back leaves playback even with the OSD up', async ({ page }) => {
   await startFakeVod(page);
@@ -645,6 +704,18 @@ test('VOD Back leaves playback even with the OSD up', async ({ page }) => {
   expect(shown).toMatchObject({ osd: true, paused: false });
   expect(left).toMatchObject({ osdBefore: true, player: false });
   await expect(page.locator('#view-movies')).toBeVisible();
+});
+
+test('VOD Back drops a pending seek and keeps playing in place', async ({ page }) => {
+  await startClock(page);
+  await startFakeVod(page);
+  const [, marked, dropped] = await pressStepsAndReadPlayer(page, [[YELLOW], [RIGHT, RIGHT], [BACK]]);
+  expect(marked).toMatchObject({ osd: true, menu: false, currentTime: 0 });
+  expect(dropped).toMatchObject({ osd: true, player: true, currentTime: 0 });
+  const osd = page.locator('#player-osd');
+  await expect(osd.locator('.osd-scrub')).toHaveCount(0);
+  await runTimers(page, SEEK_COMMIT_DELAY_MS * 2); // well past the commit delay
+  expect(await page.locator('#video-player').evaluate((v: HTMLVideoElement) => v.currentTime)).toBe(0);
 });
 
 test('VOD Back hides a paused OSD, so Right reaches the menu, then leaves', async ({ page }) => {
@@ -666,7 +737,7 @@ test('a VOD sidecar subtitle creates its application track when selected', async
   // Keep VOD alive so the neutered <video> doesn't eject before we probe tracks.
   await neuterVideo(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="10"]')
@@ -692,8 +763,7 @@ test('a VOD sidecar subtitle creates its application track when selected', async
   const menu = page.locator('#player-menu');
   await expect(menu).toBeVisible();
   await page.keyboard.press('ArrowDown'); // Title Info -> Settings
-  await page.keyboard.press('ArrowDown'); // Settings -> Playback Speed
-  await page.keyboard.press('ArrowDown'); // Playback Speed -> Subtitles
+  await page.keyboard.press('ArrowDown'); // Settings -> Subtitles
   await page.keyboard.press('Enter');     // open the Subtitles sub-menu
   await expect(menu).toContainText('Track 1');
 
@@ -719,7 +789,7 @@ test('a VOD ASS sidecar renders through the assjs overlay when selected', async 
     Object.defineProperty(P, 'src', { configurable: true, set() { /* no-op */ }, get() { return ''; } });
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="10"]')
@@ -738,8 +808,7 @@ test('a VOD ASS sidecar renders through the assjs overlay when selected', async 
   const menu = page.locator('#player-menu');
   await expect(menu).toBeVisible();
   await page.keyboard.press('ArrowDown'); // Title Info -> Settings
-  await page.keyboard.press('ArrowDown'); // Settings -> Playback Speed
-  await page.keyboard.press('ArrowDown'); // Playback Speed -> Subtitles
+  await page.keyboard.press('ArrowDown'); // Settings -> Subtitles
   await page.keyboard.press('Enter');     // open the Subtitles sub-menu
   await expect(menu).toContainText('ASS 1');
 
@@ -756,7 +825,7 @@ test('a VOD ASS sidecar renders through the assjs overlay when selected', async 
 test('a detail whose first control is hidden focuses the next visible one', async ({ page }) => {
   await seedMovies(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await expect(page.locator('#view-movies')).toBeVisible();
 
@@ -785,7 +854,7 @@ async function hoverThenLeave(el: import('@playwright/test').Locator): Promise<v
 test('after the pointer leaves a grid tile, the first key shows it and the next one moves', async ({ page }) => {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="100"]')
     .evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -806,7 +875,7 @@ test('after the pointer leaves a grid tile, the first key shows it and the next 
 test('CH+/CH- leave a pointer-hidden tile hidden in the catalog', async ({ page }) => {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="100"]')
     .evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -829,7 +898,7 @@ test('CH+/CH- leave a pointer-hidden tile hidden in the catalog', async ({ page 
 test('a revealed grid tile keeps its ring after the reveal scrolls the grid', async ({ page }) => {
   await seedMovies(page, { streams: 60 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   await page.locator('.catalog-tile[data-item-id="100"]')
     .evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -861,7 +930,7 @@ test('a revealed grid tile keeps its ring after the reveal scrolls the grid', as
 test('Up into the tab bar takes the ring off the catalog tile', async ({ page }) => {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const tile = page.locator('#view-movies .catalog-tile[data-item-id="100"]');
   await tile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -877,7 +946,7 @@ test('Up into the tab bar takes the ring off the catalog tile', async ({ page })
 test('Down from the tab bar rings the remembered control, and one Down reaches a tile', async ({ page }) => {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const tile = page.locator('#view-movies .catalog-tile[data-item-id="100"]');
   await tile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -907,7 +976,7 @@ async function upToTabBar(page: Page): Promise<void> {
 async function openCategoryGrid(page: Page): Promise<void> {
   await seedMovies(page, { streams: 30 });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'movies');
   const seeAll = page.locator('#view-movies .catalog-see-all');
   await seeAll.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
@@ -926,7 +995,7 @@ test.describe('Down from the tab bar resumes Movies as Up left it', () => {
     await upToTabBar(page);
     await page.keyboard.press('ArrowDown');
     await expect(page.locator('#view-movies .catalog-grid-title')).toHaveText('Cat A');
-    await expect(page.locator('#view-movies .catalog-grid .dropdown-trigger')).toHaveClass(/focused/);
+    await expect(page.locator('#view-movies .catalog-grid #movies-grid-sort .dropdown-trigger')).toHaveClass(/focused/);
     await page.keyboard.press('ArrowDown');
     await expect(gridFocus(page)).toHaveAttribute('data-item-id', '101');
   });
@@ -934,14 +1003,21 @@ test.describe('Down from the tab bar resumes Movies as Up left it', () => {
   test('with the tile it left scrolled half out of view', async ({ page }) => {
     await seedXtream(page, { catalog: 'large' });
     await page.goto('/');
-    await expect(page.locator('#view-channels')).toBeVisible();
+    await liveLoaded(page);
     await enterTab(page, 'movies');
     const tile = page.locator('#view-movies .catalog-tile').first();
     await tile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
     await expect(tile).toHaveClass(/\bfocused\b/);
-    await upToTabBar(page);
-    // Scroll the parked tile half under the top edge of the catalog.
-    const left = page.locator('#view-movies .focused-parked');
+    // Follow the item Up leaves by its key: the catalog can still re-render
+    // once the tab bar has the keys, and that drops its parked ring class.
+    let key: string | null = null;
+    for (let i = 0; i < 8 && !(await page.locator('.tab-bar-item.focused').count()); i++) {
+      key = await page.evaluate(() => document.querySelector('#view-movies .focused')?.getAttribute('data-key') ?? null) ?? key;
+      await page.keyboard.press('ArrowUp');
+    }
+    await expect(page.locator('.tab-bar-item[data-section="movies"].focused')).toHaveCount(1);
+    // Scroll the item it left half under the top edge of the catalog.
+    const left = page.locator(`#view-movies [data-key="${key}"]`);
     await expect(left).toHaveCount(1);
     const clipped = await left.evaluate((el) => {
       let scroller = el.parentElement;
@@ -980,7 +1056,7 @@ async function openAccountMenuOverMovies(page: Page): Promise<void> {
   await seedXtream(page, { catalog: 'large' });
   await routeLiveManifest(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   // Reach Movies from the tab bar with keys alone.
   await page.keyboard.press('ArrowLeft');
   for (let i = 0; i < 8 && !(await page.locator('.tab-bar-item.focused').count()); i++) {

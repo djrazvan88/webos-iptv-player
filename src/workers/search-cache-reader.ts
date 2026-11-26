@@ -1,4 +1,9 @@
-import { DB_NAME, DB_VERSION } from '../services/idb-schema';
+import { DB_NAME, DB_VERSION, PLAYLIST_STORE } from '../services/idb-schema';
+import {
+  joinPlaylistRecord,
+  playlistChunkInfo,
+  playlistChunkRange,
+} from '../services/playlist-chunks';
 
 const OPEN_TIMEOUT_MS = 5000;
 
@@ -25,6 +30,13 @@ export interface SearchCacheReader {
   write(store: string, value: CachedRecord, timeoutMs: number): Promise<void>;
 }
 
+export interface CacheWrite {
+  store: string;
+  value?: CachedRecord;
+  /** Deletes the keys in [lower, upper] before the puts after it. */
+  deleteRange?: [string, string];
+}
+
 // Failures that will not clear up while this worker lives.
 const PERMANENT_OPEN_FAILURES = ['open_timeout', 'open_failed', 'version_mismatch'];
 
@@ -34,29 +46,65 @@ export class IdbSearchCacheReader implements SearchCacheReader {
   private connection: Promise<IDBDatabase> | null = null;
   private unavailable = false;
 
-  constructor(private readonly factory: IDBFactory | undefined) {}
+  constructor(
+    private readonly factory: IDBFactory | undefined,
+    private readonly keyRange: typeof IDBKeyRange | undefined =
+      typeof IDBKeyRange === 'undefined' ? undefined : IDBKeyRange,
+  ) {}
 
   read(record: SearchCacheKey, timeoutMs: number): Promise<CachedRecord | null> {
-    return this.run(record.store, 'readonly', timeoutMs, store => store.get(record.key), (result) => {
-      return result && typeof result === 'object' ? result as CachedRecord : null;
+    const chunked = record.store === PLAYLIST_STORE && !!this.keyRange;
+    let chunks: IDBRequest | null = null;
+    return this.run([record.store], 'readonly', timeoutMs, (tx) => {
+      const store = tx.objectStore(record.store);
+      const head = store.get(record.key);
+      // A chunked playlist comes back whole, as the readers expect it.
+      if (chunked) {
+        const [lower, upper] = playlistChunkRange(record.key);
+        chunks = store.getAll(this.keyRange!.bound(lower, upper));
+      }
+      return head;
+    }, (result) => {
+      if (!result || typeof result !== 'object') return null;
+      const head = result as CachedRecord;
+      if (!chunked || !playlistChunkInfo(head.data)) return head;
+      const parts = chunks as IDBRequest | null;
+      return parts && !parts.error ? joinPlaylistRecord(head, parts.result as unknown[]) : null;
     });
   }
 
   count(record: SearchCacheKey, timeoutMs: number): Promise<number> {
-    return this.run(record.store, 'readonly', timeoutMs, store => store.count(record.key), (result) => {
+    return this.run([record.store], 'readonly', timeoutMs, tx => tx.objectStore(record.store).count(record.key), (result) => {
       return typeof result === 'number' ? result : 0;
     });
   }
 
   write(store: string, value: CachedRecord, timeoutMs: number): Promise<void> {
-    return this.run(store, 'readwrite', timeoutMs, objectStore => objectStore.put(value), () => undefined);
+    return this.run([store], 'readwrite', timeoutMs, tx => tx.objectStore(store).put(value), () => undefined);
+  }
+
+  /** Puts every value in one transaction, so all of them land or none does. */
+  writeAll(writes: CacheWrite[], timeoutMs: number): Promise<void> {
+    const stores = writes.map(write => write.store).filter((store, i, all) => all.indexOf(store) === i);
+    return this.run(stores, 'readwrite', timeoutMs, (tx) => {
+      let last: IDBRequest | null = null;
+      for (const write of writes) {
+        const store = tx.objectStore(write.store);
+        if (write.deleteRange) {
+          if (!this.keyRange) throw new Error('IDBKeyRange is unavailable');
+          last = store.delete(this.keyRange.bound(write.deleteRange[0], write.deleteRange[1]));
+        }
+        if (write.value) last = store.put(write.value);
+      }
+      return last as IDBRequest;
+    }, () => undefined);
   }
 
   private run<T>(
-    storeName: string,
+    storeNames: string[],
     mode: IDBTransactionMode,
     timeoutMs: number,
-    issue: (store: IDBObjectStore) => IDBRequest,
+    issue: (tx: IDBTransaction) => IDBRequest,
     map: (result: unknown) => T,
   ): Promise<T> {
     if (this.unavailable || !this.factory) {
@@ -89,25 +137,31 @@ export class IdbSearchCacheReader implements SearchCacheReader {
       }, Math.max(0, timeoutMs));
       this.open().then((db) => {
         if (settled) return;
-        if (!db.objectStoreNames.contains(storeName)) {
+        if (!storeNames.length || storeNames.some(name => !db.objectStoreNames.contains(name))) {
           fail('store_missing');
           return;
         }
         let request: IDBRequest;
         try {
-          tx = db.transaction(storeName, mode);
-          request = issue(tx.objectStore(storeName));
+          tx = db.transaction(storeNames.length === 1 ? storeNames[0] : storeNames, mode);
+          request = issue(tx);
         } catch (error) {
           if (!tx) this.forget(db);
           fail(isQuotaError(error) ? 'quota_exceeded' : 'transaction_failed');
           return;
         }
-        let value: T;
+        let succeeded = false;
         request.onsuccess = () => {
-          value = map(request.result);
+          succeeded = true;
         };
+        // Mapped once every request in the transaction has its result.
         tx.oncomplete = () => {
-          if (settle()) resolve(value);
+          if (!settle()) return;
+          try {
+            resolve(succeeded ? map(request.result) : undefined as T);
+          } catch {
+            reject(new SearchCacheError('record_invalid'));
+          }
         };
         // A failed write aborts its transaction; a failed read only reports.
         if (mode !== 'readwrite') tx.onerror = (event) => event.preventDefault();

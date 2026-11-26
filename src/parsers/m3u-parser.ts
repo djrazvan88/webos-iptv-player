@@ -10,6 +10,7 @@ import {
   xtreamCredentialsFromLiveUrl,
 } from '../utils/xtream-url';
 import { isMpdText } from '../utils/url';
+import { catchupPlan, revokeInheritedCatchup } from '../utils/catchup-url';
 
 export interface M3UParseOptions {
   maxChannels?: number;
@@ -18,6 +19,11 @@ export interface M3UParseOptions {
   channelPostfilter?: (channel: Channel) => boolean;
   channelBatchSize?: number;
   onChannelBatch?: (channels: Channel[]) => void;
+  /** A channel with its own catch-up attribute ended the #EXTM3U header's
+   *  catch-up for every channel before it. The parser clears the ones it
+   *  still holds; the ones already passed to onChannelBatch are the caller's
+   *  to clear, with revokeInheritedCatchup. */
+  onCatchupInheritanceRevoked?: () => void;
 }
 
 type PendingDirectiveKind =
@@ -79,6 +85,10 @@ export class M3UStreamParser {
   private stopped = false;
   private finished = false;
   private acceptedChannels = 0;
+  private readonly catchup: CatchupContext = { defaults: null, inherit: true, origin: 'none' };
+  // Some channel took catch-up from a header.
+  private catchupInherited = false;
+  private readonly onCatchupInheritanceRevoked?: () => void;
 
   constructor(
     private readonly sourceUrl = '',
@@ -90,6 +100,7 @@ export class M3UStreamParser {
     this.channelPostfilter = options.channelPostfilter;
     this.channelBatchSize = options.channelBatchSize ?? 0;
     this.onChannelBatch = options.onChannelBatch;
+    this.onCatchupInheritanceRevoked = options.onCatchupInheritanceRevoked;
   }
 
   write(chunk: string): void {
@@ -209,30 +220,32 @@ export class M3UStreamParser {
     );
   }
 
+  // Native indexOf finds line ends far faster than a per-character loop.
   private drainLines(final: boolean): void {
+    const buffer = this.lineBuffer;
+    const length = buffer.length;
     let start = 0;
-    let index = 0;
-    while (index < this.lineBuffer.length) {
-      const code = this.lineBuffer.charCodeAt(index);
-      if (code === 10) {
-        this.queueLine(this.lineBuffer.slice(start, index));
-        start = ++index;
-        continue;
+    let lineFeed = buffer.indexOf('\n');
+    let carriageReturn = buffer.indexOf('\r');
+    while (lineFeed >= 0 || carriageReturn >= 0) {
+      if (carriageReturn < 0 || (lineFeed >= 0 && lineFeed < carriageReturn)) {
+        this.queueLine(buffer.slice(start, lineFeed));
+        start = lineFeed + 1;
+      } else {
+        if (carriageReturn + 1 === length && !final) break;
+        this.queueLine(buffer.slice(start, carriageReturn));
+        start = carriageReturn + (buffer.charCodeAt(carriageReturn + 1) === 10 ? 2 : 1);
       }
-      if (code === 13) {
-        if (index + 1 === this.lineBuffer.length && !final) break;
-        this.queueLine(this.lineBuffer.slice(start, index));
-        index += this.lineBuffer.charCodeAt(index + 1) === 10 ? 2 : 1;
-        start = index;
-        continue;
+      if (lineFeed >= 0 && lineFeed < start) lineFeed = buffer.indexOf('\n', start);
+      if (carriageReturn >= 0 && carriageReturn < start) {
+        carriageReturn = buffer.indexOf('\r', start);
       }
-      index++;
     }
-    if (final && start < this.lineBuffer.length) {
-      this.queueLine(this.lineBuffer.slice(start));
-      start = this.lineBuffer.length;
+    if (final && start < length) {
+      this.queueLine(buffer.slice(start));
+      start = length;
     }
-    this.lineBuffer = this.lineBuffer.slice(start);
+    this.lineBuffer = buffer.slice(start);
   }
 
   private queueLine(rawLine: string): void {
@@ -285,7 +298,7 @@ export class M3UStreamParser {
           if (this.pendingExtInfBody !== null) this.clearPendingChannel();
           this.pendingExtInfBody = body;
         } else {
-          this.current = parseExtInf(body);
+          this.current = parseExtInf(body, this.catchup);
         }
         break;
       case '#EXTGRP':
@@ -335,12 +348,16 @@ export class M3UStreamParser {
     const attrs = scanAttributes(body, 0).values;
     Object.assign(this.headerAttributes, attrs);
     this.epgUrls = collectEpgUrls(this.headerAttributes);
+    this.catchup.defaults = headerCatchupDefaults(this.headerAttributes);
     const maxConn = parseInt(attrs['max-conn'] || '', 10);
     if (maxConn > 0) this.maxConnections = maxConn;
   }
 
   private processLocation(line: string, format: ParsedPlaylist['format']): void {
     if (line.charCodeAt(0) === 35) return;
+    const pipeAt = headerSuffixStart(line);
+    const pipeHeaders = pipeAt >= 0 ? line.slice(pipeAt + 1) : '';
+    if (pipeAt >= 0) line = line.slice(0, pipeAt);
     if (!this.current && format === 'unknown' && !isPlaylistLocation(line)) {
       this.addIssue(
         'warning',
@@ -354,6 +371,8 @@ export class M3UStreamParser {
       this.streamLocationPrefilter
       && !this.streamLocationPrefilter(line)
     ) {
+      // A channel filtered out still says the header's catch-up is not for all.
+      if (this.catchup.inherit && this.droppedHasOwnCatchup()) this.endCatchupInheritance();
       this.current = null;
       this.clearPendingChannel();
       return;
@@ -361,22 +380,24 @@ export class M3UStreamParser {
     if (this.pendingExtInfBody !== null) {
       this.current = this.materializePendingChannel();
     }
-    if (!this.current) this.current = emptyChannel(nameFromUrl(line));
-    this.current.url = line;
-    if (this.current.catchup.toLowerCase() === 'xc' && !this.current.catchupSource) {
-      const inferred = xtreamCredentialsFromLiveUrl(line);
-      if (inferred) {
-        this.current.catchupSource = xtreamCatchupSource(
-          inferred.credentials,
-          inferred.streamId,
-          inferred.output,
-        );
-        this.current.catchup = 'xtream';
-        this.current.catchupStreamId = inferred.streamId;
-      }
+    if (!this.current) {
+      this.current = emptyChannel(nameFromUrl(line));
+      applyCatchupAttributes(this.current, {}, this.catchup);
     }
+    this.current.url = line;
+    if (pipeHeaders) {
+      this.current.urlSuffix = pipeHeaders;
+      addEncodedHeaders(this.current, pipeHeaders, HEADER_RANK_PIPE);
+    } else {
+      delete this.current.urlSuffix;
+    }
+    const origin = this.catchup.origin;
+    this.catchup.origin = 'none';
+    resolveCatchupForUrl(this.current, line, origin);
     const channel = this.current;
     this.current = null;
+    if (origin === 'own') this.endCatchupInheritance();
+    else if (origin === 'inherited') this.catchupInherited = true;
     if (this.channelPostfilter && !this.channelPostfilter(channel)) return;
     channel.group = this.internGroup(channel.group);
     if (channel.sourceGroups) {
@@ -430,7 +451,7 @@ export class M3UStreamParser {
   }
 
   private materializePendingChannel(): Channel {
-    const channel = parseExtInf(this.pendingExtInfBody!);
+    const channel = parseExtInf(this.pendingExtInfBody!, this.catchup);
     if (this.pendingDirectiveKind !== null) {
       this.applyPendingDirective(
         channel,
@@ -476,16 +497,35 @@ export class M3UStreamParser {
     this.additionalPendingDirectives = null;
   }
 
+  // A channel with a catch-up attribute of its own ends the header's
+  // defaults for good: whatever any channel took from a header is revoked.
+  private endCatchupInheritance(): void {
+    if (!this.catchup.inherit) return;
+    this.catchup.inherit = false;
+    if (!this.catchupInherited) return;
+    for (const held of this.channels) revokeInheritedCatchup(held);
+    this.onCatchupInheritanceRevoked?.();
+  }
+
+  // The #EXTINF of an entry the location prefilter dropped is never parsed;
+  // a substring check skips the attribute scan for nearly every one.
+  private droppedHasOwnCatchup(): boolean {
+    const body = this.pendingExtInfBody;
+    if (body === null) return this.current !== null && this.catchup.origin === 'own';
+    if (!OWN_CATCHUP_NAME.test(body)) return false;
+    return hasOwnCatchupMarker(scanAttributes(body, extInfAttributesStart(body)).values);
+  }
+
   private flushChannelBatch(): void {
     if (!this.onChannelBatch || !this.channels.length) return;
     this.detachPendingChannelStrings();
-    const batch = this.channels.splice(0);
-    this.onChannelBatch(batch);
+    const size = this.channelBatchSize > 0 ? this.channelBatchSize : this.channels.length;
+    while (this.channels.length) this.onChannelBatch(this.channels.splice(0, size));
   }
 
   private detachPendingChannelStrings(): void {
     if (!this.pendingStringDetach.length) return;
-    detachChannelStrings(this.pendingStringDetach);
+    detachChannelStrings(this.pendingStringDetach, this.catchup.defaults);
     this.pendingStringDetach.length = 0;
   }
 
@@ -534,9 +574,10 @@ const CHANNEL_STRING_KEYS = [
   'name',
   'logo',
   'url',
-  'catchup',
-  'catchupSource',
 ] as const;
+const CATCHUP_STRING_KEYS = ['catchup', 'catchupSource'] as const;
+// Every name hasOwnCatchupMarker reads contains one of these.
+const OWN_CATCHUP_NAME = /catchup|tvg-rec|timeshift/i;
 const OPTIONAL_CHANNEL_STRING_KEYS = [
   'sourceName',
   'sourceGroup',
@@ -544,13 +585,33 @@ const OPTIONAL_CHANNEL_STRING_KEYS = [
   'catchupAccountId',
   'catchupStreamId',
   'catchupTimeZone',
+  'urlSuffix',
+  'seekPreview',
 ] as const;
 
-function detachChannelStrings(channels: readonly Channel[]): void {
+// The header's catch-up defaults are detached once, and the types the parser
+// sets itself are literals, so channels share them instead of copying each.
+function sharedCatchupString(value: string, defaults: CatchupDefaults | null): string | null {
+  if (value === 'shift') return 'shift';
+  if (value === 'xtream') return 'xtream';
+  if (!defaults) return null;
+  if (value === defaults.type) return defaults.type;
+  if (value === defaults.source) return defaults.source;
+  return null;
+}
+
+function detachChannelStrings(channels: readonly Channel[], defaults: CatchupDefaults | null): void {
   const values: string[] = [];
   for (const channel of channels) {
     for (const key of CHANNEL_STRING_KEYS) {
       if (channel[key]) values.push(channel[key]);
+    }
+    for (const key of CATCHUP_STRING_KEYS) {
+      const value = channel[key];
+      if (!value) continue;
+      const shared = sharedCatchupString(value, defaults);
+      if (shared === null) values.push(value);
+      else channel[key] = shared;
     }
     for (const key of OPTIONAL_CHANNEL_STRING_KEYS) {
       if (channel[key]) values.push(channel[key]!);
@@ -579,6 +640,10 @@ function detachChannelStrings(channels: readonly Channel[]): void {
   for (const channel of channels) {
     for (const key of CHANNEL_STRING_KEYS) {
       if (channel[key]) channel[key] = copies[index++];
+    }
+    for (const key of CATCHUP_STRING_KEYS) {
+      const value = channel[key];
+      if (value && sharedCatchupString(value, defaults) === null) channel[key] = copies[index++];
     }
     for (const key of OPTIONAL_CHANNEL_STRING_KEYS) {
       if (channel[key]) channel[key] = copies[index++];
@@ -699,7 +764,8 @@ function result(
   };
 }
 
-function parseExtInf(body: string): Channel {
+// Past the duration, where an #EXTINF's attributes start.
+function extInfAttributesStart(body: string): number {
   let index = 0;
   while (index < body.length && isWhitespace(body.charCodeAt(index))) index++;
   if (body.charCodeAt(index) === 43 || body.charCodeAt(index) === 45) index++;
@@ -708,7 +774,11 @@ function parseExtInf(body: string): Channel {
     if ((code >= 48 && code <= 57) || code === 46) index++;
     else break;
   }
-  const scanned = scanAttributes(body, index);
+  return index;
+}
+
+function parseExtInf(body: string, catchup: CatchupContext | null = null): Channel {
+  const scanned = scanAttributes(body, extInfAttributesStart(body));
   const attrs = scanned.values;
   const displayName = scanned.titleIndex >= 0
     ? body.slice(scanned.titleIndex + 1).trim()
@@ -718,12 +788,10 @@ function parseExtInf(body: string): Channel {
   );
   channel.id = attrs['tvg-id'] || '';
   channel.logo = attrs['tvg-logo'] || attrs.logo || '';
-  channel.catchup = attrs.catchup || attrs['catchup-type'] || '';
-  channel.catchupSource = attrs['catchup-source'] || '';
-  channel.catchupDays = parseInt(
-    attrs['catchup-days'] || attrs['tvg-rec'] || '0',
-    10,
-  ) || 0;
+  if (catchup) applyCatchupAttributes(channel, attrs, catchup);
+  else applyCatchupAttributes(channel, attrs, { defaults: null, inherit: false, origin: 'none' });
+  const seekPreview = attrs.seek_preview || attrs['seek-preview'];
+  if (seekPreview) channel.seekPreview = seekPreview;
   applyGroups(channel, attrs['group-title'] || UNCATEGORIZED_GROUP, false);
 
   const channelNumberRaw = attrs['tvg-chno']
@@ -733,14 +801,179 @@ function parseExtInf(body: string): Channel {
     const channelNumber = parseInt(channelNumberRaw, 10);
     if (Number.isFinite(channelNumber)) channel.channelNumber = channelNumber;
   }
-  const tvgShiftRaw = attrs['tvg-shift'] || attrs.timeshift;
+  const tvgShiftRaw = attrs['tvg-shift'];
   if (tvgShiftRaw) {
     const tvgShift = parseFloat(tvgShiftRaw);
     if (Number.isFinite(tvgShift)) channel.tvgShift = tvgShift;
   }
   if (attrs.radio === 'true' || attrs.radio === '1') channel.radio = true;
   preserveUnknownAttributes(channel, attrs);
+  applyExtInfHeaders(channel, attrs);
   return channel;
+}
+
+interface CatchupDefaults {
+  type: string;
+  source: string;
+  days: number;
+  /** The header declares an archive, not only a correction. */
+  declared: boolean;
+  correction?: string;
+}
+
+type CatchupOrigin = 'own' | 'inherited' | 'none';
+
+interface CatchupContext {
+  defaults: CatchupDefaults | null;
+  /** Header defaults still apply to channels without catch-up attributes. */
+  inherit: boolean;
+  /** Where the last parsed channel's catch-up came from. */
+  origin: CatchupOrigin;
+}
+
+interface ArchiveDays {
+  days: number;
+  /** Some attribute names a positive archive. */
+  declared: boolean;
+}
+
+// catchup-days (with catchup-time) wins; legacy timeshift fills in only
+// without it, and tvg-rec only without either.
+function archiveDays(attrs: Record<string, string>): ArchiveDays | null {
+  const daysRaw = attrs['catchup-days'];
+  const timeRaw = attrs['catchup-time'];
+  const legacyRaw = attrs.timeshift ?? attrs['tvg-rec'];
+  let days: number;
+  if (daysRaw !== undefined || timeRaw !== undefined) {
+    days = daysRaw !== undefined ? parseInt(daysRaw, 10) || 0 : 0;
+    const seconds = timeRaw !== undefined ? parseInt(timeRaw, 10) || 0 : 0;
+    if (seconds > 0) days = Math.max(days, Math.ceil(seconds / 86400));
+  } else if (legacyRaw !== undefined) {
+    days = parseInt(legacyRaw, 10) || 0;
+  } else {
+    return null;
+  }
+  return { days, declared: days > 0 };
+}
+
+function headerCatchupDefaults(header: Record<string, string>): CatchupDefaults | null {
+  const [type, source] = copyRetainedStrings([
+    header.catchup || header['catchup-type'] || '',
+    header['catchup-source'] || '',
+  ]);
+  const archive = archiveDays(header);
+  const correction = header['catchup-correction'];
+  const declared = !!(type || source) || !!archive?.declared;
+  if (!declared && correction === undefined) return null;
+  return { type, source, days: archive?.days ?? 0, declared, correction };
+}
+
+function hasOwnCatchupMarker(attrs: Record<string, string>): boolean {
+  return attrs.catchup !== undefined
+    || attrs['catchup-type'] !== undefined
+    || attrs['catchup-source'] !== undefined
+    || attrs['catchup-days'] !== undefined
+    || attrs['catchup-time'] !== undefined
+    || attrs['tvg-rec'] !== undefined
+    || attrs.timeshift !== undefined
+    || attrs['catchup-enable'] === '1';
+}
+
+// Channel attributes win over the #EXTM3U header's catch-up defaults. Archive
+// days without a type or source mean `shift`.
+function applyCatchupAttributes(
+  channel: Channel,
+  attrs: Record<string, string>,
+  context: CatchupContext,
+): void {
+  // The channel is fresh from emptyChannel, so it has no catch-up yet.
+  const defaults = context.defaults;
+  const correctionRaw = attrs['catchup-correction'] ?? defaults?.correction;
+  if (correctionRaw !== undefined) {
+    const correction = parseFloat(correctionRaw);
+    if (Number.isFinite(correction) && correction !== 0) channel.catchupCorrection = correction;
+  }
+
+  const marker = hasOwnCatchupMarker(attrs);
+  // The common case, a channel without catch-up, does no more work.
+  if (!marker && !(context.inherit && defaults?.declared)) {
+    context.origin = 'none';
+    return;
+  }
+  const own = archiveDays(attrs);
+  const enable = attrs['catchup-enable'];
+  if (enable === '0' || (own && !own.declared && enable !== '1')) {
+    context.origin = marker ? 'own' : 'none';
+    return;
+  }
+  let type: string;
+  let source: string;
+  if (marker) {
+    type = attrs.catchup || attrs['catchup-type'] || '';
+    source = attrs['catchup-source'] || '';
+    if (!type && !source && defaults) {
+      type = defaults.type;
+      source = defaults.source;
+    }
+    channel.catchupDays = own ? own.days : defaults?.days ?? 0;
+    context.origin = 'own';
+  } else if (context.inherit && defaults?.declared) {
+    type = defaults.type;
+    source = defaults.source;
+    channel.catchupDays = defaults.days;
+    channel.catchupInherited = true;
+    context.origin = 'inherited';
+  } else {
+    context.origin = 'none';
+    return;
+  }
+  if (!type && !source) {
+    type = 'shift';
+    channel.catchupDerived = true;
+  }
+  channel.catchup = type;
+  channel.catchupSource = source;
+}
+
+function clearCatchup(channel: Channel): void {
+  channel.catchup = '';
+  channel.catchupSource = '';
+  channel.catchupDays = 0;
+  delete channel.catchupStreamId;
+  delete channel.catchupDerived;
+  delete channel.catchupInherited;
+}
+
+// Settles catch-up once the stream URL is known: Xtream inference for `xc`
+// and for archive days on an Xtream-shaped URL, and no rule-built archive URL
+// for a non-HTTP stream unless the channel names the type itself.
+function resolveCatchupForUrl(channel: Channel, url: string, origin: CatchupOrigin): void {
+  if (!channel.catchup) return;
+  const kind = channel.catchup.toLowerCase();
+  if (kind === 'xc' && channel.catchupSource) {
+    channel.catchup = 'xtream';
+    return;
+  }
+  if (kind === 'xc' || channel.catchupDerived) {
+    // Archive days alone are no Xtream hint: only the `/live/` form counts.
+    const inferred = xtreamCredentialsFromLiveUrl(url, '', kind !== 'xc');
+    if (inferred) {
+      channel.catchupSource = xtreamCatchupSource(
+        inferred.credentials,
+        inferred.streamId,
+        inferred.output,
+      );
+      channel.catchup = 'xtream';
+      channel.catchupStreamId = inferred.streamId;
+      return;
+    }
+  }
+  if ((origin === 'inherited' || channel.catchupDerived) && !/^https?:\/\//i.test(url)) {
+    const plan = catchupPlan(channel.catchup, channel.catchupSource, url);
+    if (plan && plan.mode !== 'default' && plan.mode !== 'append' && plan.mode !== 'vod') {
+      clearCatchup(channel);
+    }
+  }
 }
 
 interface ScannedAttributes {
@@ -852,6 +1085,11 @@ function isKnownAttribute(key: string): boolean {
     case 'catchup-type':
     case 'catchup-source':
     case 'catchup-days':
+    case 'catchup-time':
+    case 'catchup-correction':
+    case 'catchup-enable':
+    case 'seek_preview':
+    case 'seek-preview':
     case 'tvg-rec':
     case 'tvg-chno':
     case 'channel-number':
@@ -870,10 +1108,178 @@ function addExtra(channel: Channel, body: string, kodi: boolean): void {
   if (equals <= 0) return;
   if (!channel.extras) channel.extras = {};
   const key = body.slice(0, equals).trim().toLowerCase();
-  channel.extras[key] = body.slice(equals + 1).trim();
+  const value = body.slice(equals + 1).trim();
+  channel.extras[key] = value;
   if (kodi) {
     if (!channel.sourceAttributes) channel.sourceAttributes = {};
-    channel.sourceAttributes[`kodiprop:${key}`] = body.slice(equals + 1).trim();
+    channel.sourceAttributes[`kodiprop:${key}`] = value;
+    if (key === 'inputstream.adaptive.stream_headers'
+        || key === 'inputstream.adaptive.manifest_headers') {
+      addEncodedHeaders(channel, value, HEADER_RANK_OPTION);
+    }
+    return;
+  }
+  const header = EXTVLCOPT_HEADER_KEYS[key];
+  if (header && value) setHeader(channel, header, value, HEADER_RANK_OPTION);
+}
+
+const HEADER_RANK_EXTINF = 0;
+const HEADER_RANK_OPTION = 1;
+const HEADER_RANK_EXTHTTP = 2;
+const HEADER_RANK_PIPE = 3;
+
+const EXTVLCOPT_HEADER_KEYS: Record<string, string | undefined> = {
+  'http-referrer': 'Referer',
+  'http-user-agent': 'User-Agent',
+  'http-origin': 'Origin',
+  'http-cookie': 'Cookie',
+};
+
+const EXTINF_HEADER_ATTRIBUTES: ReadonlyArray<readonly [string, string]> = [
+  ['user-agent', 'User-Agent'],
+  ['http-user-agent', 'User-Agent'],
+  ['referrer', 'Referer'],
+  ['referer', 'Referer'],
+  ['http-referrer', 'Referer'],
+];
+
+// Later sources win per header name; a header set by a higher-ranked source
+// survives a lower-ranked tag that appears after it.
+const headerRanks = new WeakMap<Channel, Record<string, number>>();
+
+function headerKey(name: string): string {
+  const lower = name.toLowerCase();
+  return lower === 'referrer' ? 'referer' : lower;
+}
+
+// RFC 7230 token; values must not smuggle extra header lines.
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const UNSAFE_HEADER_VALUE = /[\r\n\0]/;
+const FORBIDDEN_HEADERS = new Set([
+  'connection',
+  'content-length',
+  'expect',
+  'host',
+  'keep-alive',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function setHeader(channel: Channel, name: string, value: string, rank: number): void {
+  if (!HEADER_NAME.test(name) || UNSAFE_HEADER_VALUE.test(value)) return;
+  const key = headerKey(name);
+  if (FORBIDDEN_HEADERS.has(key)) return;
+  let ranks = headerRanks.get(channel);
+  if (!ranks) {
+    ranks = {};
+    headerRanks.set(channel, ranks);
+  }
+  const headers = channel.httpHeaders ?? (channel.httpHeaders = {});
+  let winner = value;
+  if ((ranks[key] ?? -1) > rank) {
+    for (const existing of Object.keys(headers)) {
+      if (headerKey(existing) === key) winner = headers[existing];
+    }
+  } else {
+    ranks[key] = rank;
+    for (const existing of Object.keys(headers)) {
+      if (headerKey(existing) === key) delete headers[existing];
+    }
+    headers[key === 'referer' ? 'Referer' : name] = value;
+  }
+  // The EXTVLCOPT extras stay in sync with the winning header for older readers.
+  if (key === 'user-agent' || key === 'referer') {
+    if (!channel.extras) channel.extras = {};
+    channel.extras[key === 'referer' ? 'http-referrer' : 'http-user-agent'] = winner;
+  }
+}
+
+function applyExtInfHeaders(channel: Channel, attrs: Record<string, string>): void {
+  for (const [attr, header] of EXTINF_HEADER_ATTRIBUTES) {
+    const value = attrs[attr];
+    if (value) setHeader(channel, header, value, HEADER_RANK_EXTINF);
+  }
+}
+
+const KNOWN_SUFFIX_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'origin',
+  'referer',
+  'referrer',
+  'user-agent',
+]);
+
+function isSuffixKeyChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    || code === 95 || code === 46 || code === 45;
+}
+
+// The lowercased name of the `!?Name=` pair starting at `start`, or null.
+function suffixPairKey(text: string, start: number): string | null {
+  let i = text.charCodeAt(start) === 33 ? start + 1 : start;
+  const keyStart = i;
+  while (i < text.length && isSuffixKeyChar(text.charCodeAt(i))) i++;
+  if (i === keyStart || text.charCodeAt(i) !== 61) return null;
+  return text.slice(keyStart, i).toLowerCase();
+}
+
+/** Index of the Kodi-style `|Name=value&Name2=value2` suffix, or -1. Only a
+ *  suffix naming a known header counts, so a `|` inside the URL stays put. */
+export function headerSuffixStart(location: string): number {
+  // Walk the '&'-separated pairs from the end, so each pipe costs only its
+  // own name rather than a rescan of the whole suffix after it.
+  let known = false;
+  let end = location.length;
+  let pipe = location.lastIndexOf('|');
+  while (end > 0) {
+    if (pipe <= 0) return -1;
+    const amp = location.lastIndexOf('&', end - 1);
+    for (; pipe > amp && pipe > 0; pipe = location.lastIndexOf('|', pipe - 1)) {
+      const key = suffixPairKey(location, pipe + 1);
+      if (key !== null && (known || KNOWN_SUFFIX_HEADERS.has(key))) return pipe;
+    }
+    if (amp < 0) return -1;
+    const key = suffixPairKey(location, amp + 1);
+    if (key === null) return -1;
+    known = known || KNOWN_SUFFIX_HEADERS.has(key);
+    end = amp;
+  }
+  return -1;
+}
+
+function decodeHeaderPart(value: string): string {
+  const spaced = value.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(spaced);
+  } catch {
+    return spaced;
+  }
+}
+
+function addEncodedHeaders(channel: Channel, encoded: string, rank: number): void {
+  const pairs: Array<[string, string]> = [];
+  for (const pair of encoded.split('&')) {
+    const equals = pair.indexOf('=');
+    if (equals <= 0) continue;
+    const name = decodeHeaderPart(pair.slice(0, equals)).trim().replace(/^!/, '');
+    const value = decodeHeaderPart(pair.slice(equals + 1)).trim();
+    const previous = pairs[pairs.length - 1];
+    // An unencoded `&` inside a Referer/Origin URL query splits it; rejoin
+    // the stray pair instead of sending it as a header of its own.
+    if (previous && !KNOWN_SUFFIX_HEADERS.has(name.toLowerCase())
+        && /^(referer|referrer|origin)$/i.test(previous[0]) && previous[1].indexOf('?') >= 0) {
+      previous[1] += `&${name}=${value}`;
+      continue;
+    }
+    pairs.push([name, value]);
+  }
+  for (const [name, value] of pairs) {
+    if (name && value) setHeader(channel, name, value, rank);
   }
 }
 
@@ -891,27 +1297,13 @@ function parseHttpHeaders(
   try {
     const value: unknown = JSON.parse(body);
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
-    const headers: Record<string, string> = {};
     for (const key of Object.keys(value)) {
       const header = (value as Record<string, unknown>)[key];
-      if (typeof header === 'string') headers[key] = header;
+      if (typeof header === 'string') setHeader(channel, key, header, HEADER_RANK_EXTHTTP);
     }
-    channel.httpHeaders = headers;
-    if (!channel.extras) channel.extras = {};
-    const userAgent = headerValue(headers, 'user-agent');
-    const referrer = headerValue(headers, 'referer') || headerValue(headers, 'referrer');
-    if (userAgent) channel.extras['http-user-agent'] = userAgent;
-    if (referrer) channel.extras['http-referrer'] = referrer;
   } catch {
     addIssue('warning', 'bad-exthttp', 'EXTHTTP payload is not valid JSON', line);
   }
-}
-
-function headerValue(headers: Record<string, string>, wanted: string): string {
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === wanted) return headers[key];
-  }
-  return '';
 }
 
 function collectEpgUrls(attributes: Record<string, string>): string[] {

@@ -1,6 +1,11 @@
 import {
+  liveLoaded,
   enterTab, test, expect, isChromium53, neuterVideo, routeLiveManifest, routePlaylist,
-  seedPlaylist, type Page, SAMPLE_M3U,
+  seedPlaylist, type Page,
+  startClock,
+  NOW,
+  HOUR_MS,
+  xmltvTime,
 } from './helpers';
 import { POLYFILLED_APIS } from '../scripts/polyfilled-apis.mjs';
 import { seedXtream } from './fixtures/xtream';
@@ -33,7 +38,7 @@ test('a modern engine keeps every polyfilled API native', async ({ page }) => {
   await routePlaylist(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const apis = await nativeApis(page, POLYFILLED_APIS);
   for (const name of POLYFILLED_APIS) expect(apis[name], name).toBe('native');
@@ -44,7 +49,7 @@ test('the simulated engine really falls back to the polyfills', async ({ page })
   await routePlaylist(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const apis = await nativeApis(page, POLYFILLED_APIS);
   // Not merely present — present *and* ours, which is what a webOS 4 TV gets.
@@ -88,7 +93,7 @@ test('a modern engine activates none of the legacy CSS fallbacks', async ({ page
   await routePlaylist(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const guards = await page.evaluate(() => {
     const legacy = [...document.styleSheets]
@@ -130,44 +135,9 @@ test('the simulated engine measures both engine quirks', async ({ page }) => {
   await routePlaylist(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   expect(await page.evaluate(() => [...document.documentElement.classList]
     .filter((name) => /^q-/.test(name)).sort())).toEqual(['q-no-flex-gap', 'q-scroll-end-padding']);
-});
-
-test('the loading view keeps its spacing before the quirks are measured', async ({ page }) => {
-  // The paint before app.js runs: no script, so no q-* class yet.
-  await page.route('**/js/app.js', (route) => route.abort());
-  await page.goto('/');
-  // Layout offsets, since the spinning spinner's bounding box grows. A
-  // string, because without app.js the simulation lacks the polyfills
-  // Playwright needs to return an object.
-  const spacing = JSON.parse(await page.evaluate(() => {
-    const spinner = document.querySelector<HTMLElement>('.loading-spinner')!;
-    const text = document.querySelector<HTMLElement>('.loading-text')!;
-    return JSON.stringify({
-      quirks: document.documentElement.className,
-      gap: text.offsetTop - spinner.offsetTop - spinner.offsetHeight,
-    });
-  }));
-  expect(spacing).toEqual({ quirks: '', gap: 24 });
-});
-
-test('the loading view stopgap steps aside once the quirks are measured', async ({ page }) => {
-  test.skip(!isChromium53(), 'only the simulation activates the stopgap');
-  await routePlaylist(page);
-  await seedPlaylist(page);
-  await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
-  // Without the quirk class only the stopgap could space the loading view,
-  // as it would on an engine with flex gap but no `inset`.
-  const margins = await page.evaluate(() => {
-    const text = document.querySelector('.loading-text')!;
-    const before = getComputedStyle(text).marginTop;
-    document.documentElement.classList.remove('q-no-flex-gap');
-    return [before, getComputedStyle(text).marginTop];
-  });
-  expect(margins).toEqual(['24px', '0px']);
 });
 
 // addInitScript reaches page realms only, so the worker is degraded by a
@@ -179,7 +149,7 @@ test('the simulation reaches the worker realm too', async ({ page }) => {
   await seedPlaylist(page);
   const workerPromise = page.waitForEvent('worker');
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const worker = await workerPromise;
   const surface = await worker.evaluate(() => ({
@@ -223,13 +193,14 @@ test('no flex-gap container separates an element from loose text', async ({ page
 
   const M3U = [
     '#EXTM3U',
-    '#EXTINF:-1 tvg-id="ch1" group-title="News",Channel 1',
+    '#EXTINF:-1 tvg-id="ch1" group-title="News" catchup="default" '
+      + 'catchup-source="http://streams.example.com/catchup.m3u8?start={utc}" catchup-days="7",Channel 1',
     'http://streams.example.com/ch1.m3u8',
   ].join('\n');
   // Relative to now so the aired / airing / upcoming variants all render — the
-  // LIVE badge and the replay glyph are gap containers of their own.
-  const at = (hours: number) => new Date(Date.now() + hours * 3600_000)
-    .toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
+  // LIVE badge and the replay glyph are gap containers of their own. The Guide
+  // lists a day's programs by start, so the clock is pinned away from midnight.
+  const at = (hours: number) => xmltvTime(NOW.getTime() + hours * HOUR_MS);
   const EPG = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="ch1"><display-name>Channel 1</display-name></channel>
 <programme channel="ch1" start="${at(-3)}" stop="${at(-2)}"><title>Earlier Show</title></programme>
@@ -243,8 +214,8 @@ test('no flex-gap container separates an element from loose text', async ({ page
   await page.route('**/epg.xml', (r) =>
     r.fulfill({ status: 200, contentType: 'application/xml', body: EPG }));
   await page.addInitScript(() => {
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'P', url: 'http://host/playlist.m3u' }]));
-    localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/epg.xml'));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
     // A populated Reminder Manager: its rows never render while it is empty.
     // The key is fnv1a of the stream URL, as in src/utils/channel.ts.
     let h = 0x811c9dc5;
@@ -254,12 +225,14 @@ test('no flex-gap container separates an element from loose text', async ({ page
       channelKey: (h >>> 0).toString(16).padStart(8, '0'), channelName: 'Channel 1',
       title: 'Later Show', startMs: Date.now() + 7200_000, stopMs: Date.now() + 10800_000,
     }]));
+    localStorage.setItem('iptv_search_history', JSON.stringify(['Channel']));
     // Favorites management only offers its hint bar on a non-empty group.
     localStorage.setItem('iptv_favorites',
       JSON.stringify([(h >>> 0).toString(16).padStart(8, '0')]));
   });
+  await startClock(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const offenders = new Set<string>();
   const collect = async () => {
@@ -267,11 +240,24 @@ test('no flex-gap container separates an element from loose text', async ({ page
   };
   await collect();
 
-  for (const section of ['epg', 'settings', 'search', 'live'] as const) {
-    await enterTab(page, section);
-    await page.waitForTimeout(300);
-    await collect();
-  }
+  // Each section is collected only once what it is meant to cover has rendered.
+  await enterTab(page, 'epg');
+  await expect(page.locator('#view-epg .epg-replay-glyph').first()).toBeVisible();
+  await expect(page.locator('#view-epg .live-badge').first()).toBeVisible();
+  await collect();
+  await enterTab(page, 'settings');
+  await expect(page.locator('#view-settings')).toBeVisible();
+  await collect();
+  await enterTab(page, 'search');
+  await expect(page.locator('.search-history-tile').first()).toBeVisible();
+  await collect();
+  await page.locator('.tab-bar-search-input').fill('Channel');
+  await expect(page.locator('#view-search .search-channel-tile').first()).toBeVisible();
+  await expect(page.locator('#view-search .search-program-row').first()).toBeVisible();
+  await collect();
+  await enterTab(page, 'live');
+  await expect(page.locator('#view-channels .channel-item').first()).toBeVisible();
+  await collect();
 
   // The Reminder Manager, then the channel editor: both are full-screen views
   // the section walk never reaches.
@@ -324,7 +310,7 @@ test('no flex-gap container separates an element from loose text in the catalog'
   await seedXtream(page);
 
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const offenders = new Set<string>();
   const collect = async () => {

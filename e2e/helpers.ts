@@ -1,8 +1,85 @@
+import './build-defines';
 import { appendFileSync } from 'node:fs';
-import { test as base, expect, type Page } from '@playwright/test';
+import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import { postTargetApis, removeApis } from '../scripts/chromium-53-simulation.mjs';
+import { E2E_ENV } from '../playwright.config';
+import { CONFIG } from '../src/config';
+import { THEMES } from '../src/config/themes';
+import { capabilitySignature, normalizeLlmConfig } from '../src/services/llm/config';
 
 export { expect, type Page };
+
+// The E2E wall clock. The Guide lists a day's programs by start, and aired,
+// upcoming, and reminder due times all read the clock, so a test whose data
+// depends on the time pins the page to NOW, noon in the UTC the browser runs
+// in (playwright.config.ts), and passes at any hour on any machine. Fixtures
+// and expected values may spell out times on NOW's day; no test reads the
+// real clock for them.
+export const NOW = new Date('2024-03-09T12:00:00Z');
+export const HOUR_MS = 3_600_000;
+
+// Holds Date.now() at a moment for a test that shows one; timers still run.
+export function pinClock(page: Page, at: Date | number | string = NOW): Promise<void> {
+  return page.clock.setFixedTime(at);
+}
+
+// Starts the clock at a moment and lets it run, for a test whose keys, waits,
+// or retries read the time that passes, as the D-pad's held-key check does.
+export function startClock(page: Page, at: Date | number | string = NOW): Promise<void> {
+  return page.clock.install({ time: at });
+}
+
+// Runs the timers due in the next `ms` at once, on a clock startClock started,
+// so a check that nothing more happens doesn't depend on how fast the machine is.
+export async function runTimers(page: Page, ms: number): Promise<void> {
+  await page.clock.runFor(ms);
+  // A round trip, so requests those timers sent have reached the routes.
+  await page.evaluate(() => 0);
+}
+
+// Stops a started clock where it is, so a read after runTimers can't race a
+// timer. The pause lands a little ahead, as the clock runs until it is set.
+export async function holdClock(page: Page): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    const now = await page.evaluate(() => Date.now());
+    try {
+      await page.clock.pauseAt(now + 50);
+      return;
+    } catch (error) {
+      // The running clock passed that moment before the pause reached it.
+      if (attempt >= 10) throw error;
+    }
+  }
+}
+
+// TRANSLATION_DWELL_MS in src/components/program-translation.ts: a surface
+// sends what it shows once it has shown it this long.
+export const TRANSLATION_DWELL_MS = 400;
+
+// runTimers, then waits out the AI cache lookups those timers started: a write
+// on the cache store waits for every earlier lookup, so a request a lookup
+// leads to has gone out by the time this returns.
+export async function runAiTimers(page: Page, ms: number): Promise<void> {
+  await runTimers(page, ms);
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    const open = indexedDB.open('iptv');
+    open.onerror = () => resolve();
+    open.onsuccess = () => {
+      const tx = open.result.transaction('llm-cache', 'readwrite');
+      tx.oncomplete = tx.onabort = () => {
+        open.result.close();
+        setTimeout(() => requestAnimationFrame(() => resolve()), 0);
+      };
+    };
+  }));
+}
+
+// An XMLTV programme time, in UTC.
+export function xmltvTime(at: Date | number): string {
+  return `${new Date(at).toISOString().replace(/[-:T]/g, '').slice(0, 14)} +0000`;
+}
+
+export { CONFIG };
 
 export const PLAYLIST_URL = 'http://host.example.com/playlist.m3u';
 
@@ -90,6 +167,20 @@ export async function neuterVideo(page: Page): Promise<void> {
   });
 }
 
+/** End the playing title with Up Next's countdown held on its first second, so
+ *  the card stays up and reads the same whenever it is sampled. */
+export async function endHoldingUpNext(page: Page): Promise<void> {
+  await page.locator('#video-player').evaluate((video) => {
+    const real = window.setInterval;
+    window.setInterval = (() => 0) as unknown as typeof window.setInterval;
+    try {
+      video.dispatchEvent(new Event('ended'));
+    } finally {
+      window.setInterval = real;
+    }
+  });
+}
+
 export interface PlayerKeyState {
   osdBefore: boolean;
   osd: boolean;
@@ -138,7 +229,7 @@ export async function seedPointer(page: Page): Promise<void> {
 /** Pre-seed one configured URL playlist so the app boots into the channel list. */
 export async function seedPlaylist(page: Page, url = PLAYLIST_URL): Promise<void> {
   await page.addInitScript((u) => {
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'Test', url: u }]));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'Test', url: u }]));
   }, url);
 }
 
@@ -197,15 +288,26 @@ const POST_TARGET_APIS = postTargetApis();
 
 // Every spec imports `test` from here; it auto-stubs the service probe
 // before each test so no file has to repeat it.
-export const test = base.extend({
-  page: async ({ page }, use, testInfo) => {
+export interface E2EOptions {
+  // How many times slower the page runs, through CDP CPU throttling; set in
+  // playwright.config.ts.
+  cpuThrottle: number;
+}
+
+export const test = base.extend<E2EOptions>({
+  cpuThrottle: [1, { option: true }],
+  page: async ({ page, cpuThrottle }, use, testInfo) => {
     // The simulation project strips every API Chromium 53 lacks before the app
     // loads, so unguarded use fails here instead of on a TV.
     if (testInfo.project.name === 'chromium-53-simulation') {
       await page.addInitScript(removeApis, POST_TARGET_APIS);
     }
     await stubUploadService(page);
-    const ringFailures = await auditRings(page, process.env.RING_AUDIT,
+    if (cpuThrottle > 1) {
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuThrottle });
+    }
+    const ringFailures = await auditRings(page, E2E_ENV.ringAuditFile,
       `${testInfo.project.name} › ${testInfo.titlePath.slice(1).join(' › ')}`);
     await use(page);
     if (!page.isClosed()) {
@@ -233,8 +335,18 @@ async function auditRings(page: Page, file: string | undefined, title: string): 
   return failures;
 }
 
+// What installRingAudit leaves on `window` for specs that check rings
+// between steps of their own (focus-fuzz.spec.ts).
+export interface RingAuditApi {
+  inspect(input: string): { kind: string | null; input: string; shown: string[]; rings: string[]; active: string };
+  describe(el: Element): string;
+  visible(el: Element): boolean;
+}
+
 function installRingAudit(recordNone: boolean): void {
-  const w = window as unknown as { __ringAudit?: (entry: string) => void; __ringPending?: number };
+  const w = window as unknown as {
+    __ringAudit?: (entry: string) => void; __ringPending?: number; __ringAuditApi?: RingAuditApi;
+  };
   w.__ringPending = 0;
   const PROMPTS = '.confirmation-prompt, .catchup-resume-prompt, .reminder-prompt, '
     + '.parental-pin-prompt, .live-category-picker';
@@ -292,6 +404,7 @@ function installRingAudit(recordNone: boolean): void {
       active: active && active !== document.body ? describe(active) : '',
     };
   };
+  w.__ringAuditApi = { inspect, describe, visible };
   const check = (input: string) => {
     w.__ringPending! += 1;
     const done = () => { w.__ringPending! -= 1; };
@@ -319,7 +432,8 @@ function installRingAudit(recordNone: boolean): void {
       promptSet = set;
       check(set ? 'prompt shown' : 'prompt hidden');
     }
-  }).observe(document.documentElement, {
+  // Init scripts run before the parser creates <html>, so watch the document.
+  }).observe(document, {
     subtree: true, childList: true, attributes: true, attributeFilter: ['class'],
   });
 }
@@ -329,3 +443,127 @@ function installRingAudit(recordNone: boolean): void {
 // cannot run there; the behavior they observe is covered by the `chromium`
 // project.
 export const isChromium53 = (): boolean => test.info().project.name === 'chromium-53-simulation';
+
+// Live shows at once; its playlist has loaded when the progress bar ends.
+export async function liveLoaded(page: Page): Promise<void> {
+  await expect(page.locator('#view-channels')).toBeVisible();
+  await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
+}
+
+// Reads until two reads apart agree, so a measurement taken after an animation
+// waits for the animation however slow the machine is, instead of a fixed sleep.
+export async function settled<T>(read: () => Promise<T>, sampleMs = 150): Promise<T> {
+  let value = await read();
+  await expect.poll(async () => {
+    const before = JSON.stringify(value);
+    await new Promise((resolve) => setTimeout(resolve, sampleMs));
+    value = await read();
+    return JSON.stringify(value) === before;
+  }).toBe(true);
+  return value;
+}
+
+// Returns once the zero-delay timers already queued (a click's deferred select,
+// a held reply's delivery) and the frame after them have run.
+export async function afterQueuedTasks(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    setTimeout(() => requestAnimationFrame(() => resolve()), 0);
+  }));
+}
+
+// Scrolls at once, even under smooth scrolling, and returns once the app's
+// scroll handler and the frame it schedules have run.
+export async function scrollAndRender(scroller: Locator, top: number): Promise<void> {
+  await scroller.evaluate((el, y) => new Promise<void>((resolve) => {
+    const before = el.scrollTop;
+    // setProperty, since the simulation deletes the style.scrollBehavior reflection.
+    const behavior = el.style.getPropertyValue('scroll-behavior');
+    el.style.setProperty('scroll-behavior', 'auto');
+    el.addEventListener('scroll', () => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    el.scrollTop = y;
+    el.style.setProperty('scroll-behavior', behavior);
+    // Already there, or nothing to scroll: no scroll event will come.
+    if (el.scrollTop === before) resolve();
+  }), top);
+}
+
+// A selected control's fill, border, or inset ring must stand 3:1 apart from
+// an unselected sibling's fill in every theme, or selection is lost at 10 feet.
+// Transitions are off so each theme is read once, never mid-fade from the last.
+export async function expectSelectionVisibleInEveryTheme(
+  page: Page, selected: Locator, unselected: Locator,
+): Promise<void> {
+  await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
+  const other = await unselected.elementHandle();
+  for (const theme of THEMES) {
+    await page.evaluate((id) => { document.documentElement.dataset.theme = id; }, theme.id);
+    const ratio = await selected.evaluate((el, rest) => {
+      // Translucent glows and tints are skipped: only solid colors are a cue.
+      const parse = (text: string): number[][] => (text.match(/rgba?\([^)]*\)/g) ?? [])
+        .map((c) => c.match(/[\d.]+/g)!.map(Number))
+        .filter((c) => c.length < 4 || c[3] >= 1);
+      const luminance = ([r, g, b]: number[]): number => [r, g, b]
+        .map((v) => v / 255)
+        .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const contrast = (a: number[], b: number[]): number => {
+        const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+        return (hi + 0.05) / (lo + 0.05);
+      };
+      const style = getComputedStyle(el);
+      const base = parse(getComputedStyle(rest as Element).backgroundColor)[0];
+      const cues = [
+        ...parse(style.backgroundColor),
+        ...(['Top', 'Right', 'Bottom', 'Left'] as const)
+          .filter((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0)
+          .flatMap((side) => parse(style.getPropertyValue(`border-${side.toLowerCase()}-color`))),
+        ...parse(style.boxShadow),
+      ];
+      return Math.max(...cues.map((cue) => contrast(cue, base)));
+    }, other);
+    expect(ratio, `selection contrast in ${theme.id}`).toBeGreaterThanOrEqual(3);
+  }
+}
+
+// The stored AI settings for the fake server at http://ai.test/v1, with its
+// capabilities already detected so no request probes them first.
+export function fakeAiConfig(overrides: Record<string, unknown> = {}): string {
+  const config = normalizeLlmConfig({ enabled: true, baseUrl: 'http://ai.test/v1', model: 'm1', ...overrides });
+  return JSON.stringify({ ...config, capabilities: {
+    signature: capabilitySignature(config), structured: 'json_schema', effort: '',
+    thinkingFields: false, maxCompletionTokens: false, maxOutputTokens: 0, checkedAt: Date.now(),
+  } });
+}
+
+export interface FakeAiServer {
+  // The user message of every chat request, in order.
+  sent: string[];
+}
+
+// Turns AI features on against a fake OpenAI-compatible server at
+// http://ai.test/v1 that answers each request with `reply(userMessage)`,
+// or fails with `status` when it returns a number; a promise holds the reply.
+// A string reply is sent as the message text itself, as a subtitle
+// translation expects; anything else is sent as JSON.
+export async function routeFakeAi(
+  page: Page,
+  reply: (user: string) => unknown,
+): Promise<FakeAiServer> {
+  await page.addInitScript((config) => {
+    localStorage.setItem('iptv_llm', config);
+  }, fakeAiConfig());
+  const server: FakeAiServer = { sent: [] };
+  await page.route('http://ai.test/v1/chat/completions', async (route) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const body = JSON.parse(route.request().postData() || '{}') as { messages: Array<{ role: string; content: string }> };
+    const user = body.messages.find(m => m.role === 'user')?.content || '';
+    server.sent.push(user);
+    const answer = await reply(user);
+    if (typeof answer === 'number') return route.fulfill({ status: answer, headers: cors, body: '{}' });
+    return route.fulfill({ status: 200, headers: cors, contentType: 'application/json',
+      body: JSON.stringify({ choices: [{ message: {
+        content: typeof answer === 'string' ? answer : JSON.stringify(answer) } }] }) });
+  });
+  return server;
+}

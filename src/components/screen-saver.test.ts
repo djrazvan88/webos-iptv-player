@@ -7,7 +7,7 @@ const MIN = 60_000;
 let timeoutMs: number;
 let watching: boolean;
 let saver: ScreenSaver;
-let afterSaver: ReturnType<typeof vi.fn>;
+let afterSaver: ReturnType<typeof vi.fn<(event: KeyboardEvent) => void>>;
 
 function overlay(): HTMLElement | null {
   return document.querySelector<HTMLElement>('.screen-saver');

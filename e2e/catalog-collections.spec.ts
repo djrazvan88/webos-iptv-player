@@ -1,4 +1,4 @@
-import { test, expect, enterTab, readUserDataStore, type Page } from './helpers';
+import { test, expect, enterTab, readUserDataStore, type Page, startClock, runTimers } from './helpers';
 import { seedXtream } from './fixtures/xtream';
 import { THEMES } from '../src/config/themes';
 import type { ResumeEntry, WatchlistEntry } from '../src/types';
@@ -55,7 +55,7 @@ for (const section of ['movies', 'series'] as const) {
       const grid = layer(page, section);
       await expect(grid.locator('.catalog-grid-title')).toContainText('30');
       if (section === 'series' && collection === 'continue') {
-        await expect(grid.locator('.catalog-grid-count')).toHaveText('30 episodes');
+        await expect(grid.locator('.catalog-grid-count')).toHaveText('30 series');
       }
       await expect(grid.locator('.catalog-sort')).toHaveCount(0);
       await grid.locator('[data-collection-action="manage"]').click();
@@ -266,6 +266,7 @@ test('keeps one ring through virtualized deletion, tab-bar handoff, and manageme
 
 test('leaves a managed collection where each spaced wheel step stops it', async ({ page }) => {
   await seedCollections(page, 35);
+  await startClock(page);
   await page.goto('/');
   await enterTab(page, 'series');
   await page.locator('#view-series [data-collection-manage="continue"]').click();
@@ -292,12 +293,14 @@ test('leaves a managed collection where each spaced wheel step stops it', async 
   const scrollTop = () => view.evaluate(el => el.scrollTop);
   const max = await view.evaluate(el => el.scrollHeight - el.clientHeight);
   let expected = 0;
-  for (const step of [80, 80, 80, 80, -80, 80, -80, -80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80, 80]) {
+  const steps = [80, 80, 80, 80, -80, 80, -80, -80];
+  for (let i = 0; i < steps.length || expected < max; i++) {
+    const step = steps[i] ?? 80;
     expected = Math.max(0, Math.min(max, expected + step));
     await page.mouse.wheel(0, step);
     await expect.poll(scrollTop).toBe(expected);
     // Longer than any settle delay, so a late correction would show.
-    await page.waitForTimeout(250);
+    await runTimers(page, 250);
     expect(await scrollTop()).toBe(expected);
   }
   expect(expected).toBe(max);

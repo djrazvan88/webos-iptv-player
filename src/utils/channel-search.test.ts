@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { describe, it, expect, vi } from 'vitest';
 import type { Channel } from '../types';
+import { stripCombiningDiacritics } from './unicode-text';
 import {
+  expandedQueries,
+  hasMultilingualSynonyms,
+  preparedHaveScript,
+  rankExpanded,
+  foldSearchText,
   prepareSearchItems,
   prepareNameSearchItems,
   rankByName,
@@ -41,6 +47,50 @@ describe('rankByName', () => {
     expect(names(rankByName(cs, 'news'))).toEqual(['Alpha—News', 'AlphaNews']);
   });
 
+  it.each([
+    ['hamza on alef', 'أخبار', 'اخبار'],
+    ['hamza below alef', 'إسلام', 'اسلام'],
+    ['madda', 'قرآن', 'قران'],
+    ['hamza on waw', 'مؤمن', 'مومن'],
+    ['hamza on yeh', 'رئيس', 'رييس'],
+    ['teh marbuta', 'قناة', 'قناه'],
+    ['alef maksura', 'مصطفى', 'مصطفي'],
+    ['Persian kaf', 'کتب', 'كتب'],
+    ['Persian yeh', 'فارسی', 'فارسي'],
+    ['tashkeel', 'كِتَاب', 'كتاب'],
+    ['tatweel', 'كتـــاب', 'كتاب'],
+    ['presentation forms', 'ﺍﺣﻤﺪ', 'احمد'],
+    ['Persian heh with yeh', 'خانۀ', 'خانه'],
+    ['decomposed Persian heh with yeh', 'خان\u06D5\u0654', 'خانه'],
+    ['isolated tashkeel form', 'كﹶتب', 'كتب'],
+    ['extended Quranic mark', 'ك\u08F0تاب', 'كتاب'],
+    ['lam-alef ligature', 'ﻻعب', 'لاعب'],
+    ['Allah ligature', 'ﷲ', 'الله'],
+    ['standalone hamza mark', 'ا\u0654خبار', 'اخبار'],
+  ])('matches Arabic spelling variants both ways: %s', (_case, stored, typed) => {
+    expect(names(rankByName([ch(stored)], typed))).toEqual([stored]);
+    expect(names(rankByName([ch(typed)], stored))).toEqual([typed]);
+  });
+
+  it('folds basic Arabic in one pass exactly as the NFD path does', () => {
+    // A Latin accent sends the same text down the NFD path; pairs cover a
+    // rule that looks at the next character.
+    const mismatches: string[] = [];
+    for (let first = 0x600; first <= 0x6FF; first++) {
+      for (let second = 0x600; second <= 0x6FF; second++) {
+        const text = String.fromCharCode(first, second);
+        if (foldSearchText(`${text}é`) !== `${foldSearchText(text)}e`) {
+          mismatches.push(`${first.toString(16)} ${second.toString(16)}`);
+        }
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  it('keeps a standalone hamza distinct from alef', () => {
+    expect(rankByName([ch('سماء')], 'سماا')).toEqual([]);
+  });
+
   it('breaks ties by earlier match position', () => {
     const cs = [ch('XXAlpha'), ch('XAlpha')]; // both mid-word; pos 2 vs pos 1
     expect(names(rankByName(cs, 'alpha'))).toEqual(['XAlpha', 'XXAlpha']);
@@ -49,7 +99,7 @@ describe('rankByName', () => {
   describe('Chrome 53 Unicode fallback', () => {
     it('keeps Unicode punctuation as a search boundary', async () => {
       const NativeRegExp = RegExp;
-      const LegacyRegExp = function (pattern?: string | RegExp, flags?: string): RegExp {
+      const LegacyRegExp = function (pattern: string | RegExp, flags?: string): RegExp {
         if (typeof pattern === 'string' && pattern.includes('\\p{')) {
           throw new SyntaxError('Unsupported Unicode property escape');
         }
@@ -110,6 +160,25 @@ describe('rankChannels', () => {
     expect(names(rankChannels(channels, 'cartoons'))).toEqual(['Bravo']);
   });
 
+  it('matches genre words across the UI languages once the query settles, accents folded', () => {
+    const channels = [ch('Alpha'), ch('Bravo'), ch('Charlie'), ch('Delta')];
+    channels[0].group = 'Fútbol';
+    channels[1].group = 'Мультфильмы';
+    channels[2].group = '纪录片';
+    channels[3].group = 'Nachrichten';
+    const prepared = prepareSearchItems(channels, item => [item.name, item.group]);
+    const settled = (query: string) => names(rankPreparedTopK(prepared, query, 10, 10, true).items);
+    expect(settled('football')).toEqual(['Alpha']);
+    expect(settled('futebol')).toEqual(['Alpha']);
+    expect(settled('kids')).toEqual(['Bravo']);
+    expect(settled('documentary')).toEqual(['Charlie']);
+    expect(settled('новини')).toEqual(['Delta']);
+    // While typing, only the English words are tried.
+    expect(names(rankChannels(channels, 'football'))).toEqual([]);
+    expect(hasMultilingualSynonyms('show me kids channels')).toBe(true);
+    expect(hasMultilingualSynonyms('alpha')).toBe(false);
+  });
+
   it('tolerates a one-character typo and adjacent transposition', () => {
     expect(names(rankChannels([ch('Alpha'), ch('Bravo')], 'alhpa'))).toEqual(['Alpha']);
     expect(names(rankChannels([ch('Alpha'), ch('Bravo')], 'brvo'))).toEqual(['Bravo']);
@@ -155,6 +224,64 @@ describe('rankByFields', () => {
     const prepared = prepareSearchItems(items, item => [item.title]);
     const result = rankPreparedTopK(prepared, 'alpha', 2);
     expect(result.items).toEqual(items.slice(0, 2));
-    expect(result.hasMore).toBe(true);
+  });
+
+  it('ranks fuzzy matches while direct ones are fewer than the fuzzy fill', () => {
+    const items = [
+      { title: 'Alpha' },
+      { title: `${'x'.repeat(900)} alpha` },
+      { title: 'Alhpa' },
+    ];
+    const prepared = prepareSearchItems(items, item => [item.title]);
+    expect(rankPreparedTopK(prepared, 'alpha', 2, 3).items).toEqual([items[0], items[2]]);
+    expect(rankPreparedTopK(prepared, 'alpha', 3).items.slice(0, 2)).toEqual([items[0], items[2]]);
+  });
+});
+
+describe('foldSearchText', () => {
+  const slowFold = (value: string) => stripCombiningDiacritics(value.normalize('NFD')).toLowerCase();
+
+  it('folds ASCII exactly as the full Unicode path does', () => {
+    let all = '';
+    for (let code = 0; code < 128; code++) all += String.fromCharCode(code);
+    const corpus = [all, '', ' ', 'ABC News HD', 'A+B_C-D.E/F\\G', '\t\r\n\u0000\u007f', 'MiXeD 123 !?#'];
+    let seed = 1;
+    for (let i = 0; i < 2000; i++) {
+      let value = '';
+      for (let j = i % 24; j > 0; j--) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        value += String.fromCharCode(seed % 128);
+      }
+      corpus.push(value);
+    }
+    for (const value of corpus) expect(foldSearchText(value)).toBe(slowFold(value));
+  });
+
+  it('still strips accents from non-ASCII text', () => {
+    expect(foldSearchText('Caf\u00c9 Ni\u00f1o')).toBe('cafe nino');
+    expect(foldSearchText('A\u0301B')).toBe('ab');
+  });
+});
+
+describe('expanded search queries', () => {
+  it('adds the transliteration only when the items use the other script, then the alternatives', () => {
+    expect(expandedQueries('shorka', ['Zorbel', 'SHORKA', 'zorbel'], () => true)).toEqual(['shorka', 'шорка', 'Zorbel']);
+    expect(expandedQueries('shorka', undefined, script => script === 'latin')).toEqual(['shorka']);
+    expect(expandedQueries('shorka', ['quix'], null)).toEqual(['shorka', 'quix']);
+  });
+
+  it('looks for a script again once a list grows in place', () => {
+    const items = prepareSearchItems([{ name: 'Alpha' }], item => [item.name]);
+    expect(preparedHaveScript(items, 'cyrillic')).toBe(false);
+    items.push(...prepareSearchItems([{ name: 'Шорка' }], item => [item.name]));
+    expect(preparedHaveScript(items, 'cyrillic')).toBe(true);
+  });
+
+  it('keeps every match of the query first; others only fill the slots left', () => {
+    const results: Record<string, string[]> = { q: ['ch2', 'ch1'], a1: ['ch1', 'ch3'], a2: ['ch4', 'ch5'], a3: ['ch6'] };
+    const contributed = new Set<string>();
+    expect(rankExpanded(['q', 'a1', 'a2', 'a3'], 4, query => results[query], contributed))
+      .toEqual(['ch2', 'ch1', 'ch3', 'ch4']);
+    expect([...contributed]).toEqual(['a1', 'a2']);
   });
 });

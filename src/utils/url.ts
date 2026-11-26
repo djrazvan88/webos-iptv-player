@@ -23,6 +23,25 @@ export function containerMime(url: string): string {
   }
 }
 
+// Older webOS versions reject these container MIME declarations before the
+// native pipeline inspects the file, so a stream served as one plays with its
+// type sniffed, as containerMime() leaves a VOD URL.
+const SNIFFED_CONTAINER_MIMES = [
+  'video/x-matroska', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'video/avi',
+];
+
+export function nativeSourceMime(mime: string): string {
+  return SNIFFED_CONTAINER_MIMES.indexOf(mime) >= 0 ? '' : mime;
+}
+
+// A single movie file, which a live stream never is, so a playlist channel
+// that names one seeks like VOD. `.ts` is out: live streams use it too.
+const MOVIE_FILE_EXTENSIONS = ['mp4', 'm4v', 'mkv', 'avi', 'mov', 'webm'];
+
+export function isMovieFileUrl(url: string): boolean {
+  return MOVIE_FILE_EXTENSIONS.indexOf(extFromUrl(url)) >= 0;
+}
+
 // Identifies the route a stream URL belongs to, for the probed-MIME cache. A
 // provider serves one container per route, so the first path segment is enough —
 // except that the same route can serve a different container per requested format
@@ -41,8 +60,19 @@ export function streamRouteKey(url: string): string {
   }
 }
 
+// A local proxy URL: /p/<token>/<scheme>/<host><path>.
+const PROXIED_PATH = /^\/p\/[^/]*\/(https?)\/([^/?#]+)(.*)$/;
+
+const CATCHUP_TIME_PARAM = /^(?:utc|lutc|archive|archive_end|timeshift|timenow)$/i;
+
 export function diagnosticStreamUrl(url: string): string {
   try {
+    const proxied = /^(https?:\/\/[^/]+)(\/p\/.*)$/.exec(url);
+    const upstream = proxied ? PROXIED_PATH.exec(proxied[2]) : null;
+    if (proxied && upstream) {
+      const inner = diagnosticStreamUrl(`${upstream[1]}://${upstream[2]}${upstream[3]}`);
+      return `${proxied[1]}/p/***/${upstream[1]}/${inner.replace(/^https?:\/\//, '')}`;
+    }
     const parsed = new URL(url);
     if (parsed.username) parsed.username = '***';
     if (parsed.password) parsed.password = '***';
@@ -55,10 +85,11 @@ export function diagnosticStreamUrl(url: string): string {
       parsed.pathname = parts.join('/');
     }
 
-    parsed.searchParams.forEach((_, key) => {
-      if (!/^(?:start|end|duration|extension|stream)$/i.test(key)) {
-        parsed.searchParams.set(key, '***');
-      }
+    parsed.searchParams.forEach((value, key) => {
+      if (/^(?:start|end|duration|extension|stream)$/i.test(key)) return;
+      // Catch-up times are what a position bug report needs, and never secret.
+      if (CATCHUP_TIME_PARAM.test(key) && /^\d+$/.test(value)) return;
+      parsed.searchParams.set(key, '***');
     });
     return parsed.toString();
   } catch {

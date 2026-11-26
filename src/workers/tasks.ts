@@ -1,13 +1,28 @@
 import type {
   Channel,
-  EpgChannel,
   ParsedEpg,
   ParsedPlaylist,
-  Programme,
+  SeriesItem,
+  VodItem,
 } from '../types';
+import type { CatalogConcealment } from '../utils/catalog-concealment';
 import type { XMLTVParseStats } from '../parsers/xmltv-parser';
 import type { XtreamLiveReference } from '../utils/xtream-live-match';
 import type { XtreamGroupNameFilter } from '../utils/xtream-category-filter';
+import type { XtreamCredentials, XtreamLiveOutput } from '../utils/xtream-url';
+import type {
+  XtreamClockFailure,
+  XtreamLiveStreamsRequest,
+  XtreamLiveStreamsResponse,
+  XtreamServerClock,
+} from '../services/xtream-client';
+import type {
+  XtreamCatalogStreamChunk,
+  XtreamCatalogStreamRequest,
+  XtreamCatalogStreamResponse,
+} from '../services/xtream-catalog-stream';
+import type { HeldWriteResult } from '../services/held-records';
+import type { HeldValueWriteRequest } from './held-values';
 
 export interface M3UWorkerRequest {
   url: string;
@@ -15,6 +30,33 @@ export interface M3UWorkerRequest {
   xtreamLive?: XtreamLiveReference[];
   xtreamBaseUrl?: string;
   xtreamGroupFilter?: XtreamGroupNameFilter;
+  /** De-duplicate streams in the worker and stamp each channel with it. */
+  playlistId?: string;
+  /** Keep the channels in the worker so it can write the playlist cache. */
+  holdChannels?: boolean;
+  /** Stamp catch-up on channels of archived `xtreamLive` streams. */
+  xtreamCatchup?: XtreamCatchupRequest;
+}
+
+export interface XtreamCatchupRequest {
+  accountId: string;
+  credentials: XtreamCredentials;
+  output: XtreamLiveOutput;
+  /** The whole Live catalog's counts, before any category filter, for the log. */
+  catalogStreams?: number;
+  catalogArchived?: number;
+}
+
+export interface XtreamCatchupCounts {
+  streams: number;
+  archived: number;
+  enabled: number;
+  unmatched: number;
+  /** `late`: the clock missed the stamping but arrived before the load ended. */
+  clock: 'ok' | 'late' | 'missing';
+  lateClock?: XtreamServerClock;
+  /** Why a needed clock is missing; `wait` when it never answered in time. */
+  clockFailure?: XtreamClockFailure | 'wait';
 }
 
 export interface M3UWorkerResponse {
@@ -26,8 +68,17 @@ export interface M3UWorkerResponse {
     chunks: number;
     channelsKept: number;
     channelsDropped: number;
+    /** Set when the worker de-duplicated the playlist by stream. */
+    duplicates?: number;
+    /** Set when the worker stamped Xtream catch-up on the channels. */
+    catchup?: XtreamCatchupCounts;
     elapsedMs: number;
   };
+  /** The worker kept every channel it sent, chunks first, for the cache write. */
+  held?: { token: string };
+  /** The header's catch-up was revoked: the first this many channels sent in
+   *  chunks still carry it and are to be cleared with revokeInheritedCatchup. */
+  catchupRevokedBefore?: number;
 }
 
 export type M3UWorkerChunk =
@@ -35,6 +86,8 @@ export type M3UWorkerChunk =
       kind: 'channels';
       channels: Channel[];
       inputBytes: number;
+      /** The response's decoded size, when its headers reveal it. */
+      totalBytes?: number;
       chunks: number;
       channelsEmitted: number;
       channelsDropped: number;
@@ -42,9 +95,16 @@ export type M3UWorkerChunk =
   | {
       kind: 'progress';
       inputBytes: number;
+      totalBytes?: number;
       chunks: number;
       channelsEmitted: number;
       channelsDropped: number;
+    }
+  | {
+      /** The first `before` channels sent took catch-up from the #EXTM3U
+       *  header, which a later channel's own attribute revoked. */
+      kind: 'catchupRevoked';
+      before: number;
     };
 
 export interface XMLTVWorkerRequest {
@@ -56,12 +116,18 @@ export interface XMLTVWorkerRequest {
     channelNames?: string[];
     retainChannelCatalog?: boolean;
     maxProgrammes?: number;
+    catchupIdChannelIds?: string[];
+    catchupIdChannelNames?: string[];
   };
+  /** Keep the parsed guide so its cache write can run in the worker. */
+  holdForCache?: boolean;
 }
 
 export interface XMLTVWorkerResponse {
   data: ParsedEpg;
   stats: XMLTVParseStats;
+  /** Only for a complete guide with programmes, the one the page caches. */
+  held?: { token: string };
   metrics: {
     transport: 'stream' | 'array_buffer';
     encoding: 'gzip' | 'plain';
@@ -73,9 +139,7 @@ export interface XMLTVWorkerResponse {
 }
 
 export type XMLTVWorkerChunk =
-  | { kind: 'reset'; attempt: number }
-  | { kind: 'channels'; attempt: number; entries: Array<[string, EpgChannel]> }
-  | { kind: 'programmes'; attempt: number; entries: Array<[string, Programme[]]> }
+  | { kind: 'guide'; part: 'channels' | 'programmes' | 'catchupIds'; blocks: string[] }
   | {
       kind: 'progress';
       attempt: number;
@@ -123,6 +187,32 @@ export interface SearchCachedProgrammes {
   samples: SearchDocumentSamples;
 }
 
+/** A guide source in priority order; `record` is null while it has no loaded guide. */
+export interface SearchGuideSource {
+  url: string;
+  kind: 'manual' | 'm3u' | 'xtream';
+  playlistIds: string[];
+  record: SearchCacheRecord | null;
+}
+
+/**
+ * Programmes the worker matches to the cached channels itself, as the page's
+ * EpgService would, so the page walks no channel list for them.
+ */
+export interface SearchGuideProgrammes {
+  sources: SearchGuideSource[];
+  /** Saved guide mappings as [channel index, guide channel key]. */
+  mappings: Array<[number, string]>;
+  /** The page's own matches: channel index, guide channel key ('' for none), programme count. */
+  samples: Array<[number, string, number]>;
+}
+
+/** Each matched channel's programme run, in the worker's programme order. */
+export interface SearchProgrammeRuns {
+  channels: Uint32Array;
+  counts: Uint32Array;
+}
+
 /** Name documents read from a catalog-cache record. */
 export interface SearchCachedNames {
   record: SearchCacheRecord;
@@ -130,6 +220,27 @@ export interface SearchCachedNames {
   /** Record index of each document; null keeps every record item in order. */
   selection: Uint32Array | null;
   samples: SearchDocumentSamples;
+}
+
+/**
+ * A whole catalog the worker reads, filters, and keeps, so the page holds
+ * none of it: query answers carry the ranked items themselves.
+ */
+/** The categories of the few catalog items that have parental rules. */
+export interface CatalogMembersRequest {
+  record: SearchCacheRecord;
+  idField: 'streamId' | 'seriesId';
+  ids: string[];
+}
+
+/** [itemId, categoryId] for each requested id in the record; null: unreadable. */
+export interface CatalogMembersResponse {
+  members: Array<[string, string]>;
+}
+
+export interface SearchCatalogRecord {
+  record: SearchCacheRecord;
+  concealment: CatalogConcealment | null;
 }
 
 /**
@@ -152,8 +263,11 @@ export interface SearchIndexRequest {
   chunk?: SearchIndexChunk;
   cachedChannels?: SearchCachedChannels;
   cachedProgrammes?: SearchCachedProgrammes;
+  guideProgrammes?: SearchGuideProgrammes;
   cachedMovies?: SearchCachedNames;
   cachedSeries?: SearchCachedNames;
+  catalogMovies?: SearchCatalogRecord;
+  catalogSeries?: SearchCatalogRecord;
 }
 
 export interface SearchIndexUnresolved {
@@ -169,6 +283,8 @@ export interface SearchIndexResponse {
   persist?: SearchIndexCandidate[];
   /** Source records served from a prepared index vs folded from the record. */
   loaded?: { persisted: number; built: number };
+  /** The runs of a `guideProgrammes` request the worker matched. */
+  programmeRuns?: SearchProgrammeRuns;
 }
 
 /** A built source index, sized for the page's cache reservation. */
@@ -217,11 +333,37 @@ export interface SearchQueryRequest {
   query: string;
   limit: number;
   includeCatalog: boolean;
+  // False while the page still builds its program list.
+  includeProgrammes?: boolean;
+  // AI alternatives of the query, which only fill slots its own matches left.
+  alternatives?: string[];
+  // Typing paused on the query: also rank its other-script spellings and
+  // translated genre words, which cost a keystroke too much.
+  settled?: boolean;
+  // An AI search keyword: whole words and word starts only, no typos.
+  strict?: boolean;
+  /** The catalog items the page kept from earlier answers. */
+  delivered?: SearchDeliveredCount;
+}
+
+export interface SearchDeliveredCount {
+  epoch: number;
+  movies: number;
+  series: number;
 }
 
 export interface SearchRankedIndices {
   indices: number[];
-  hasMore: boolean;
+}
+
+/**
+ * Catalog record items the page lacks for this answer's indices. A new epoch
+ * means the page drops every item it kept before merging these.
+ */
+export interface SearchDeliveredItems {
+  epoch: number;
+  movies: Array<[number, VodItem]>;
+  series: Array<[number, SeriesItem]>;
 }
 
 export interface SearchQueryResponse {
@@ -229,6 +371,11 @@ export interface SearchQueryResponse {
   programmes: SearchRankedIndices;
   movies: SearchRankedIndices;
   series: SearchRankedIndices;
+  items?: SearchDeliveredItems;
+  // The other queries (transliteration, alternatives) that added a result.
+  expanded?: string[];
+  // An unsettled query whose settled ranking would try more.
+  moreWhenSettled?: boolean;
 }
 
 export interface ListSearchIndexRequest {
@@ -268,6 +415,27 @@ export interface MappingSearchQueryRequest {
   sessionId: number;
   query: string;
   selectedId: string;
+  // With nothing but the selected entry containing the query, answer with up
+  // to this many entries whose names are most alike it.
+  similarLimit?: number;
+}
+
+export interface MappingRankedIndices extends SearchRankedIndices {
+  // The indices are names alike the query, not ones containing it.
+  similar?: boolean;
+}
+
+export interface MappingSimilarRequest {
+  owner: string;
+  sessionId: number;
+  name: string;
+  limit: number;
+}
+
+export interface MappingSimilarResponse {
+  indices: number[];
+  // The best entry has the same name, tags and spelling aside.
+  sameName: boolean;
 }
 
 export interface AppWorkerTasks {
@@ -281,9 +449,38 @@ export interface AppWorkerTasks {
     response: XMLTVWorkerResponse;
     chunk: XMLTVWorkerChunk;
   };
+  'xtream.live-streams': {
+    request: XtreamLiveStreamsRequest;
+    response: XtreamLiveStreamsResponse;
+  };
+  'xtream.catalog-stream': {
+    request: XtreamCatalogStreamRequest;
+    response: XtreamCatalogStreamResponse;
+    chunk: XtreamCatalogStreamChunk;
+  };
+  'xtream.catalog-stream.cancel': {
+    request: { token: string };
+    response: void;
+  };
+  'cache.write-held': {
+    request: HeldValueWriteRequest;
+    response: HeldWriteResult;
+  };
+  'cache.measure-held': {
+    request: { token: string };
+    response: number | null;
+  };
+  'cache.release-held': {
+    request: { token: string };
+    response: void;
+  };
   'search.index': {
     request: SearchIndexRequest;
     response: SearchIndexResponse;
+  };
+  'catalog.members': {
+    request: CatalogMembersRequest;
+    response: CatalogMembersResponse | null;
   };
   'search.query': {
     request: SearchQueryRequest;
@@ -315,7 +512,11 @@ export interface AppWorkerTasks {
   };
   'mapping-search.query': {
     request: MappingSearchQueryRequest;
-    response: SearchRankedIndices | null;
+    response: MappingRankedIndices | null;
+  };
+  'mapping-search.similar': {
+    request: MappingSimilarRequest;
+    response: MappingSimilarResponse | null;
   };
   'mapping-search.release': {
     request: ScopedSearchReleaseRequest;

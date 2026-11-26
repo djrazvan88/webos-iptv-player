@@ -1,5 +1,9 @@
-import { describe, it, expect } from 'vitest';
-import { wallToMediaSeconds, newestPdt, oldestPdt, lowPercentile, cueKey, parseMediaPlaylist, pickVideoVariant, planSameTextMerges } from './hls-subtitles';
+import { afterEach, beforeEach, describe, it, expect, onTestFinished, vi } from 'vitest';
+import { HlsSubtitles, wallToMediaSeconds, newestPdt, oldestPdt, lowPercentile, cueKey, parseMediaPlaylist, pickVideoVariant, planSameTextMerges, isPermanentSubtitleFailure } from './hls-subtitles';
+import { LegacyAbortController } from '../test/legacy-fetch';
+import { faultFetch } from '../test/fault-fetch';
+import type { Fault } from '../test/fault-plan';
+import { CONFIG } from '../config';
 
 // Synthetic timeline mirroring a live HLS stream: media-time 0 maps to wall clock
 // E0; 4s segments; the playhead trails the live edge. Numbers, no real stream.
@@ -30,10 +34,8 @@ describe('wallToMediaSeconds', () => {
     const newestSubPdt = E0 + 12112 * 1000;
     const cueWall = E0 + 12100 * 1000;
     const anchor = { media: 7896, wallMs: newestSubPdt, src: 'edge' };
-    expect(wallToMediaSeconds(anchor, cueWall)).toBe(7884);          // lands by the playhead
-    // Regression: the old code placed media-clock cues at bare c.start = 12100 — on
-    // the *subtitle* timeline, ~4200s past the video playhead, so they never showed.
-    expect(12100).toBeGreaterThan(7884 + 4000);
+    // Not the bare sub-media 12100, ~4200s past the video playhead.
+    expect(wallToMediaSeconds(anchor, cueWall)).toBe(7884);
   });
 
   it('absorbs a video/subtitle origin offset when getStartDate is available', () => {
@@ -61,15 +63,6 @@ describe('cueKey', () => {
     const half1 = cueKey(E0 + 15720, E0 + 16000, txt); // 15.720 -> 16.000
     const half2 = cueKey(E0 + 16000, E0 + 16920, txt); // 16.000 -> 16.920
     expect(half1).not.toBe(half2); // both survive dedup -> caption shows for its full span
-  });
-
-  it('collapses a true re-add (identical text and timing)', () => {
-    expect(cueKey(E0 + 16000, E0 + 16920, txt)).toBe(cueKey(E0 + 16000, E0 + 16920, txt));
-  });
-
-  it('regression: the old rounded-second key merged the two halves', () => {
-    const oldKey = (wallMs: number) => Math.round(wallMs / 1000) + '|' + txt;
-    expect(oldKey(E0 + 15720)).toBe(oldKey(E0 + 16000)); // collided -> half dropped (the bug)
   });
 });
 
@@ -114,7 +107,7 @@ describe('parseMediaPlaylist', () => {
 });
 
 describe('newestPdt', () => {
-  const seg = (pdtMs: number | null) => ({ uri: 'u', pdtMs });
+  const seg = (pdtMs: number | null) => ({ uri: 'u', pdtMs, durS: SEG });
 
   it('returns the largest PROGRAM-DATE-TIME (the live edge)', () => {
     expect(newestPdt([seg(E0), seg(E0 + 8 * SEG * 1000), seg(E0 + 4 * SEG * 1000)])).toBe(E0 + 8 * SEG * 1000);
@@ -130,7 +123,7 @@ describe('newestPdt', () => {
 });
 
 describe('oldestPdt', () => {
-  const seg = (pdtMs: number | null) => ({ uri: 'u', pdtMs });
+  const seg = (pdtMs: number | null) => ({ uri: 'u', pdtMs, durS: SEG });
 
   it('returns the smallest PROGRAM-DATE-TIME (the window start)', () => {
     expect(oldestPdt([seg(E0 + 8000), seg(E0), seg(E0 + 4000)])).toBe(E0);
@@ -217,5 +210,384 @@ describe('pickVideoVariant', () => {
   it('returns null for a master with no video variant (bare media playlist)', () => {
     const media = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts';
     expect(pickVideoVariant(media)).toBeNull();
+  });
+});
+
+describe('HlsSubtitles with an external clock', () => {
+  const MASTER = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="l1",LANGUAGE="l1",URI="s.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES="s"',
+    'v.m3u8',
+  ].join('\n');
+  const PLAYLIST = [
+    '#EXTM3U',
+    '#EXT-X-TARGETDURATION:4',
+    '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z',
+    '#EXTINF:4,', 's0.vtt',
+    '#EXTINF:4,', 's1.vtt',
+  ].join('\n');
+  const CUE_VTT = 'WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n00:00:01.000 --> 00:00:03.000\nAlpha\n';
+
+  class FakeVTTCue {
+    constructor(public startTime: number, public endTime: number, public text: string) {}
+  }
+
+  function fakeTrack() {
+    const cues: FakeVTTCue[] = [];
+    return {
+      mode: 'disabled',
+      cues,
+      addCue: (cue: FakeVTTCue) => cues.push(cue),
+      removeCue: (cue: FakeVTTCue) => { cues.splice(cues.indexOf(cue), 1); },
+    };
+  }
+
+  function serve(files: Record<string, string | number>) {
+    vi.stubGlobal('fetch', faultFetch((url) => {
+      const body = files[url];
+      if (body === undefined) return undefined;
+      return typeof body === 'number' ? { status: body } : { body };
+    }));
+  }
+
+  function placeholder() {
+    const tracks = [fakeTrack(), fakeTrack()];
+    const listeners: Array<() => void> = [];
+    let added = 0;
+    const video = {
+      currentTime: 0.5,
+      paused: false,
+      seekable: { length: 0 },
+      addTextTrack: () => tracks[added++],
+      addEventListener: (_type: string, listener: () => void) => listeners.push(listener),
+      removeEventListener: () => {},
+    };
+    return { video: video as unknown as HTMLVideoElement, timeline: tracks[0], display: tracks[1], listeners };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('times live cues on the clock and shows them while current', async () => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    serve({
+      'http://host/a.m3u8': MASTER,
+      'http://host/s.m3u8': PLAYLIST,
+      'http://host/s0.vtt': 'WEBVTT\n',
+      'http://host/s1.vtt': CUE_VTT,
+    });
+    const { video, timeline, display, listeners } = placeholder();
+    let now = 500;
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => now });
+
+    // Newest segment s1 (P0+4s, 4s) less 3 target durations pins clock 500 to
+    // P0-4s, so its cue at P0+5s lands at 509 whatever the element's own time.
+    expect(timeline.cues).toEqual([expect.objectContaining({ startTime: 509, endTime: 511, text: 'Alpha' })]);
+    expect(display.cues).toEqual([]);
+    now = 510;
+    for (const listener of listeners) listener();
+    expect(display.cues.map(cue => cue.text)).toEqual(['Alpha']);
+    subs.stop();
+    expect(display.cues).toEqual([]);
+  });
+
+  it('adds a cue re-emitted by the next segment only once', async () => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    // Bravo sits between the two Alphas, so the same-text merge cannot hide a duplicate.
+    serve({
+      'http://host/a.m3u8': MASTER,
+      'http://host/s.m3u8': PLAYLIST,
+      'http://host/s0.vtt': 'WEBVTT\n\n00:00:05.000 --> 00:00:07.000\nAlpha\n\n00:00:07.000 --> 00:00:08.000\nBravo\n',
+      'http://host/s1.vtt': CUE_VTT,
+    });
+    const { video, timeline } = placeholder();
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+
+    expect(timeline.cues.map(c => [c.text, c.startTime, c.endTime])).toEqual([
+      ['Alpha', 509, 511],
+      ['Bravo', 511, 512],
+    ]);
+    subs.stop();
+  });
+
+  it('keeps both halves of a caption clipped at a segment boundary', async () => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    // Both halves start within the same rounded second.
+    serve({
+      'http://host/a.m3u8': MASTER,
+      'http://host/s.m3u8': PLAYLIST,
+      'http://host/s0.vtt': 'WEBVTT\n\n00:00:03.720 --> 00:00:04.000\nAlpha\n',
+      'http://host/s1.vtt': 'WEBVTT\n\n00:00:00.000 --> 00:00:00.920\nAlpha\n',
+    });
+    const { video, timeline } = placeholder();
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+
+    expect(timeline.cues).toHaveLength(1);
+    expect(timeline.cues[0].startTime).toBeCloseTo(507.72, 6);
+    expect(timeline.cues[0].endTime).toBeCloseTo(508.92, 6);
+    subs.stop();
+  });
+
+  // On webOS 4 the read would hold a socket the video's own segments may need.
+  it('starts anyway when the subtitle playlist stalls after its headers on webOS 4', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    vi.stubGlobal('fetch', faultFetch(url =>
+      url === 'http://host/a.m3u8' ? { body: MASTER } : { body: PLAYLIST, stallAfterBytes: 8 }));
+    const subs = new HlsSubtitles();
+
+    let started = false;
+    void subs.start(placeholder().video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 })
+      .then(() => { started = true; });
+    await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.SUBTITLE_FETCH_TIMEOUT);
+
+    expect(started).toBe(true);
+    subs.stop();
+  });
+
+  // Live CDNs refuse the newest segment for a moment; its captions must still show.
+  it.each<[string, Fault]>([
+    ['a refused segment', { status: 404 }],
+    ['a segment cut off partway', { body: CUE_VTT, resetAfterBytes: 5 }],
+  ])('loads %s again on the next poll', async (_name, first) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    vi.stubGlobal('fetch', faultFetch({
+      'http://host/a.m3u8': { body: MASTER },
+      'http://host/s.m3u8': { body: PLAYLIST },
+      'http://host/s0.vtt': { body: 'WEBVTT\n' },
+      'http://host/s1.vtt': [first, { body: CUE_VTT }],
+    }));
+    const { video, timeline } = placeholder();
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+    expect(timeline.cues).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2100);
+
+    expect(timeline.cues.map(cue => cue.text)).toEqual(['Alpha']);
+    subs.stop();
+  });
+
+  it('stops asking for a segment refused on every attempt', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    const fetch = faultFetch({
+      'http://host/a.m3u8': { body: MASTER },
+      'http://host/s.m3u8': { body: PLAYLIST },
+      'http://host/s0.vtt': { body: 'WEBVTT\n' },
+      'http://host/s1.vtt': { status: 404 },
+    });
+    vi.stubGlobal('fetch', fetch);
+    const subs = new HlsSubtitles();
+
+    await subs.start(placeholder().video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(fetch.calls.filter(call => call.url === 'http://host/s1.vtt')).toHaveLength(3);
+    subs.stop();
+  });
+
+  // On webOS 4 a stopped session's read ends only at its own timeout, after a restart.
+  it('keeps a failed segment of a stopped session out of the next one', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    const fetch = faultFetch({
+      'http://host/a.m3u8': { body: MASTER },
+      'http://host/s.m3u8': { body: PLAYLIST },
+      'http://host/s0.vtt': { body: 'WEBVTT\n' },
+      'http://host/s1.vtt': [{ body: CUE_VTT, stallAfterBytes: 5 }, { body: CUE_VTT }],
+    });
+    vi.stubGlobal('fetch', fetch);
+    const subs = new HlsSubtitles();
+    const { video } = placeholder();
+
+    void subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+    await vi.advanceTimersByTimeAsync(1000);
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+    await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.SUBTITLE_FETCH_TIMEOUT + 4000);
+
+    expect(fetch.calls.filter(call => call.url === 'http://host/s1.vtt')).toHaveLength(2);
+    subs.stop();
+  });
+
+  it('reports a subtitle playlist that never answers once, as transient', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    vi.stubGlobal('fetch', faultFetch({ 'http://host/a.m3u8': { body: MASTER }, 'http://host/s.m3u8': { hang: true } }));
+    const onUnavailable = vi.fn();
+    const subs = new HlsSubtitles();
+
+    void subs.start(placeholder().video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500, onUnavailable });
+    await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.SUBTITLE_FETCH_TIMEOUT * 2);
+
+    expect(onUnavailable.mock.calls).toEqual([['timeout']]);
+    expect(isPermanentSubtitleFailure('timeout')).toBe(false);
+    subs.stop();
+  });
+
+  it('adds nothing for a segment that is not WebVTT', async () => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    vi.stubGlobal('fetch', faultFetch({
+      'http://host/a.m3u8': { body: MASTER },
+      'http://host/s.m3u8': { body: PLAYLIST },
+      'http://host/s0.vtt': { body: '<html>error</html>' },
+      'http://host/s1.vtt': { body: '<html>error</html>' },
+    }));
+    const { video, timeline } = placeholder();
+    const onUnavailable = vi.fn();
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500, onUnavailable });
+
+    expect(timeline.cues).toEqual([]);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    subs.stop();
+  });
+
+  it('logs the subtitle rendition by index, never its playlist URL', async () => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    serve({ 'http://host/a.m3u8': MASTER, 'http://host/s.m3u8': PLAYLIST });
+    const logged = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const subs = new HlsSubtitles();
+
+    await subs.start(placeholder().video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+    subs.stop();
+
+    const line = logged.mock.calls.map(args => args.join(' '))
+      .find(text => text.includes('subtitles on'));
+    logged.mockRestore();
+    expect(line).toContain('index=0');
+    expect(line).not.toContain('host');
+  });
+
+  describe('anchoring', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'] });
+      vi.stubGlobal('VTTCue', FakeVTTCue);
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('waits for the first clock position before pinning cue timing', async () => {
+      serve({
+        'http://host/a.m3u8': MASTER,
+        'http://host/s.m3u8': PLAYLIST,
+        'http://host/s0.vtt': 'WEBVTT\n',
+        'http://host/s1.vtt': CUE_VTT,
+      });
+      const { video, timeline } = placeholder();
+      let now = NaN;
+      const onAnchor = vi.fn();
+      const subs = new HlsSubtitles();
+
+      await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => now, onAnchor });
+      expect(timeline.cues).toEqual([]);
+      expect(onAnchor).not.toHaveBeenCalled();
+
+      now = 500;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(timeline.cues).toEqual([expect.objectContaining({ startTime: 509, endTime: 511 })]);
+      expect(onAnchor.mock.calls).toEqual([['clock-edge', 12]]);
+      subs.stop();
+    });
+
+    it('reports a clock that never reports a position once', async () => {
+      serve({ 'http://host/a.m3u8': MASTER, 'http://host/s.m3u8': PLAYLIST });
+      const { video } = placeholder();
+      const onClockWait = vi.fn();
+      const subs = new HlsSubtitles();
+
+      await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => NaN, onClockWait });
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(onClockWait).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(onClockWait.mock.calls).toEqual([[10000]]);
+      subs.stop();
+    });
+
+    it('keeps the pinned clock anchor when a seekable range appears', async () => {
+      const files: Record<string, string> = {
+        'http://host/a.m3u8': MASTER,
+        'http://host/s.m3u8': PLAYLIST,
+        'http://host/s0.vtt': 'WEBVTT\n',
+        'http://host/s1.vtt': 'WEBVTT\n',
+      };
+      serve(files);
+      const { video, timeline } = placeholder();
+      const subs = new HlsSubtitles();
+      await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500 });
+
+      Object.assign(video, { seekable: { length: 1, start: () => 0, end: () => 1000 } });
+      files['http://host/s.m3u8'] = `${PLAYLIST}\n#EXTINF:4,\ns2.vtt`;
+      files['http://host/s2.vtt'] = CUE_VTT;
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // s2 starts at P0+8s, so its cue at P0+9s stays on the clock mapping (513).
+      expect(timeline.cues).toEqual([expect.objectContaining({ startTime: 513, endTime: 515 })]);
+      subs.stop();
+    });
+
+    it('treats a refused segment as transient but still reports a refused playlist after it', async () => {
+      const files: Record<string, string | number> = {
+        'http://host/a.m3u8': MASTER,
+        'http://host/s.m3u8': PLAYLIST,
+        'http://host/s0.vtt': 404,
+        'http://host/s1.vtt': 'WEBVTT\n',
+      };
+      serve(files);
+      const { video } = placeholder();
+      const onUnavailable = vi.fn();
+      const subs = new HlsSubtitles();
+      await subs.start(video, 'http://host/a.m3u8', { name: 'l1' }, { clock: () => 500, onUnavailable });
+      expect(onUnavailable.mock.calls).toEqual([['segment_http_404']]);
+
+      files['http://host/s.m3u8'] = 404;
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(onUnavailable.mock.calls).toEqual([['segment_http_404'], ['http_404']]);
+      expect(isPermanentSubtitleFailure('segment_http_404')).toBe(false);
+      expect(isPermanentSubtitleFailure('http_404')).toBe(true);
+      subs.stop();
+    });
+  });
+
+  it.each([
+    ['a refused master', { 'http://host/a.m3u8': 403 }, 'http_403'],
+    ['an unreachable master', {}, 'network'],
+    ['a refused subtitle playlist', { 'http://host/a.m3u8': MASTER, 'http://host/s.m3u8': 403 }, 'http_403'],
+    ['a playlist without dates', {
+      'http://host/a.m3u8': MASTER,
+      'http://host/s.m3u8': '#EXTM3U\n#EXTINF:4,\ns0.vtt',
+    }, 'no_pdt'],
+  ])('reports %s once', async (_name, files, reason) => {
+    vi.stubGlobal('VTTCue', FakeVTTCue);
+    serve(files);
+    const { video, timeline } = placeholder();
+    const onUnavailable = vi.fn();
+    const subs = new HlsSubtitles();
+
+    await subs.start(video, 'http://host/a.m3u8', undefined, { clock: () => 500, onUnavailable });
+    subs.stop();
+
+    expect(onUnavailable.mock.calls).toEqual([[reason]]);
+    expect(timeline.cues).toEqual([]);
   });
 });

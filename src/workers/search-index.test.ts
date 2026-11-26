@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SearchWorkerIndex } from './search-index';
+import type { SearchQueryRequest, SearchQueryResponse } from './tasks';
 
 interface PostedSources {
   channels?: string[][];
@@ -29,6 +30,13 @@ function post(index: SearchWorkerIndex, sessionId: number, sources: PostedSource
   return accepted;
 }
 
+// With no index work pending, a query answers in the same turn.
+function query(index: SearchWorkerIndex, request: SearchQueryRequest): SearchQueryResponse | null {
+  const response = index.query(request);
+  if (response instanceof Promise) throw new Error('expected a synchronous query');
+  return response;
+}
+
 describe('SearchWorkerIndex', () => {
   it('indexes and ranks every search collection', () => {
     const index = new SearchWorkerIndex();
@@ -39,17 +47,33 @@ describe('SearchWorkerIndex', () => {
       series: ['XAlpha Series', 'Alpha Series'],
     })).toBe(true);
 
-    expect(index.query({
+    expect(query(index, {
       sessionId: 1,
       query: 'alpha',
       limit: 10,
       includeCatalog: true,
     })).toEqual({
-      channels: { indices: [1, 0], hasMore: false },
-      programmes: { indices: [1], hasMore: false },
-      movies: { indices: [1, 0], hasMore: false },
-      series: { indices: [1, 0], hasMore: false },
+      channels: { indices: [1, 0] },
+      programmes: { indices: [1] },
+      movies: { indices: [1, 0] },
+      series: { indices: [1, 0] },
     });
+  });
+
+  it('ranks an AI keyword by whole words and word starts, without typos', () => {
+    const index = new SearchWorkerIndex();
+    post(index, 1, {
+      channels: [['Charlie', 'News']],
+      programmes: [['Weekly Summary', 'News', 'Lo más visto de la semana.'], ['Marsh Life', 'Nature', ''], ['Dámaso Report', 'News', '']],
+      movies: ['Smarsh', 'Mars Trip'],
+      series: [],
+    });
+    const ask = (q: string, strict: boolean) => query(index, { sessionId: 1, query: q, limit: 10, includeCatalog: true, strict });
+    expect(ask('mars', false)?.programmes.indices).toEqual([1, 0]);
+    expect(ask('mars', true)?.programmes.indices).toEqual([1]);
+    expect(ask('mars', true)?.movies.indices).toEqual([1]);
+    // Accents still fold.
+    expect(ask('damaso', true)?.programmes.indices).toEqual([2]);
   });
 
   it('rejects stale index updates and queries', () => {
@@ -57,13 +81,13 @@ describe('SearchWorkerIndex', () => {
     post(index, 2, { channels: [['Alpha']] });
 
     expect(post(index, 1, { channels: [['Bravo']] }, false)).toBe(false);
-    expect(index.query({
+    expect(query(index, {
       sessionId: 1,
       query: 'alpha',
       limit: 10,
       includeCatalog: false,
     })).toBeNull();
-    expect(index.query({
+    expect(query(index, {
       sessionId: 2,
       query: 'alpha',
       limit: 10,
@@ -71,22 +95,33 @@ describe('SearchWorkerIndex', () => {
     })?.channels.indices).toEqual([0]);
   });
 
-  it('caps results and reports additional matches', () => {
+  it('caps results at the limit', () => {
     const index = new SearchWorkerIndex();
     post(index, 1, { movies: ['Alpha 1', 'Alpha 2', 'Alpha 3'] });
 
-    expect(index.query({
+    expect(query(index, {
       sessionId: 1,
       query: 'alpha',
       limit: 2,
       includeCatalog: true,
-    })?.movies).toEqual({ indices: [0, 1], hasMore: true });
+    })?.movies).toEqual({ indices: [0, 1] });
+  });
+
+  it('ranks a close fuzzy match above direct ones buried in long titles', () => {
+    // More direct matches than the limit, fewer than the fuzzy fill.
+    const buried = Array.from({ length: 150 }, () => [`${'x'.repeat(900)} alpha`, 'Drama']);
+    const index = new SearchWorkerIndex();
+    post(index, 1, { channels: [...buried, ['Alhpa', 'Drama']], programmes: [...buried, ['Alhpa', 'Drama']] });
+
+    const response = query(index, { sessionId: 1, query: 'alpha', limit: 100, includeCatalog: false });
+    expect(response?.channels.indices).toContain(150);
+    expect(response?.programmes.indices).toContain(150);
   });
 
   it('assembles a source from ordered chunks and serves it only once complete', () => {
     const index = new SearchWorkerIndex();
     post(index, 1, { channels: [['Old Alpha']] });
-    const ask = () => index.query({ sessionId: 1, query: 'alpha', limit: 10, includeCatalog: false });
+    const ask = () => query(index, { sessionId: 1, query: 'alpha', limit: 10, includeCatalog: false });
 
     expect(index.index({
       sessionId: 1,
@@ -104,7 +139,7 @@ describe('SearchWorkerIndex', () => {
   it('keeps serving the previous catalog until a refresh post completes', () => {
     const index = new SearchWorkerIndex();
     post(index, 1, { movies: ['Alpha Movie'], series: ['Alpha Series'] });
-    const ask = () => index.query({ sessionId: 1, query: 'alpha', limit: 10, includeCatalog: true });
+    const ask = () => query(index, { sessionId: 1, query: 'alpha', limit: 10, includeCatalog: true });
 
     index.index({
       sessionId: 1,
@@ -152,5 +187,37 @@ describe('SearchWorkerIndex', () => {
       sessionId: 2,
       chunk: { source: 'series', start: 1, total: 2, names: ['Alpha 2'] },
     })).toEqual({ accepted: false });
+  });
+
+  it('appends matches of the alternatives and the transliteration after the query\'s own', () => {
+    const index = new SearchWorkerIndex();
+    post(index, 1, {
+      channels: [['Bravo Quix', 'Sport'], ['Alpha Zorb', 'Sport'], ['Шорка', 'Sport']],
+      programmes: [['Quix Night', 'Sport']],
+      movies: ['Quix Movie', 'Zorb Movie'],
+      series: [],
+    });
+    const response = query(index, {
+      sessionId: 1, query: 'zorb', limit: 10, includeCatalog: true, alternatives: ['quix'],
+    });
+    expect(response?.channels.indices).toEqual([1, 0]);
+    expect(response?.movies.indices).toEqual([1, 0]);
+    expect(response?.programmes.indices).toEqual([0]);
+    expect(response?.expanded).toEqual(['quix']);
+
+    expect(query(index, { sessionId: 1, query: 'shorka', limit: 10, includeCatalog: true })?.channels.indices).toEqual([]);
+    const shorka = query(index, { sessionId: 1, query: 'shorka', limit: 10, includeCatalog: true, settled: true });
+    expect(shorka?.channels.indices).toEqual([2]);
+    expect(shorka?.expanded).toEqual(['шорка']);
+    expect(query(index, { sessionId: 1, query: 'shorka', limit: 10, includeCatalog: true })?.moreWhenSettled).toBe(true);
+    expect(shorka?.moreWhenSettled).toBeUndefined();
+    expect(query(index, { sessionId: 1, query: 'zorb', limit: 10, includeCatalog: true })?.expanded).toBeUndefined();
+  });
+
+  it('says a settled ranking adds nothing for a Latin query when no list uses Cyrillic', () => {
+    const index = new SearchWorkerIndex();
+    post(index, 1, { channels: [['Alpha', 'News']], programmes: [['Bravo Report', 'News']], movies: [], series: [] });
+    expect(query(index, { sessionId: 1, query: 'zorb', limit: 10, includeCatalog: true })?.moreWhenSettled).toBeUndefined();
+    expect(query(index, { sessionId: 1, query: 'kids', limit: 10, includeCatalog: true })?.moreWhenSettled).toBe(true);
   });
 });

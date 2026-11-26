@@ -14,6 +14,7 @@
 #   scripts/tv.sh shell                   # interactive shell
 #   scripts/tv.sh reboot                  # reboot the TV through Luna
 #   scripts/tv.sh logs [--app <id>] ...   # stream the app's DevTools console
+#   scripts/tv.sh logs --service ...      # tail the bundled service's log file
 #   scripts/tv.sh eval [--app <id>] '<js>'# evaluate JS in the app page (CDP);
 #                                         # also: --file <path.js>, or `-` for stdin
 #   scripts/tv.sh perf [--app <id>] ...   # CDP perf counters, recordings, GC, snapshots
@@ -22,7 +23,8 @@
 #   scripts/tv.sh input ...               # remote keys, pointer, wheel, wake
 #
 # Pick a non-default device with TV_DEVICE=<name>; override the expect timeout
-# with TV_TIMEOUT=<seconds> (default 120).
+# with TV_TIMEOUT=<seconds> (default 120; 0 lets a command run unbounded
+# while authentication still gives up after 120).
 set -uo pipefail
 
 action="${1:-}"; shift || true
@@ -100,8 +102,10 @@ export TV_KEY="$key_path" TV_PORT="$port" TV_HOST="$user@$ip" \
        TV_CONTROL_PATH="/tmp/webos-tv-%C"
 
 run_transport() {
-  expect <<'EOF'
-set timeout $env(TV_TIMEOUT)
+  expect -f /dev/fd/3 3<<'EOF'
+set command_timeout $env(TV_TIMEOUT)
+if {$command_timeout == 0} { set command_timeout -1 }
+set timeout [expr {$command_timeout < 0 ? 120 : $command_timeout}]
 set mode $env(TV_MODE)
 set interactive [expr {$mode eq "shell"}]
 set expected_disconnect 0
@@ -116,7 +120,8 @@ lappend opts -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 
 # Authenticate silently first so prompts never reach stdout; the command
 # then reuses the control connection without prompting.
-if {!$interactive} {
+proc authenticate {opts} {
+  global env timeout
   log_user 0
   spawn -noecho ssh -p $env(TV_PORT) {*}$opts $env(TV_HOST) true
   expect {
@@ -147,6 +152,9 @@ if {!$interactive} {
   log_user 1
 }
 
+authenticate $opts
+if {!$interactive} { set timeout $command_timeout }
+
 if {$mode eq "push" || $mode eq "pull"} {
   set args [list scp -P $env(TV_PORT) {*}$opts]
 } else {
@@ -169,8 +177,32 @@ switch -- $mode {
 }
 spawn -noecho {*}$args
 set ready 0
+set seen_output 0
 expect {
+  -re {PTY allocation request failed[^\r\n]*\r?\n} {
+    if {!$interactive} { exp_continue }
+    close
+    catch wait
+    puts stderr "tv.sh: remote PTY unavailable; using a shell without job control"
+    if {[catch {exec ssh -T -p $env(TV_PORT) {*}$opts $env(TV_HOST) {exec sh -i} <@stdin >@stdout 2>@stderr} message details]} {
+      set error_code [dict get $details -errorcode]
+      if {[lindex $error_code 0] eq "CHILDSTATUS"} { exit [lindex $error_code 2] }
+      puts stderr "tv.sh: $message"
+      exit 1
+    }
+    exit 0
+  }
+  -re {__TV_REBOOT_REQUESTED__} {
+    if {$env(TV_EXPECT_DISCONNECT) eq "1"} {
+      set expected_disconnect 1
+    }
+    exp_continue
+  }
+  -re {\n} { set seen_output 1; exp_continue }
   -re {[Pp]assphrase.*:} {
+    # Once a command prints, prompt-like text is its output, such as a log
+    # line quoting a password field.
+    if {!$interactive && $seen_output} { exp_continue }
     if {[string length $env(TV_PASSPHRASE)] == 0} {
       puts stderr "tv.sh: private key passphrase required"
       exit 1
@@ -182,6 +214,7 @@ expect {
     exp_continue
   }
   -re {[Pp]assword:} {
+    if {!$interactive && $seen_output} { exp_continue }
     if {[string length $env(TV_PASSWORD)] == 0} {
       puts stderr "tv.sh: login password required"
       exit 1
@@ -199,12 +232,6 @@ expect {
       exp_continue
     }
   }
-  -re {__TV_REBOOT_REQUESTED__} {
-    if {$env(TV_EXPECT_DISCONNECT) eq "1"} {
-      set expected_disconnect 1
-    }
-    exp_continue
-  }
   timeout {
     if {$interactive} {
       set ready 1
@@ -216,9 +243,7 @@ expect {
   eof {}
 }
 
-if {$ready} {
-  interact
-}
+if {$ready} { interact }
 catch wait result
 set status [lindex $result 3]
 if {$expected_disconnect && $status == 255} {
@@ -252,29 +277,15 @@ case "$action" in
   reboot)
     [ $# -eq 0 ] || { echo "usage: tv.sh reboot" >&2; exit 2; }
     export TV_MODE="run" TV_EXPECT_DISCONNECT="1"
-    TV_CMD=$(cat <<'EOF'
-NODE_PATH=/usr/lib/node_modules:/usr/lib/nodejs node -e '
-var Module=require("module"),originalLoad=Module._load;
-function noop(){}
-function logger(){return{log:noop,info:noop,warning:noop,error:noop};}
-var pmloglib={log:noop,info:noop,warning:noop,error:noop,Console:logger,Context:logger};
-Module._load=function(request,parent,isMain){
-  if(request==="pmloglib")return pmloglib;
-  return originalLoad.apply(this,arguments);
-};
-function createHandle(pb){
-  try{return new pb.Handle("");}
-  catch(singleArgumentError){return new pb.Handle("",true);}
-}
-var pb=require("palmbus"),handle=createHandle(pb);
-handle.call(
+    TV_CMD=$(node "$(dirname "$0")/tv-handle.mjs" <<'EOF'
+LUNA_HANDLE.call(
   "luna://com.webos.service.sleep/shutdown/machineReboot",
   JSON.stringify({reason:"remoteKey"})
 );
 console.log("__TV_REBOOT_REQUESTED__");
-setTimeout(function(){process.exit(0);},3000);'
+setTimeout(function(){process.exit(0);},3000);
 EOF
-)
+) || exit 1
     export TV_CMD
     echo "Rebooting TV..."
     run_transport

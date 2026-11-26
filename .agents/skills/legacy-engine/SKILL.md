@@ -7,7 +7,7 @@ description: Keep the app working on webOS 4's Chromium 53 — the compat gates,
 
 esbuild builds with `target: ['chrome53']`. Modern *syntax* is down-leveled;
 modern *APIs* are not, and they fail silently on a TV — often as a blank
-loading screen. **Don't change the target without reason.**
+screen. **Don't change the target without reason.**
 
 ## The two static gates
 
@@ -49,7 +49,19 @@ calls native.
 - `css/legacy-webos-base.css` is **auto-generated** by
   `scripts/css-transforms.mjs` on every build: `> * + *` margins for flex
   `gap` (missing on webOS 4/5/6) under `html.q-no-flex-gap`, and scroll-end
-  spacers under `html.q-scroll-end-padding`. Never hand-edit it; commit the
+  spacers under `html.q-scroll-end-padding`. A row with `flex-wrap: wrap`
+  gets right and bottom margins on every child instead, and the row a
+  negative bottom margin (its declared one less the gap) for the last
+  line, so wrapped lines neither indent nor touch; the parity test's
+  quirk-scope check skips those row rules on purpose, and the build
+  refuses any other bottom margin for such a row (narrowed, variant, or in
+  `@media`) and any variant that stops it wrapping. The last right margin
+  stays, since taking it back would overflow a scroller, so a line may
+  break up to one gap early; a row whose children grow to fill it, inside
+  padding that takes the overhang (`.xtream-fields`), takes it back by hand
+  in `legacy-webos-overrides.css`. Parity sees a row only in a scene that
+  makes it wrap or fill.
+  Never hand-edit it; commit the
   regenerated file. It is linked **first**, but the quirk class makes each
   rule more specific than a plain component rule, so a component rule that
   must still win (a `margin-left: auto` push, a `::after` opt-out) is
@@ -89,9 +101,8 @@ needs the spacers adds `q-scroll-end-padding` itself. Neither quirk names a
 grid: a single-row grid's generated margins sit under
 `@supports not (display: grid)`, since Chromium 66–83 has grid gap without
 flex gap. `scripts/css-transforms.test.mjs` rejects any `html.q-*` class
-missing from `QUIRK_CLASSES`. The classes land when `app.js` runs, after
-the first paint, so the static loading view also keeps an
-`@supports not (inset: 0)` copy of its gap margin in the overrides.
+missing from `QUIRK_CLASSES`. The classes land when `app.js` runs, before
+it shows any view, so no static markup may rely on a generated margin.
 `e2e/legacy-layout-parity.spec.ts` unscopes
 every quirk rule in place and fails on any element whose margins move, which
 is how an out-specified component rule surfaces.
@@ -165,6 +176,20 @@ degrades both axes from `scripts/chromium-53-simulation.mjs`:
   exercising app behavior — with `isChromium53()` from `e2e/helpers.ts`.
 - Playwright reuses a running preview server. After source changes, rebuild
   with `node esbuild.config.mjs --preview` before rerunning against it.
+- Never wait on wall time; a test that sleeps fails on a loaded machine.
+  - What depends on the time of day pins it: `pinClock(page)` holds
+    `NOW`, `startClock(page)` starts it there and lets it run. Fixtures may
+    spell out times on `NOW`'s day; every test runs in UTC.
+  - To show nothing more happens, run the app's own timers with
+    `runTimers(page, ms)` (or `runAiTimers` for AI requests) on a started
+    clock; `holdClock` stops it before a read that must beat an auto-hide.
+  - Otherwise wait for a signal: a state, a log event, a request, or
+    `afterQueuedTasks`. Take delays from `CONFIG` (exported by
+    `e2e/helpers.ts`), never copied numbers.
+  - `E2E_CPU_THROTTLE=4` runs pages at a quarter speed to find tests that
+    only pass on a fast machine.
+- E2E reads environment variables only in `playwright.config.ts`, which
+  lists each in `E2E_ENV`; specs and helpers import from there.
 - The simulation removes what the source declares but cannot reproduce
   layout or V8 differences at equal feature support; engine-level checks
   still need a real device (see the `webos-device` skill).

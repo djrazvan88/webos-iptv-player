@@ -8,7 +8,7 @@
   --text-muted: #666680;
   --scrollbar-thumb: #666680;
   --accent: #00d4ff;
-  --accent-dim: #0088aa;
+  --accent-dim: #007e9e;
   --accent-rgb: 0 212 255;
   --accent-glow: rgb(var(--accent-rgb) / 0.3);
   --channel-health-healthy: #63d89b;
@@ -30,10 +30,34 @@
   --catalog-focus-rgb: 91 140 255;
   --catalog-hero-scrim-rgb: 10 10 15;
   --catalog-sort-selected-bg: #007e9e;
-  --focus-ring: var(--accent);
+  /* The cards fanned behind a Continue Watching series tile. */
+  --catalog-stack: var(--text-muted);
+  --catalog-stack-near-opacity: 0.7;
+  --catalog-stack-far-opacity: 0.4;
   --radius: 8px;
+  --font-family: -apple-system, 'LG Smart UI', 'Helvetica Neue', Arial, sans-serif;
+  /* Body text weight; a custom theme can make it light. */
+  --font-weight-text: 400;
+  /* Guide timing colors: aired (with replay), on now, and upcoming. */
+  --past: #5fc99a;
+  --past-rgb: 95 201 154;
+  --live: #5fc99a;
+  --live-rgb: 95 201 154;
+  --future: #8c9cf0;
+  --future-rgb: 140 156 240;
+  /* Player overlay glass; custom themes change its opacity. */
+  --overlay-bg: rgba(30, 30, 50, 0.75);
+  --overlay-frosted-bg: rgba(244, 246, 249, 0.85);
   --transition: 0.2s ease;
   --font-scale: 1;
+}
+
+/* Focus follows the accent unless a custom theme sets its own. Declared on
+   every theme root so a swatch tile resolves its own accent. */
+:root,
+[data-theme] {
+  --focus-ring: var(--accent);
+  --focus-glow: var(--accent-glow);
 }
 
 .channel-health-status {
@@ -107,7 +131,9 @@ html[data-animation="essential"] .tab-bar-search-input,
 html[data-animation="essential"] .channel-scroll-thumb,
 html[data-animation="essential"] .epg-mapping-list,
 html[data-animation="essential"] .channel-health-progress-fill,
-html[data-animation="essential"] .osd-progress-bar {
+html[data-animation="essential"] .osd-progress-bar,
+html[data-animation="essential"] .tab-bar-progress-fill,
+html[data-animation="essential"] .detail-icon-label {
   transition-duration: 0.001ms !important;
 }
 
@@ -152,12 +178,29 @@ html, body {
   width: 1920px;
   height: 1080px;
   overflow: hidden;
-  font-family: -apple-system, 'LG Smart UI', 'Helvetica Neue', Arial, sans-serif;
+  font-family: var(--font-family);
+  font-weight: var(--font-weight-text);
   font-size: 24px;
   line-height: 1.4;
   color: var(--text-primary);
   background: var(--bg-primary);
   -webkit-font-smoothing: antialiased;
+}
+
+/* `bolder` over light text would barely stand out; this is what it gives
+   over regular text. */
+b,
+strong {
+  font-weight: 700;
+}
+
+/* Controls take the text weight too, as they would the 400 they default to;
+   any rule with its own weight still wins. */
+button,
+input,
+textarea,
+select {
+  font-weight: var(--font-weight-text);
 }
 
 .view {
@@ -185,36 +228,8 @@ h3 {
   margin-bottom: 12px;
 }
 
-/* Loading */
-.loading-container {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  gap: 24px;
-}
-
-.loading-spinner {
-  width: 64px;
-  height: 64px;
-  border: 4px solid var(--border);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-.loading-text {
-  font-size: 28px;
-  color: var(--text-secondary);
-}
-
 /* Buttons */
-button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row) {
+button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row):not(.theme-editor-color) {
   transform-origin: center;
   transition:
     transform 160ms ease,
@@ -225,8 +240,8 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
     color var(--transition);
 }
 
-button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row):not(.search-icon):not(.catalog-remove-mark):hover,
-button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row):not(.search-icon):not(.catalog-remove-mark).focused {
+button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row):not(.theme-editor-color):not(.search-icon):not(.catalog-remove-mark):not(.detail-icon-btn):hover,
+button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggle):not(.epg-reminder-entry):not(.parental-row):not(.live-category-row):not(.theme-editor-color):not(.search-icon):not(.catalog-remove-mark):not(.detail-icon-btn).focused {
   transform: scale(1.03);
 }
 
@@ -262,6 +277,27 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   font-size: 26px;
 }
 
+/* Marks an AI action or AI-made text inline with its label: sized and colored
+   by the label, and inside its line box so the row never grows. */
+.ai-icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-right: 0.5em;
+  vertical-align: -0.15em;
+}
+.ai-icon.is-title-mark {
+  /* The mark before a translated title matches the "✦ AI translation" label's. */
+  font-size: 16px;
+  vertical-align: middle;
+}
+.ai-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
+}
+
 /* Toast */
 .toast {
   position: fixed;
@@ -293,7 +329,7 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   padding: 20px 26px 16px;
   /* Same surface as the player OSD (palette in player.css), which it shares the
      screen with; `[data-overlay]` swaps both to frosted at once. */
-  background: rgba(30, 30, 50, 0.75);
+  background: var(--overlay-bg);
   border: 1px solid rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(16px);
   border-radius: var(--radius);
@@ -409,6 +445,11 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   display: block;
 }
 
+/* The Luna pipeline's picture shows through the placeholder's window. */
+#video-player.luna-media {
+  background: transparent;
+}
+
 /* Program-reminder & catch-up resume prompts — overlay modals */
 .reminder-prompt,
 .catchup-resume-prompt,
@@ -443,7 +484,8 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 40px 48px;
-  max-width: 720px;
+  /* Grows with the text size, so a line keeps its words together at 150. */
+  max-width: calc(720px * var(--font-scale));
   text-align: center;
 }
 
@@ -454,6 +496,11 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   color: var(--text-primary);
   font-size: 30px;
   margin: 0 0 32px;
+}
+
+/* A message of two sentences breaks between them. */
+.confirmation-message {
+  white-space: pre-line;
 }
 
 .reminder-buttons,
@@ -486,7 +533,7 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
   border-color: var(--focus-ring);
   background: var(--accent-dim);
   color: #fff;
-  box-shadow: 0 0 12px var(--accent-glow);
+  box-shadow: 0 0 12px var(--focus-glow);
 }
 
 .confirmation-title {
@@ -513,6 +560,11 @@ button:not(:disabled):not(.account-avatar):not(.toggle-option):not(.source-toggl
 }
 .sleep-message {
   color: var(--text-secondary);
+}
+
+.confirmation-btn:disabled {
+  cursor: default;
+  opacity: 0.38;
 }
 
 /* EPG reminder bell badge — dim on any future program (affordance), accent once set */

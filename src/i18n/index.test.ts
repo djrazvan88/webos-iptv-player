@@ -16,10 +16,10 @@ describe('i18n', () => {
   it('returns and interpolates English messages', () => {
     expect(t('channel.recentlyWatched')).toBe('Recently Watched');
     expect(tp('channel.count', 12)).toBe('12 channels');
-    expect(t('app.loadingChannelsProgress', {
-      processed: 1024,
-      kept: 512,
-    })).toBe('Loading channels… 1024 processed, 512 kept');
+    expect(t('channel.resumeAt', {
+      channel: 'ch1',
+      position: '12:34',
+    })).toBe('ch1 - Resume at 12:34');
   });
 
   it('resolves supported Simplified Chinese system locales', () => {
@@ -293,5 +293,22 @@ describe('i18n', () => {
       setLocale(DEFAULT_LOCALE);
     }
     expect(t('preview.timeLeft', { minutes: 5 })).toBe('5 min left');
+  });
+
+  it('keeps the AI genres estimate\'s counts from wrapping apart from their units in every locale', () => {
+    try {
+      for (const { value } of localeOptions()) {
+        setLocale(value);
+        const estimate = t('settings.aiProgramGenresEstimate', { count: 6 });
+        // "24 hours" stays one unit, and the count never starts a line alone.
+        expect(estimate, value).toMatch(/24\u00a0\S/);
+        expect(estimate, value).toMatch(/(\u00a0|：)6$/);
+        for (const count of [1, 2, 5]) {
+          expect(tp('parental.aiRequests', count), value).not.toMatch(/\d /);
+        }
+      }
+    } finally {
+      setLocale(DEFAULT_LOCALE);
+    }
   });
 });

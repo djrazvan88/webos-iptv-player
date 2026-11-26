@@ -1,8 +1,5 @@
-import { test, expect, type Page } from './helpers';
+import { test, expect, type Page, liveLoaded, pinClock } from './helpers';
 
-test.use({ timezoneId: 'UTC' });
-
-const NOW = new Date('2024-03-09T12:00:00Z');
 
 function playlist(name: string, stream: string, epgUrl = '', group = 'News'): string {
   return [
@@ -22,7 +19,7 @@ function epg(name: string, title: string): string {
 }
 
 async function setup(page: Page): Promise<void> {
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
   await page.route('**/list.m3u', (route) => route.fulfill({
     status: 200,
     contentType: 'application/x-mpegurl',
@@ -84,7 +81,7 @@ async function setup(page: Page): Promise<void> {
 test('each playlist channel uses its own EPG when XMLTV ids collide', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
@@ -111,7 +108,7 @@ test('applies the saved time correction only to its EPG source', async ({ page }
     }));
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
@@ -128,7 +125,7 @@ test('applies the saved time correction only to its EPG source', async ({ page }
 test('filters EPG channels by source, group, and channel name', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
@@ -154,7 +151,7 @@ test('filters EPG channels by source, group, and channel name', async ({ page })
 test('Back closes EPG filters before leaving the guide', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
@@ -168,13 +165,13 @@ test('Back closes EPG filters before leaving the guide', async ({ page }) => {
   await expect(page.locator('#view-epg')).toBeVisible();
 
   await page.keyboard.press('Escape');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 });
 
 test('an open groups menu holds the only ring, which returns to its button on Back', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
   await expect(page.locator('#view-epg')).toBeVisible();
@@ -196,7 +193,7 @@ test('an open groups menu holds the only ring, which returns to its button on Ba
 test('Blue leaves EPG search without stale keyboard focus', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));

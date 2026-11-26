@@ -5,6 +5,7 @@ import { KeyHandler } from './navigation/key-handler';
 import { PlaylistService } from './services/playlist-service';
 import { isFireTvNative } from './utils/platform';
 import { EpgService } from './services/epg-service';
+import { ProgramGenres } from './services/program-genres';
 import { ChannelHealthService } from './services/channel-health';
 import { StorageService } from './services/storage-service';
 import {
@@ -39,7 +40,7 @@ import { matchName, parseRemoteOpen, resolveRemoteChannel, type RemoteOpen } fro
 import { HomeAssistantSync, notifyHomeAssistant, type HaCatalog } from './services/home-assistant-sync';
 import { loadSeriesCategories, loadVodCategories } from './services/xtream-catalog';
 import { SleepTimer, SLEEP_TIMER_EXTEND_MINUTES, type SleepTimerChoice } from './services/sleep-timer';
-import { TabBar, type Section, sectionForView } from './components/tab-bar';
+import { TabBar, type Section, sectionForView, syncTabBarOverArt } from './components/tab-bar';
 import { Movies } from './components/movies';
 import { Series } from './components/series';
 import { Search } from './components/search';
@@ -60,9 +61,9 @@ import { setDisplayTz } from './utils/time';
 import { initTheme, applyTheme, applyOverlayStyle, applyTextSize } from './services/theme-service';
 import { applyAnimationMode } from './services/motion-service';
 import { channelKey, groupDisplayLabel } from './utils/channel';
-import { isSourceEnabled } from './utils/playlist';
+import { isSourceEnabled, playlistLoadFraction } from './utils/playlist';
 import { truncate } from './utils/text';
-import { $, show, hide } from './utils/dom';
+import { $, show, hide, afterNextPaint } from './utils/dom';
 import { createLogger, installGlobalErrorHandlers, logEnvironment } from './utils/logger';
 import { FocusRing } from './navigation/focus-ring';
 import { Focus, type FocusScope } from './navigation/focus-scope';
@@ -81,7 +82,7 @@ const log = createLogger('App');
 const SLEEP_POWER_OFF_TIMEOUT_MS = 5000;
 
 type ViewName = 'channels' | 'player' | 'epg' | 'settings' | 'parental-controls' | 'reminders'
-  | 'loading' | 'movies' | 'series' | 'search';
+  | 'movies' | 'series' | 'search';
 
 class App {
   private views!: Record<ViewName, HTMLElement>;
@@ -140,10 +141,17 @@ class App {
   private playlistRefreshIntervalMs: number | null | undefined;
   private playlistRefreshPromise: Promise<void> | null = null;
   // The load confirmation toast owns the screen until loadData() settles.
+  // A Home Assistant open that arrived while the list was still loading.
+  private pendingRemote: RemoteOpen | null = null;
   private loadingData = false;
+  // A newer loadData() supersedes an older one still running.
+  private loadGeneration = 0;
+  private userActions = 0;
   private epgRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private epgRefreshIntervalMs: number | null | undefined;
   private epgChannelReloadTimer: ReturnType<typeof setTimeout> | null = null;
+  // Bumped to abandon a startup guide restore still waiting for the first paint.
+  private epgStartGeneration = 0;
   private readonly searchPrewarm = new SearchIndexPrewarmer(() => this.searchPrewarmSources());
 
   async init(): Promise<void> {
@@ -159,8 +167,6 @@ class App {
     this.searchPrewarm.watchSourceWrites();
     initLocale(StorageService.getLocalePreference());
     applyAnimationMode(StorageService.getAnimationMode());
-    const initialLoadingText = $('#loading-text');
-    if (initialLoadingText) initialLoadingText.textContent = t('common.loading');
     initTheme();
     this.views = {
       channels: $('#view-channels')!,
@@ -172,7 +178,6 @@ class App {
       movies: $('#view-movies')!,
       series: $('#view-series')!,
       search: $('#view-search')!,
-      loading: $('#view-loading')!,
     };
 
     this.channelList = new ChannelList(
@@ -182,6 +187,7 @@ class App {
           this.livePreview.selectChannel(idx, catchup, scope, mode),
         onChannelsChanged: () => {
           this.player.syncCurrentIndex();
+          ProgramGenres.scopeChanged();
           this.scheduleEpgReload();
         },
         onEpgMappingChanged: () => this.scheduleEpgReload(),
@@ -244,7 +250,10 @@ class App {
     this.settings = new Settings(
       this.views.settings,
       (action) => this.onSettingsSaved(action),
-      () => this.player.syncCurrentIndex(),
+      () => {
+        this.player.syncCurrentIndex();
+        ProgramGenres.scopeChanged();
+      },
       () => this.openReminderManager('settings'),
       () => this.openParentalControls(),
       (name, proceed) => this.authorizeLiveEditing(name, proceed),
@@ -272,6 +281,10 @@ class App {
       toggleFavorite: channel => this.toggleChannelFavorite(channel),
     });
     window.addEventListener('resize', () => this.livePreview.refreshLayout());
+    // Pointer clicks and wheel scrolls never reach handleKey.
+    const countAction = (): void => { this.userActions++; };
+    document.addEventListener('mousedown', countAction, true);
+    document.addEventListener('nav:wheel', countAction, true);
     ParentalControlService.subscribe(concealmentChanged =>
       this.onParentalLocksChanged(concealmentChanged));
     document.addEventListener('visibilitychange', () => {
@@ -293,6 +306,8 @@ class App {
       () => this.player.getCurrentIndex(),
       (idx, catchup, scope) => this.playChannel(idx, catchup, scope),
       () => this.player.getCurrentCatchupStart(),
+      // The OSD's Green hint gives way to the sidebar's favorite.
+      () => this.player.refreshOsd(),
     );
     this.menu = new PlayerMenu(
       this.views.player,
@@ -308,6 +323,14 @@ class App {
       (rate) => this.player.setPlaybackRate(rate),
       () => this.player.subtitleSearchAvailable(),
       () => this.player.openSubtitleSearch(),
+      () => this.player.getAspectRatio(),
+      (mode) => this.player.setAspectRatio(mode),
+      () => this.player.getQualityMenu(),
+      (pick) => this.player.setQualityOverride(pick),
+      () => this.player.subtitleTranslationLabel(),
+      (target) => this.player.translateSubtitles(target),
+      () => this.player.refreshOsd(),
+      () => this.player.subtitleTranslationLanguages(),
       {
         state: () => {
           const state = this.sleepTimer.state();
@@ -450,7 +473,9 @@ class App {
     // Register a retail-safe callback immediately. If Developer Mode is
     // detected below, the same named activities are replaced with alerts.
     ReminderService.reschedulePending();
-    await this.loadData();
+    // A "Watch now" launch tunes its own channel, so the last one must not
+    // start first, early or once the list is in.
+    await this.loadData(false, !ReminderService.launchesChannel(this.coldLaunchParams()));
     // Cold launch from a "Watch now" alert: channels are loaded now, so tune.
     this.handleLaunchParams(this.coldLaunchParams());
     this.haSync.start();
@@ -648,9 +673,12 @@ class App {
   private queueDeviceSetupSync(): Promise<void> {
     this.deviceSetupSync = this.deviceSetupSync
       .then(async () => {
-        if (await SetupClient.applyPendingActions()) {
-          await this.onSettingsSaved('reload');
-        }
+        // Subtitle and AI settings need no reload; an open Settings form
+        // shows them at once, so its Save can't write the old values back.
+        // Settings may sit under Reminders, which returns to it without a
+        // re-render; updating its form while hidden keeps a later Save right.
+        const reload = await SetupClient.applyPendingActions(changed => this.settings.applyExternalChanges(changed));
+        if (reload) await this.onSettingsSaved('reload');
       })
       .catch(err => log.error('Device setup sync failed:', err));
     return this.deviceSetupSync;
@@ -809,6 +837,7 @@ class App {
   }
 
   private stopEpgRefresh(): void {
+    this.epgStartGeneration++;
     if (this.epgChannelReloadTimer !== null) {
       clearTimeout(this.epgChannelReloadTimer);
       this.epgChannelReloadTimer = null;
@@ -879,6 +908,8 @@ class App {
     const delayMs = delayOverride ?? PlaylistService.getNextRefreshDelayMs(intervalMs);
     this.playlistRefreshTimer = setTimeout(() => {
       this.playlistRefreshTimer = null;
+      // A running loadData() replaces the channels and reschedules when done.
+      if (this.loadingData) return;
       void this.queuePlaylistRefresh();
     }, delayMs);
   }
@@ -939,17 +970,30 @@ class App {
     }
   }
 
-  private async loadData(forceEpgRefresh = false): Promise<void> {
+  private async loadData(forceEpgRefresh = false, autoPlay = true): Promise<void> {
     const done = log.time('loadData');
+    const generation = ++this.loadGeneration;
+    const superseded = (): boolean => generation !== this.loadGeneration;
+    // A load this one replaced leaves its progress behind.
+    this.tabBar.endLoadProgress();
     this.loadingData = true;
-    show(this.views.loading);
     this.stopEpgRefresh();
     this.stopPlaylistRefresh();
-    if (this.playlistRefreshPromise) await this.playlistRefreshPromise;
+    if (this.playlistRefreshPromise) {
+      // The background refresh may take a while; show the load has begun.
+      this.tabBar.setLoadProgress(0);
+      await this.playlistRefreshPromise;
+    }
+    if (superseded()) {
+      done();
+      return;
+    }
 
     this.applyDisplayTz();
     this.epgGrid.resetDay(); // re-pick today; a tz change invalidates the remembered day index
 
+    const actionsAtStart = this.userActions;
+    this.search.beginChannelLoad();
     try {
       const playlists = StorageService.getPlaylists();
       log.info('Configured playlists:', playlists.length);
@@ -964,27 +1008,107 @@ class App {
         this.tabBar.setSections(false);
         this.tabBar.setAccounts([], '');
         this.channelList.render();
-        this.showView('settings');
         this.settings.render();
+        this.showView('settings');
         showToast(t('app.welcome'));
         return;
       }
 
-      const loadingText = $('#loading-text');
-      if (loadingText) loadingText.textContent = t('app.loadingChannels');
+      const dockTabs = (): void => {
+        const enabled = StorageService.getPlaylists().filter(isSourceEnabled);
+        const xtreamAccounts = enabled.filter((p) => p.source === 'xtream' && p.xtream);
+        this.tabBar.setSections(enabled.some((p) => p.source === 'xtream'));
+        this.tabBar.setAccounts(xtreamAccounts, this.activeXtreamAccount()?.id ?? '');
+      };
+      // Live shows at once and the keys work throughout: its list fills in
+      // as channels arrive, with the progress along the tab bar.
+      let loadFraction = 0;
       let lastProgressAt = 0;
-      await PlaylistService.load(progress => {
-        if (!loadingText) return;
-        const now = Date.now();
-        if (now - lastProgressAt < 250) return;
-        lastProgressAt = now;
-        loadingText.textContent = t('app.loadingChannelsProgress', {
-          processed: progress.channelsProcessed,
-          kept: progress.channelsKept,
-        });
-      });
+      dockTabs();
+      this.channelList.setLoading(true);
+      this.epgGrid.setLoading(true);
+      this.showView('channels');
+      this.channelList.render();
+      this.tabBar.setLoadProgress(loadFraction);
+      let arrivalTimer: number | null = null;
+      const renderArrivals = (): void => {
+        arrivalTimer = null;
+        if (this.isCurrentView('channels')) this.channelList.render();
+        else if (this.isCurrentView('epg')) this.epgGrid.render();
+      };
+      // The first channels replace the loading message without waiting,
+      // and take focus unless the user has already moved it.
+      let shownChannels = false;
+      const showFirstChannels = (): boolean => {
+        if (shownChannels) return false;
+        shownChannels = true;
+        renderArrivals();
+        if (this.isCurrentView('channels') && this.userActions === actionsAtStart
+          && !this.tabBar.focused) {
+          this.channelList.highlightEntryPoint();
+        }
+        return true;
+      };
+      // Auto-play resumes the last channel once, as soon as it is known.
+      let autoPlayDecided = false;
+      const playLastChannel = (index: number): void => {
+        autoPlayDecided = true;
+        const last = PlaylistService.channels[index];
+        // A locked channel must not open a PIN prompt over a cold start.
+        if (last && ParentalControlService.decision(liveParentalRequest(last)).allowed) {
+          log.info('Auto-play resuming last channel index', index);
+          this.playChannel(index);
+        }
+      };
+      // Its exact stream plays as soon as it arrives; anything less waits
+      // for the whole list.
+      const arrivingLast = autoPlay && StorageService.getAutoPlay()
+        ? StorageService.getLastChannel()
+        : null;
+      let scannedForLast = 0;
+      const playArrivedLastChannel = (): void => {
+        if (!arrivingLast || autoPlayDecided || this.userActions !== actionsAtStart) return;
+        const index = PlaylistService.findArrivedLastChannel(arrivingLast, scannedForLast);
+        scannedForLast = PlaylistService.channels.length;
+        if (index >= 0) playLastChannel(index);
+      };
+      const onChannels = (): void => {
+        if (superseded()) return;
+        // An emptied list (a reload starting, a source failing) clears at once.
+        if (!PlaylistService.channels.length) {
+          if (arrivalTimer !== null) clearTimeout(arrivalTimer);
+          renderArrivals();
+          // The next source's first channels show and take focus at once.
+          shownChannels = false;
+          scannedForLast = 0;
+          // A channel playing from the old list no longer sits at its index.
+          this.player.syncCurrentIndex();
+          return;
+        }
+        const first = showFirstChannels();
+        playArrivedLastChannel();
+        if (first) return;
+        if (arrivalTimer === null) {
+          arrivalTimer = window.setTimeout(renderArrivals, CONFIG.PLAYLIST_ARRIVAL_RENDER_MS);
+        }
+      };
+      try {
+        await PlaylistService.load(progress => {
+          if (superseded()) return;
+          const now = Date.now();
+          if (now - lastProgressAt < CONFIG.PLAYLIST_PROGRESS_UPDATE_MS) return;
+          lastProgressAt = now;
+          loadFraction = playlistLoadFraction(progress, CONFIG.PLAYLIST_PROGRESS_SCALE_BYTES);
+          this.tabBar.setLoadProgress(loadFraction);
+        }, { onChannels });
+      } finally {
+        if (arrivalTimer !== null) clearTimeout(arrivalTimer);
+      }
+      if (superseded()) return;
+      this.tabBar.setLoadProgress(1);
       this.player.syncCurrentIndex();
       await ChannelHealthService.initialize();
+      if (superseded()) return;
       log.info('Channels loaded:', PlaylistService.channels.length,
         '| groups:', PlaylistService.groups.length,
         '| epgSources:', PlaylistService.epgSources);
@@ -994,20 +1118,11 @@ class App {
         log.warn('No EPG sources configured');
         EpgService.reset();
       }
-      const epgChannels = PlaylistService.getEpgEligibleChannels();
-      if (epgSources.length) {
-        await EpgService.restoreCached(epgSources, epgChannels);
-      }
-
-      const hasXtream = StorageService.getPlaylists()
-        .some((p) => p.source === 'xtream' && isSourceEnabled(p));
-      this.tabBar.setSections(hasXtream);
-      const xtreamAccounts = StorageService.getPlaylists()
-        .filter((p) => p.source === 'xtream' && p.xtream && isSourceEnabled(p));
-      this.tabBar.setAccounts(xtreamAccounts, this.activeXtreamAccount()?.id ?? '');
-
-      this.showView('channels');
-      this.channelList.render();
+      dockTabs();
+      this.channelList.setLoading(false);
+      this.epgGrid.setLoading(false);
+      if (!showFirstChannels()) renderArrivals();
+      this.sidebar.refresh();
 
       showToast(tp('app.channelsLoaded', PlaylistService.channels.length));
       // Let the load confirmation finish before a new-category notice replaces it.
@@ -1015,57 +1130,99 @@ class App {
 
       this.scanReminders();
       ReminderService.reschedulePending();
+      // Reminders opened during the load list their channels once they arrive.
+      if (this.isCurrentView('reminders')) this.reminderManager.refresh();
+      else if (this.isCurrentView('settings')) this.settings.refreshReminderCount();
+      else if (this.isCurrentView('parental-controls')) this.parentalControls.refreshChannels();
 
-      if (StorageService.getAutoPlay()) {
+      // Someone who started browsing during the load keeps their place.
+      if (autoPlay && !autoPlayDecided && StorageService.getAutoPlay()
+        && this.userActions === actionsAtStart) {
         // The per-stream key survives customization and provider reshuffles.
-        const lastCh = PlaylistService.resolveLastChannelIndex(
-          StorageService.getLastChannelKey(),
-          StorageService.getLastChannel(),
-        );
-        const last = PlaylistService.channels[lastCh];
-        // A locked channel must not open a PIN prompt over a cold start.
-        if (last && ParentalControlService.decision(liveParentalRequest(last)).allowed) {
-          log.info('Auto-play resuming last channel index', lastCh);
-          this.playChannel(lastCh);
-        }
+        playLastChannel(PlaylistService.resolveLastChannelIndex(StorageService.getLastChannel()));
       }
 
       if (epgSources.length) {
-        if (forceEpgRefresh) {
-          EpgService.refresh(() => this.refreshEpgDependentViews(), true)
-            .then(() => {
-              this.refreshEpgDependentViews();
-              this.scheduleEpgRefresh(
-                true,
-                StorageService.getEpgRefreshIntervalMs() ?? undefined,
-              );
-            }, (err) => {
-              log.error('EPG load failed:', err);
-              this.scheduleEpgRefresh(
-                true,
-                StorageService.getEpgRefreshIntervalMs() ?? undefined,
-              );
-            });
-        } else if (StorageService.getEpgRefreshIntervalMs() === null) {
-          EpgService.refresh(() => this.refreshEpgDependentViews())
-            .then(() => {
-              this.refreshEpgDependentViews();
-            }, err => log.error('Initial EPG load failed:', err));
-        } else {
-          this.scheduleEpgRefresh(true);
-        }
+        this.startEpgAfterPaint(
+          epgSources,
+          PlaylistService.getEpgEligibleChannels(),
+          forceEpgRefresh,
+        );
       }
       this.schedulePlaylistRefresh(true);
       this.searchPrewarm.schedule('startup');
+      // The progress ends only once Live has all it shows.
+      this.tabBar.endLoadProgress();
     } catch (err) {
+      if (superseded()) return;
       log.error('loadData failed:', err);
-      this.showView('settings');
-      this.settings.render();
+      // Someone already browsing what arrived keeps their place.
+      if (this.userActions === actionsAtStart && this.isCurrentView('channels')) {
+        this.settings.render();
+        this.showView('settings');
+      }
       showToast(t('app.loadFailed'));
     } finally {
-      this.loadingData = false;
-      hide(this.views.loading);
+      if (!superseded()) {
+        this.loadingData = false;
+        this.tabBar.endLoadProgress();
+        this.channelList.setLoading(false);
+        this.epgGrid.setLoading(false);
+        // A Search opened during the load searched only what had arrived,
+        // and shows that more may come until this reruns it.
+        void this.search.refreshChannels();
+        const remote = this.pendingRemote;
+        this.pendingRemote = null;
+        if (remote) this.openRemote(remote);
+      }
       done();
+    }
+  }
+
+  // Reading the cached guide blocks the main thread for seconds on a large
+  // playlist, so the channel list paints first and the guide follows it.
+  private startEpgAfterPaint(
+    sources: EpgSource[],
+    channels: Channel[],
+    forceRefresh: boolean,
+  ): void {
+    const generation = this.epgStartGeneration;
+    // A render error must not skip the refreshes, or the guide stays stale.
+    const start = (): void => {
+      if (generation !== this.epgStartGeneration) return;
+      try {
+        this.refreshEpgDependentViews();
+      } catch (err) {
+        log.error('Rendering the restored guide failed:', err);
+      }
+      this.startEpgRefresh(forceRefresh);
+    };
+    void EpgService.restoreCached(sources, channels, afterNextPaint()).then(start);
+  }
+
+  private startEpgRefresh(force: boolean): void {
+    if (force) {
+      EpgService.refresh(() => this.refreshEpgDependentViews(), true)
+        .then(() => {
+          this.refreshEpgDependentViews();
+          this.scheduleEpgRefresh(
+            true,
+            StorageService.getEpgRefreshIntervalMs() ?? undefined,
+          );
+        }, (err) => {
+          log.error('EPG load failed:', err);
+          this.scheduleEpgRefresh(
+            true,
+            StorageService.getEpgRefreshIntervalMs() ?? undefined,
+          );
+        });
+    } else if (StorageService.getEpgRefreshIntervalMs() === null) {
+      EpgService.refresh(() => this.refreshEpgDependentViews())
+        .then(() => {
+          this.refreshEpgDependentViews();
+        }, err => log.error('Initial EPG load failed:', err));
+    } else {
+      this.scheduleEpgRefresh(true);
     }
   }
 
@@ -1114,14 +1271,18 @@ class App {
     this.player.closeSubtitleSearch(); // never let the subtitle overlay linger across a view change
     this.player.closeSubtitleOffset(); // never let the subtitle-sync overlay linger across a view change
     this.epgGrid.dismissPrompt(); // never let the catch-up prompt linger across a view change
+    if (name !== 'epg') this.epgGrid.releaseTranslation();
+    if (name !== 'channels') this.channelList.releaseTranslation();
+    if (name !== 'search') this.search.releaseTranslation();
     this.search.dismissPrompt();
     this.settings.dismissPrompt();
     this.reminderManager.dismissPrompt();
     for (const [key, el] of Object.entries(this.views)) {
-      if (key === 'loading') continue;
       if (key === name) show(el);
       else hide(el);
     }
+    syncTabBarOverArt();
+    if (name === 'search') this.search.syncTranslation();
 
     if (name === 'player') {
       if (this.viewStack[this.viewStack.length - 1] !== name) this.viewStack.push(name);
@@ -1130,7 +1291,7 @@ class App {
     }
 
     // The docked tab bar shows on the section views and hides on the full-screen
-    // player / EPG (and the loading splash), which render edge-to-edge.
+    // player / EPG, which render edge-to-edge.
     const section = sectionForView(name);
     this.tabBar.setShown(section !== null);
 
@@ -1260,6 +1421,9 @@ class App {
     const details = this.searchDetailViews.size;
     this.searchDetailViews.clear();
     this.showView(rv);
+    // Search can set reminders and the guide can learn its time zone while
+    // hidden; the guide repaints only what changed.
+    if (rv === 'epg') this.epgGrid.render();
     if (reopen) this[reopen].leaveDeepLink();
     const account = this.activeXtreamAccount();
     log.debug(
@@ -1299,21 +1463,21 @@ class App {
     this.epgGrid.focusChannel(this.player.getCurrentIndex());
     this.showView('epg');
     this.epgGrid.render(true);
-    const renderEpg = () => {
-      this.refreshEpgDependentViews();
-      this.epgGrid.render();
-    };
-    EpgService.refresh(renderEpg).then(() => {
-      renderEpg();
-    });
+    const renderEpg = () => this.refreshEpgDependentViews();
+    EpgService.refresh(renderEpg).then(renderEpg);
   }
 
   private refreshEpgDependentViews(): void {
     this.applyDisplayTz();
     this.channelList.render();
+    // A Guide opened before its programs arrived shows none until redrawn.
+    if (this.isCurrentView('epg')) this.epgGrid.render();
+    else this.epgGrid.releaseStaleChannels();
     this.livePreview.refresh();
+    this.player.refreshOsd();
     void this.search.refreshPrograms();
     this.searchPrewarm.schedule('epg');
+    ProgramGenres.schedule();
   }
 
   private openReminderManager(origin: 'settings' | 'epg'): void {
@@ -1485,6 +1649,7 @@ class App {
       this.player.syncCurrentIndex();
       this.search.invalidateCatalog();
     }
+    ProgramGenres.scopeChanged();
     const current = this.viewStack[this.viewStack.length - 1];
     if (current === 'channels') this.channelList.render();
     else if (current === 'epg') this.epgGrid.render();
@@ -1609,6 +1774,12 @@ class App {
   private handleLaunchParams(raw: unknown): void {
     const remote = parseRemoteOpen(raw);
     if (remote) {
+      // Groups and channels exist only once the list is in: a relaunch that
+      // lands during a load opens when it ends.
+      if (this.loadingData && (remote.kind === 'group' || remote.kind === 'channel')) {
+        this.pendingRemote = remote;
+        return;
+      }
       this.openRemote(remote);
       return;
     }
@@ -1712,6 +1883,7 @@ class App {
   }
 
   private handleKey(action: Action, event?: NumberEvent): void {
+    this.userActions++;
     const currentView = this.viewStack[this.viewStack.length - 1];
     const owner = Focus.owner();
 
@@ -1784,7 +1956,8 @@ class App {
         } else if (this.menu.visible) {
           // Let the menu step out of its audio sub-menu before closing.
           if (!this.menu.handleBack()) this.menu.hide();
-        } else if (!this.player.hideOsdForBack() && !this.livePreview.returnFromFullscreen(true)) {
+        } else if (!this.player.cancelScrub() && !this.player.hideOsdForBack()
+            && !this.livePreview.returnFromFullscreen(true)) {
           this.player.handleAction('back');
         }
         return;
@@ -2146,8 +2319,11 @@ class App {
       this.search.invalidateCatalog();
       this.applyDisplayTz();
       this.epgGrid.resetDay();
-      this.scheduleEpgRefresh();
-      this.schedulePlaylistRefresh();
+      // A running load schedules both once its channels are all in.
+      if (!this.loadingData) {
+        this.scheduleEpgRefresh();
+        this.schedulePlaylistRefresh();
+      }
     }
     this.channelList.render();
     this.showView('channels');

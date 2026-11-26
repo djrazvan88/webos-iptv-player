@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from 'vitest';
 import type { Channel, VodPlayback } from '../types';
 
 const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
   pipeline: {
     load: vi.fn(), destroy: vi.fn(), setVideoElement: vi.fn(),
     currentLoadToken: vi.fn(() => 1), videoLabel: vi.fn(() => 'video'),
+    isLunaActive: vi.fn(() => false), isLunaPending: vi.fn(() => false), isSourcePending: vi.fn(() => false), isProxyPending: vi.fn(() => false),
+    canEscalate: vi.fn(() => false),
+    isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false),
+    notePlaying: vi.fn(), isProxied: vi.fn(() => false),
   },
   tracks: {
     resetForLoad: vi.fn(), suspend: vi.fn(), stop: vi.fn(), attachVod: vi.fn(),
@@ -43,11 +47,12 @@ vi.mock('../services/epg-service', () => ({
 }));
 vi.mock('../services/storage-service', () => ({
   StorageService: {
-    setLastChannel: vi.fn(), setLastChannelKey: vi.fn(),
+    getLastChannel: vi.fn(() => null), setLastChannel: vi.fn(),
     setCatchupProgress: vi.fn(), setResume: vi.fn(),
     touchRecentlyWatchedLive: vi.fn(),
     getChannelCycleMode: vi.fn(() => 'global'),
     getLiveReconnectAttempts: vi.fn(() => 3),
+    getAspectRatio: vi.fn(() => 'auto'),
   },
 }));
 vi.mock('../services/media-probe', () => ({
@@ -58,7 +63,13 @@ vi.mock('./toast', () => ({ showToast: vi.fn() }));
 import { Player } from './player';
 import { CONFIG } from '../config';
 import { StorageService } from '../services/storage-service';
-import { channelKey } from '../utils/channel';
+import {
+  channelExactStreamIdentity,
+  channelExactStreamKey,
+  channelKey,
+  channelStreamKey,
+} from '../utils/channel';
+import { ParentalControlService, liveParentalRequest } from '../services/parental-control';
 
 const channels: Channel[] = [1, 2].map((index) => ({
   id: `ch${index}`, name: `Channel ${index}`, logo: '', group: '',
@@ -69,15 +80,16 @@ const channels: Channel[] = [1, 2].map((index) => ({
 const catchup = { start: 1_000_000, end: 1_000_120, title: 'Program 1', description: '', icon: '' };
 const vod: VodPlayback = {
   url: 'http://host/movie', title: 'Movie 1', poster: '', accountId: 'a1',
-  itemId: 'm1', kind: 'movie', subtitles: [], resumeSecs: 0, onBack: () => {},
+  itemId: 'm1', kind: 'vod', subtitles: [], resumeSecs: 0, onBack: () => {},
 };
 
 let player: Player;
 let video: HTMLVideoElement;
 let container: HTMLElement;
-let onStateChanged: ReturnType<typeof vi.fn>;
-let canResume: ReturnType<typeof vi.fn>;
-let listenerRegistrations: ReturnType<typeof vi.spyOn<typeof document, 'addEventListener'>>;
+type PlayerArgs = ConstructorParameters<typeof Player>;
+let onStateChanged: Mock<NonNullable<PlayerArgs[5]>>;
+let canResume: Mock<NonNullable<PlayerArgs[6]>>;
+let listenerRegistrations: MockInstance<Document['addEventListener']>;
 
 function currentVideo(): HTMLVideoElement {
   return player.getVideoElement()!;
@@ -132,8 +144,8 @@ beforeEach(() => {
   });
   playlist.getByGroup.mockReturnValue(playlist.channels);
   vi.mocked(StorageService.getChannelCycleMode).mockReturnValue('global');
-  onStateChanged = vi.fn();
-  canResume = vi.fn(() => true);
+  onStateChanged = vi.fn<NonNullable<PlayerArgs[5]>>();
+  canResume = vi.fn<NonNullable<PlayerArgs[6]>>(() => true);
   player = new Player(container, vi.fn(), vi.fn(), () => true, vi.fn(), onStateChanged, canResume);
   listenerRegistrations = vi.spyOn(document, 'addEventListener');
   player.init(video);
@@ -210,6 +222,22 @@ describe('Player live preview', () => {
     expect(player.getCurrentIndex()).toBe(0);
   });
 
+  it('moves the saved last channel\'s index with its reordered channel', () => {
+    player.enterLivePreview();
+    player.play(0);
+    const calls = vi.mocked(StorageService.setLastChannel).mock.calls;
+    const saved = calls[calls.length - 1][0];
+    vi.mocked(StorageService.getLastChannel).mockReturnValue(saved);
+    playlist.channels = [channels[1], channels[0]];
+    vi.mocked(StorageService.setLastChannel).mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(player.getCurrentIndex()).toBe(1);
+    expect(StorageService.setLastChannel).toHaveBeenCalledWith({ ...saved, index: 1 });
+    vi.mocked(StorageService.getLastChannel).mockReturnValue(null);
+  });
+
   it('retunes a replacement channel when its signed URL was refreshed', () => {
     const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
     playlist.channels = [oldChannel];
@@ -224,7 +252,47 @@ describe('Player live preview', () => {
     expect(player.getCurrentChannel()).toBe(replacement);
     expect(player.getCurrentIndex()).toBe(0);
     expect(pipeline.load).toHaveBeenCalledOnce();
-    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, replacement.extras, undefined);
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, replacement.extras, { headers: {} });
+  });
+
+  it('keeps playing a rebound channel whose URL carries the current time', () => {
+    const timed = { ...channels[0], url: `${channels[0].url}?now={lutc}` };
+    playlist.channels = [timed];
+    player.enterLivePreview();
+    player.play(0);
+    const replacement = { ...timed };
+    playlist.channels = [replacement];
+    pipeline.load.mockClear();
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => (clock += 1000));
+
+    player.syncCurrentIndex();
+
+    expect(player.getCurrentChannel()).toBe(replacement);
+    expect(pipeline.load).not.toHaveBeenCalled();
+  });
+
+  it('retunes a replacement channel whose stream options changed', () => {
+    const oldChannel = { ...channels[0], extras: { 'http-referrer': 'http://host/a' } };
+    playlist.channels = [oldChannel];
+    player.enterLivePreview();
+    player.play(0);
+    const replacement = { ...oldChannel, extras: { 'http-referrer': 'http://host/b' } };
+    playlist.channels = [replacement];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(player.getCurrentChannel()).toBe(replacement);
+    expect(pipeline.load).toHaveBeenCalledOnce();
+  });
+
+  it('hands the channel headers to the pipeline', () => {
+    playlist.channels = [{ ...channels[0], httpHeaders: { Referer: 'http://host/' } }];
+    pipeline.load.mockClear();
+    player.play(0);
+    expect(pipeline.load).toHaveBeenCalledWith(channels[0].url, null,
+      { headers: { Referer: 'http://host/' } });
   });
 
   it('retunes a refreshed URL without asking for the PIN again', () => {
@@ -265,6 +333,84 @@ describe('Player live preview', () => {
     player.suspend();
     player.resume();
     expect(authorize).toHaveBeenLastCalledWith(channels[0], expect.any(Function), true, false);
+  });
+
+  it('unloads a paused Luna stream on suspend and restarts it on resume', () => {
+    player.play(0);
+    pipeline.isLunaActive.mockReturnValue(true);
+    pipeline.load.mockClear();
+    try {
+      player.suspend();
+      expect(pipeline.destroy).toHaveBeenCalled();
+      player.resume();
+      expect(pipeline.load).toHaveBeenCalledOnce();
+    } finally {
+      pipeline.isLunaActive.mockReturnValue(false);
+    }
+  });
+
+  it('unloads a Luna stream still preparing its DRM on suspend and restarts it on resume', () => {
+    player.play(0);
+    pipeline.isLunaPending.mockReturnValue(true);
+    pipeline.load.mockClear();
+    try {
+      player.suspend();
+      expect(pipeline.destroy).toHaveBeenCalled();
+      player.resume();
+      expect(pipeline.load).toHaveBeenCalledOnce();
+    } finally {
+      pipeline.isLunaPending.mockReturnValue(false);
+    }
+  });
+
+  it('unloads a stream whose proxy session is still opening on suspend and restarts it on resume', () => {
+    player.play(0);
+    pipeline.isProxyPending.mockReturnValue(true);
+    pipeline.load.mockClear();
+    try {
+      player.suspend();
+      expect(pipeline.destroy).toHaveBeenCalled();
+      player.resume();
+      expect(pipeline.load).toHaveBeenCalledOnce();
+    } finally {
+      pipeline.isProxyPending.mockReturnValue(false);
+    }
+  });
+
+  it('places a Luna picture in the 1920x1080 app space', () => {
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(960);
+    player.setVideoDisplay({ left: 440, top: 80, width: 480, height: 270 });
+    expect(pipeline.setLunaDisplay)
+      .toHaveBeenLastCalledWith({ x: 880, y: 160, width: 960, height: 540 });
+    player.setVideoDisplay(null);
+    expect(pipeline.setLunaDisplay).toHaveBeenLastCalledWith('full');
+  });
+
+  it('hands a live preview header channel to the pipeline in the preview rect', () => {
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1920);
+    playlist.channels = [{ ...channels[0], httpHeaders: { Referer: 'http://host/' } }];
+    player.enterLivePreview();
+    player.setVideoDisplay({ left: 440, top: 80, width: 480, height: 270 });
+    pipeline.load.mockClear();
+    player.play(0);
+    expect(pipeline.load).toHaveBeenCalledWith(channels[0].url, null,
+      { headers: { Referer: 'http://host/' } });
+    expect(pipeline.setLunaDisplay)
+      .toHaveBeenLastCalledWith({ x: 440, y: 80, width: 480, height: 270 });
+  });
+
+  it('starts a full-screen load at full screen, never resizing the outgoing pipeline', () => {
+    player.enterLivePreview();
+    player.setVideoDisplay({ left: 440, top: 80, width: 480, height: 270 });
+    player.play(0);
+    expect(pipeline.setLunaDisplay).not.toHaveBeenLastCalledWith('full');
+
+    player.exitLivePreview();
+    pipeline.setLunaDisplay.mockClear();
+    player.play(1);
+    expect(pipeline.setLunaDisplay).toHaveBeenCalledWith('full');
+    expect(pipeline.setLunaDisplay.mock.invocationCallOrder[0])
+      .toBeGreaterThan(pipeline.load.mock.invocationCallOrder.at(-1)!);
   });
 
   it('restores live audio when expanding without touching playback state', () => {
@@ -468,5 +614,411 @@ describe('Player live preview', () => {
     expect(player.getLivePlaybackSnapshot()).toEqual({
       channel: channels[0], muted: false, status: 'loading',
     });
+  });
+});
+
+describe('Player Luna resume', () => {
+  const resumeEvents = () => vi.mocked(console.log).mock.calls
+    .map(args => args.join(' ')).filter(text => text.includes('event=playback.luna.resume '));
+
+  function withAuthorizer(authorize: (channel: Channel, action: () => void) => boolean): void {
+    player.stop();
+    player = new Player(
+      container, vi.fn(), vi.fn(), () => true, vi.fn(), onStateChanged, canResume, authorize,
+    );
+    player.init(document.querySelector('video')!);
+  }
+
+  function suspendPausedLuna(): void {
+    player.play(0);
+    pipeline.isLunaActive.mockReturnValue(true);
+    (player as unknown as { userPaused: boolean }).userPaused = true;
+    vi.spyOn(currentVideo(), 'paused', 'get').mockReturnValue(true);
+    player.suspend();
+    pipeline.isLunaActive.mockReturnValue(false);
+  }
+
+  // The re-pause settles only when the test says UMS answered.
+  function holdPause(): () => void {
+    let land = () => {};
+    const landed = new Promise<void>((resolve) => { land = resolve; });
+    vi.spyOn(currentVideo(), 'pause').mockReturnValue(landed as unknown as undefined);
+    return land;
+  }
+
+  it('keeps a paused Luna restore through a PIN asked on resume', () => {
+    let deferred: (() => void) | null = null;
+    let allowed = true;
+    withAuthorizer((_channel, action) => {
+      if (allowed) { action(); return true; }
+      deferred = action;
+      return false;
+    });
+    suspendPausedLuna();
+    allowed = false;
+
+    player.resume();
+    expect(deferred).not.toBeNull();
+    (deferred as unknown as () => void)();
+    playing();
+
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('stays silent until a paused Luna restore has paused again', async () => {
+    suspendPausedLuna();
+    player.resume();
+    expect(currentVideo().muted).toBe(true);
+    expect(player.getLivePlaybackSnapshot()?.muted).toBe(false);
+
+    const land = holdPause();
+    pipeline.isLunaActive.mockReturnValue(true);
+    playing();
+    await Promise.resolve();
+    expect(currentVideo().muted).toBe(true);
+
+    land();
+    await vi.waitFor(() => expect(currentVideo().muted).toBe(false));
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1 path=luna')]);
+  });
+
+  it('keeps the user\'s mute after a paused Luna restore', async () => {
+    player.play(0);
+    currentVideo().muted = true;
+    pipeline.isLunaActive.mockReturnValue(true);
+    (player as unknown as { userPaused: boolean }).userPaused = true;
+    vi.spyOn(currentVideo(), 'paused', 'get').mockReturnValue(true);
+    player.suspend();
+    pipeline.isLunaActive.mockReturnValue(false);
+
+    player.resume();
+    playing();
+    await Promise.resolve();
+
+    expect(currentVideo().muted).toBe(true);
+    player.stop();
+    player.play(0);
+    expect(currentVideo().muted).toBe(true);
+  });
+
+  it('restores a Luna resume after the playlist rebinds the channel while hidden', () => {
+    suspendPausedLuna();
+    const replacement = { ...channels[0] };
+    playlist.channels = [replacement, channels[1]];
+    player.syncCurrentIndex();
+    expect(player.getCurrentChannel()).toBe(replacement);
+
+    player.resume();
+    playing();
+
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1 path=native')]);
+  });
+  it('waits for the return to retune a hidden Luna session whose token rotated', () => {
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    player.play(0);
+    vi.spyOn(currentVideo(), 'duration', 'get').mockReturnValue(60);
+    pipeline.lunaClock.mockReturnValueOnce((() => 11) as unknown as null);
+    suspendPausedLuna();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(pipeline.load).not.toHaveBeenCalled();
+    expect(player.getCurrentChannel()).toBe(replacement);
+    player.resume();
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, null, { headers: {} });
+    expect((player as unknown as { pendingResumeSecs: number }).pendingResumeSecs).toBe(11);
+    playing();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('asks a hidden session for the PIN of a locked stand-in only on return', () => {
+    let deferred: (() => void) | null = null;
+    let allowed = true;
+    const authorize = vi.fn((_channel: Channel, action: () => void) => {
+      if (allowed) { action(); return true; }
+      deferred = action;
+      return false;
+    });
+    withAuthorizer(authorize);
+    const current: Channel = {
+      ...channels[0], group: 'g1', playlistIds: ['p1'], httpHeaders: { Referer: 'http://host/a' },
+    };
+    const locked: Channel = { ...channels[0], group: 'g2', playlistIds: ['p1'] };
+    playlist.channels = [current];
+    suspendPausedLuna();
+    allowed = false;
+    authorize.mockClear();
+    vi.spyOn(ParentalControlService, 'decision')
+      .mockReturnValue({ allowed: false, concealed: false, reason: 'parent' });
+    playlist.channels = [locked];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(authorize).not.toHaveBeenCalled();
+    expect(pipeline.load).not.toHaveBeenCalled();
+    player.resume();
+    expect(authorize).toHaveBeenCalledWith(locked, expect.any(Function), false, true);
+    expect(pipeline.load).not.toHaveBeenCalled();
+    (deferred as unknown as () => void)();
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    playing();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('retunes a session hidden while paused only once visible again', () => {
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    player.play(0);
+    player.suspend();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(pipeline.load).not.toHaveBeenCalled();
+    player.resume();
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(player.getCurrentChannel()).toBe(replacement);
+  });
+
+  it('asks for the PIN and keeps the pause when a paused hidden session retunes', () => {
+    let deferred: (() => void) | null = null;
+    let allowed = true;
+    const authorize = vi.fn((_channel: Channel, action: () => void) => {
+      if (allowed) { action(); return true; }
+      deferred = action;
+      return false;
+    });
+    withAuthorizer(authorize);
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    player.play(0);
+    (player as unknown as { userPaused: boolean }).userPaused = true;
+    vi.spyOn(currentVideo(), 'paused', 'get').mockReturnValue(true);
+    player.suspend();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    player.syncCurrentIndex();
+    allowed = false;
+    authorize.mockClear();
+    pipeline.load.mockClear();
+
+    player.resume();
+
+    expect(authorize).toHaveBeenCalledWith(replacement, expect.any(Function), false, true);
+    expect(pipeline.load).not.toHaveBeenCalled();
+    expect(vi.mocked(console.log).mock.calls.map(args => args.join(' '))
+      .filter(text => text.includes('event=parental.playback.relocked')))
+      .toEqual([expect.stringContaining('reason=resume')]);
+    (deferred as unknown as () => void)();
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, null, { headers: {} });
+    const pause = vi.spyOn(currentVideo(), 'pause');
+    playing();
+    expect(pause).toHaveBeenCalled();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('keeps the pause when an unlocked paused hidden session retunes', () => {
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    player.play(0);
+    (player as unknown as { userPaused: boolean }).userPaused = true;
+    vi.spyOn(currentVideo(), 'paused', 'get').mockReturnValue(true);
+    player.suspend();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    player.syncCurrentIndex();
+    pipeline.load.mockClear();
+
+    player.resume();
+
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    const pause = vi.spyOn(currentVideo(), 'pause');
+    playing();
+    expect(pause).toHaveBeenCalled();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('keeps a pending paused restore when hidden again before it lands', () => {
+    player.play(0);
+    vi.spyOn(currentVideo(), 'duration', 'get').mockReturnValue(60);
+    pipeline.lunaClock.mockReturnValueOnce((() => 11) as unknown as null);
+    suspendPausedLuna();
+    player.resume();
+    pipeline.isLunaActive.mockReturnValue(true);
+    vi.spyOn(currentVideo(), 'duration', 'get').mockReturnValue(60);
+    pipeline.lunaClock.mockReturnValueOnce((() => 0) as unknown as null);
+    vi.spyOn(currentVideo(), 'paused', 'get').mockReturnValue(false);
+
+    player.suspend();
+    pipeline.isLunaActive.mockReturnValue(false);
+    player.resume();
+
+    expect((player as unknown as { pendingResumeSecs: number }).pendingResumeSecs).toBe(11);
+    playing();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  function finiteAt(position: number, paused: boolean): void {
+    const element = currentVideo();
+    vi.spyOn(element, 'duration', 'get').mockReturnValue(60);
+    vi.spyOn(element, 'paused', 'get').mockReturnValue(paused);
+    element.currentTime = position;
+    (player as unknown as { userPaused: boolean }).userPaused = paused;
+  }
+
+  it('keeps the pause and position when a refresh lands after resume', () => {
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    suspendPausedLuna();
+    player.resume();
+    playing();
+    finiteAt(20, true);
+    pipeline.load.mockClear();
+    player.syncCurrentIndex();
+    expect(pipeline.load).not.toHaveBeenCalled();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    vi.mocked(console.log).mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, null, { headers: {} });
+    expect((player as unknown as { pendingResumeSecs: number }).pendingResumeSecs).toBe(20);
+    expect(currentVideo().muted).toBe(true);
+    const pause = vi.spyOn(currentVideo(), 'pause');
+    playing();
+    expect(pause).toHaveBeenCalled();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+
+  it('keeps a playing finite stream playing at its position when its token rotates', () => {
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    player.play(0);
+    playing();
+    finiteAt(20, false);
+    playlist.channels = [{ ...oldChannel, url: `${channels[0].url}?token=new` }];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect((player as unknown as { pendingResumeSecs: number }).pendingResumeSecs).toBe(20);
+    expect(currentVideo().muted).toBe(false);
+    const pause = vi.spyOn(currentVideo(), 'pause');
+    playing();
+    expect(pause).not.toHaveBeenCalled();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=0')]);
+  });
+
+  it('plays the refreshed copy when a token rotates while resume waits for the PIN', () => {
+    let deferred: (() => void) | null = null;
+    let allowed = true;
+    withAuthorizer((_channel, action) => {
+      if (allowed) { action(); return true; }
+      deferred = action;
+      return false;
+    });
+    const oldChannel = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [oldChannel];
+    suspendPausedLuna();
+    allowed = false;
+    player.resume();
+    const replacement = { ...oldChannel, url: `${channels[0].url}?token=new` };
+    playlist.channels = [replacement];
+    player.syncCurrentIndex();
+    pipeline.load.mockClear();
+
+    (deferred as unknown as () => void)();
+
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, null, { headers: {} });
+    expect(player.getCurrentChannel()).toBe(replacement);
+    playing();
+    expect(resumeEvents()).toEqual([expect.stringContaining('paused=1')]);
+  });
+});
+
+describe('Player channel rebind', () => {
+  it('saves the last channel stream so autoplay can pick it among shared keys', () => {
+    const channel: Channel = { ...channels[0], httpHeaders: { Referer: 'http://host/a' } };
+    playlist.channels = [channel];
+
+    player.play(0);
+
+    expect(StorageService.setLastChannel).toHaveBeenCalledWith(
+      expect.objectContaining({ index: 0, stream: channelStreamKey(channel) }));
+  });
+
+  it('keeps the playing copy among copies that differ only by a token', () => {
+    const copyA = { ...channels[0], url: `${channels[0].url}?token=A` };
+    const copyB = { ...channels[0], url: `${channels[0].url}?token=B` };
+    playlist.channels = [copyA, copyB];
+    playlist.resolveChannelKey.mockImplementation((key: string, _stream?: string,
+      _prefer?: (channel: Channel) => boolean, exact?: string) => {
+      const shared = playlist.channels.filter(item => channelKey(item) === key);
+      const channel = shared.find(item => channelExactStreamIdentity(item) === exact) ?? shared[0];
+      return channel ? { channel, channelIndex: playlist.channels.indexOf(channel) } : null;
+    });
+    player.play(1);
+    expect(StorageService.setLastChannel).toHaveBeenCalledWith(
+      expect.objectContaining({ index: 1, exact: channelExactStreamKey(copyB) }));
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(pipeline.load).not.toHaveBeenCalled();
+    expect(player.getCurrentChannel()).toBe(copyB);
+    expect(player.getCurrentIndex()).toBe(1);
+  });
+
+  it('asks for the PIN when a rebind falls back to a locked channel sharing the key', () => {
+    let deferred: (() => void) | null = null;
+    let allowed = true;
+    const authorize = vi.fn((_channel: Channel, action: () => void) => {
+      if (allowed) { action(); return true; }
+      deferred = action;
+      return false;
+    });
+    const onBack = vi.fn();
+    player.stop();
+    player = new Player(
+      container, onBack, vi.fn(), () => true, vi.fn(), onStateChanged, canResume, authorize,
+    );
+    player.init(document.querySelector('video')!);
+    const current: Channel = {
+      ...channels[0], group: 'g1', playlistIds: ['p1'], httpHeaders: { Referer: 'http://host/a' },
+    };
+    const locked: Channel = { ...channels[0], group: 'g2', playlistIds: ['p1'] };
+    playlist.channels = [current];
+    player.play(0);
+    allowed = false;
+    authorize.mockClear();
+    const lockedParents = JSON.stringify(liveParentalRequest(locked).parents);
+    vi.spyOn(ParentalControlService, 'decision').mockImplementation(request =>
+      JSON.stringify(request.parents) === lockedParents
+        ? { allowed: false, concealed: false, reason: 'parent' }
+        : { allowed: true });
+    playlist.channels = [locked];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex();
+
+    expect(authorize).toHaveBeenCalledWith(locked, expect.any(Function), false, true);
+    expect(pipeline.load).not.toHaveBeenCalled();
+    expect(onBack).toHaveBeenCalledOnce();
+    (deferred as unknown as () => void)();
+    expect(pipeline.load).toHaveBeenCalledOnce();
+    expect(player.getCurrentChannel()).toBe(locked);
   });
 });

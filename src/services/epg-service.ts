@@ -6,15 +6,28 @@ import type {
   ParsedEpg,
   Programme,
 } from '../types';
+import { nameShape, rankSimilar, SAME_NAME, type NameShape } from './epg-guide-similarity';
 import { fetchAndParseXMLTV } from '../parsers/xmltv-loader';
 import { createLogger } from '../utils/logger';
 import { EpgTimeIndex } from '../utils/epg-time-index';
+import { yieldToEventLoop } from '../utils/yield';
 import { CONFIG } from '../config';
 import { getCachedEpg, setCachedEpg } from './idb-cache';
+import { releaseHeldRecord } from './held-records';
 import type { CachedEpgFilter } from './idb-cache';
 import { ChannelCustomizationService } from './channel-customization';
 import { channelKey } from '../utils/channel';
 import { StorageService } from './storage-service';
+import { catchupNeedsIdUncached } from '../utils/catchup-url';
+import type { SearchGuideSource } from '../workers/tasks';
+import {
+  guideChannelKey,
+  indexGuideChannelName,
+  matchGuideChannel,
+  sourceAppliesToChannel,
+  splitEpgChannelKey,
+  type GuideMatchLookup,
+} from './epg-channel-match';
 
 const log = createLogger('EPG');
 
@@ -22,9 +35,22 @@ interface SourceState {
   data: ParsedEpg;
   timestamp: number;
   needsRefresh: boolean;
+  /** The data came from a parser that reads program catch-up ids. */
+  catchupIdsKnown: boolean;
   mappingIndex?: PreparedEpgMappingSearchEntry[];
   /** Timestamp of the epg-cache record holding `data`'s programme arrays. */
   cacheTimestamp?: number;
+  /**
+   * That record holds `data` exactly, so a Search index built from it under
+   * that timestamp matches what this service shows.
+   */
+  cacheExact?: boolean;
+  /** A feed cut off before </tv>: shown, never cached, and replaceable. */
+  incomplete?: boolean;
+  /** The key of the filter `data` was parsed or narrowed for. */
+  filterKey?: string;
+  /** A feed that ended early was turned away; refresh no sooner than this unless forced. */
+  retryAfter?: number;
 }
 
 /** Where a channel's programmes live in the epg-cache store. */
@@ -40,13 +66,75 @@ interface ProgrammeOrigin {
   state: SourceState;
 }
 
+/** A loaded source as the last index rebuild saw it, by encoded URL. */
+interface IndexedSource {
+  source: EpgSource;
+  state: SourceState;
+  offsetMs: number;
+  /** Time-shifted copies, made on first lookup so their identity holds. */
+  shifted: Map<string, Programme[]>;
+}
+
+/** A per-channel offset copy of a base channel's programmes. */
+interface DerivedEntry {
+  channel: EpgChannel | undefined;
+  programmes: Programme[];
+  origin: ProgrammeOrigin | null;
+}
+
+function ownValue<T>(record: Record<string, T> | null, key: string): T | undefined {
+  return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function shiftProgrammes(programmes: Programme[], deltaMs: number): Programme[] {
+  return programmes.map(programme => ({
+    ...programme,
+    start: new Date(programme.start.getTime() + deltaMs),
+    stop: new Date(programme.stop.getTime() + deltaMs),
+  }));
+}
+
 /** The playlist channels a source is parsed down to. */
 interface SourceFilter {
   ids: Set<string>;
   names: Set<string>;
+  /** The channels among these whose catch-up URL needs program catch-up ids. */
+  catchupIds: Set<string>;
+  catchupNames: Set<string>;
+  /** Fingerprint of the inputs it was built from; see `FilterKey`. */
+  key: string;
 }
 
 type CacheRestoreResult = 'missing' | 'fresh' | 'stale';
+
+/** Filters built from one set of playlist channels and channel mappings. */
+interface FilterMemo {
+  channels: Channel[] | null;
+  mapped: string;
+  mappedIds: string[];
+  bySource: Map<string, SourceFilter>;
+  /** Keys taken without building the filter, by `filterSourceKey`. */
+  keys: Map<string, string>;
+}
+
+// A filter walks every playlist channel; on a TV that is seconds of work, so
+// it yields between slices instead of blocking input for the whole walk.
+const FILTER_SLICE_MS = 12;
+const FILTER_SLICE_CHECK = 256;
+// Below this a walk costs well under a slice, so it runs at once.
+const FILTER_SYNC_MAX_CHANNELS = 4096;
+
+function nextTask(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+function emptyFilterMemo(): FilterMemo {
+  return { channels: null, mapped: '', mappedIds: [], bySource: new Map(), keys: new Map() };
+}
+
+function filterSourceKey(source: EpgSource): string {
+  return `${source.kind}|${source.playlistIds.join(',')}|${source.url}`;
+}
 
 export interface EpgMappingCandidate {
   id: string;
@@ -66,14 +154,213 @@ interface PreparedEpgMappingSearchEntry {
   fields: string[];
 }
 
-function sourceAppliesToChannel(source: EpgSource, channel: Channel): boolean {
-  return (source.kind === 'manual' && source.playlistIds.length === 0)
-    || source.playlistIds.some((id) => channel.playlistIds.includes(id));
+
+// Name shapes per guide entry's fields, which the mapping index keeps between calls.
+const shapeCache = typeof WeakMap === 'function' ? new WeakMap<string[], NameShape[]>() : null;
+
+function fieldShapes(fields: string[]): NameShape[] {
+  const known = shapeCache?.get(fields);
+  if (known) return known;
+  const shapes = fields.map(nameShape);
+  shapeCache?.set(fields, shapes);
+  return shapes;
 }
 
+// A large guide's names and aliases took the longest task of a warm launch
+// to index at once, so they are indexed a slice at a time. A message task
+// yields without the timer clamp that tens of slices would add up.
+async function buildNameIndexSliced(channels: ParsedEpg['channels']): Promise<Map<string, string[]>> {
+  const index = new Map<string, string[]>();
+  const ids = Object.keys(channels);
+  let sliceStart = Date.now();
+  for (let i = 0; i < ids.length; i++) {
+    if (i % FILTER_SLICE_CHECK === 0 && Date.now() - sliceStart >= FILTER_SLICE_MS) {
+      await yieldToEventLoop();
+      sliceStart = Date.now();
+    }
+    const id = ids[i];
+    const channel = channels[id];
+    indexGuideChannelName(index, channel.name, id);
+    const aliases = channel.aliases;
+    if (aliases) for (const alias of aliases) indexGuideChannelName(index, alias, id);
+  }
+  return index;
+}
+
+function servedBy(playlistIds: Set<string>, channel: Channel): boolean {
+  for (const id of channel.playlistIds) if (playlistIds.has(id)) return true;
+  return false;
+}
+
+function filterServes(source: EpgSource): (channel: Channel) => boolean {
+  if (source.kind === 'manual' && source.playlistIds.length === 0) return () => true;
+  const playlistIds = new Set(source.playlistIds);
+  return channel => servedBy(playlistIds, channel);
+}
+
+function addToFilter(
+  filter: SourceFilter,
+  channel: Channel,
+  needsCatchupIds: boolean,
+  source: EpgSource,
+): void {
+  if (channel.id) filter.ids.add(channel.id);
+  // A rename keeps the source name, and findChannelId matches either one.
+  if (channel.name) filter.names.add(channel.name.toLowerCase());
+  if (channel.sourceName) filter.names.add(channel.sourceName.toLowerCase());
+  if (!needsCatchupIds) return;
+  if (channel.id) filter.catchupIds.add(channel.id);
+  if (channel.name) filter.catchupNames.add(channel.name.toLowerCase());
+  if (channel.sourceName) filter.catchupNames.add(channel.sourceName.toLowerCase());
+  // A mapped guide channel is where this channel's programs, and ids, come from.
+  const mapped = mappedEpgIdIn(source, channel);
+  if (mapped) filter.catchupIds.add(mapped);
+}
+
+function mappedEpgIdIn(source: EpgSource, channel: Channel): string | null {
+  const key = ChannelCustomizationService.overrideFor(channelKey(channel))?.epgChannelId;
+  const mapped = key ? splitEpgChannelKey(key) : null;
+  return mapped?.url === source.url ? mapped.id : null;
+}
+
+
+function emptyFilter(mappedIds: string[]): SourceFilter {
+  return {
+    ids: new Set(mappedIds),
+    names: new Set(),
+    catchupIds: new Set(),
+    catchupNames: new Set(),
+    key: '',
+  };
+}
+
+/**
+ * Hashes every input a source's filter is built from, so equal keys mean
+ * equal filters. A boot compares it with the key cached beside the guide
+ * instead of building the filter: hashing a channel costs far less than
+ * lowercasing its names into two sets and checking the cache against them.
+ * Channels are summed, so a reorder, which leaves the filter alone, keeps it.
+ */
+class FilterKey {
+  private readonly head: HashPair;
+  private sum: HashPair = [0, 0];
+  private count = 0;
+
+  constructor(private readonly source: EpgSource, mappedIds: string[]) {
+    let head = hashString(SEED, filterSourceKey(source));
+    for (const id of mappedIds.slice().sort()) head = hashString(head, id);
+    this.head = head;
+  }
+
+  // A channel needing program catch-up ids changes the key, with the guide
+  // channel it is mapped to, so a cached guide is checked for its ids.
+  addChannel(channel: Channel, needsCatchupIds: boolean): void {
+    if (!channel.id && !channel.name && !channel.sourceName) return;
+    let hash = hashString(SEED, channel.id || '');
+    hash = hashString(hash, channel.name || '');
+    hash = hashString(hash, channel.sourceName || '');
+    if (needsCatchupIds) {
+      hash = hashString(hash, '\u0001catchup-id');
+      hash = hashString(hash, mappedEpgIdIn(this.source, channel) ?? '');
+    }
+    this.sum = [(this.sum[0] + hash[0]) | 0, (this.sum[1] + hash[1]) | 0];
+    this.count++;
+  }
+
+  digest(): string {
+    const hash = hashString(this.head, `${String(this.count)}:${String(this.sum[0])}:${String(this.sum[1])}`);
+    return `2.${(hash[0] >>> 0).toString(36)}.${(hash[1] >>> 0).toString(36)}`;
+  }
+}
+
+type HashPair = [number, number];
+
+const SEED: HashPair = [0x811c9dc5, 0x9747b28c];
+
+// Length-prefixed, so ('ab', 'c') and ('a', 'bc') never hash alike.
+function hashString(start: HashPair, value: string): HashPair {
+  let a = Math.imul(start[0] ^ value.length, 0x01000193);
+  let b = Math.imul(start[1] ^ value.length, 0x5bd1e995);
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b ^ code, 0x5bd1e995);
+    b ^= b >>> 15;
+  }
+  return [a, b];
+}
+
+function buildFilter(source: EpgSource, channels: Channel[], mappedIds: string[]): SourceFilter {
+  const filter = emptyFilter(mappedIds);
+  const key = new FilterKey(source, mappedIds);
+  const serves = filterServes(source);
+  for (const channel of channels) {
+    if (!serves(channel)) continue;
+    const needs = catchupNeedsIdUncached(channel);
+    addToFilter(filter, channel, needs, source);
+    key.addChannel(channel, needs);
+  }
+  filter.key = key.digest();
+  return filter;
+}
+
+async function forEachSliced(channels: Channel[], visit: (channel: Channel) => void): Promise<void> {
+  let sliceStart = Date.now();
+  for (let i = 0; i < channels.length; i++) {
+    if (i % FILTER_SLICE_CHECK === 0 && Date.now() - sliceStart >= FILTER_SLICE_MS) {
+      await nextTask();
+      sliceStart = Date.now();
+    }
+    visit(channels[i]);
+  }
+}
+
+async function buildFilterSliced(
+  source: EpgSource,
+  channels: Channel[],
+  mappedIds: string[],
+): Promise<SourceFilter> {
+  const filter = emptyFilter(mappedIds);
+  const key = new FilterKey(source, mappedIds);
+  const serves = filterServes(source);
+  await forEachSliced(channels, (channel) => {
+    if (!serves(channel)) return;
+    const needs = catchupNeedsIdUncached(channel);
+    addToFilter(filter, channel, needs, source);
+    key.addChannel(channel, needs);
+  });
+  filter.key = key.digest();
+  return filter;
+}
+
+async function filterKeySliced(
+  source: EpgSource,
+  channels: Channel[],
+  mappedIds: string[],
+): Promise<string> {
+  const key = new FilterKey(source, mappedIds);
+  const serves = filterServes(source);
+  await forEachSliced(channels, (channel) => {
+    if (serves(channel)) key.addChannel(channel, catchupNeedsIdUncached(channel));
+  });
+  return key.digest();
+}
+
+const catchupIdLists = new WeakMap<Programme[], boolean>();
+
+function carriesCatchupIds(programmes: Programme[]): boolean {
+  let carries = catchupIdLists.get(programmes);
+  if (carries === undefined) {
+    carries = programmes.some(programme => !!programme.catchupId);
+    catchupIdLists.set(programmes, carries);
+  }
+  return carries;
+}
+
+
 class EpgServiceImpl {
-  channels: Record<string, EpgChannel> = {};
-  programmes: Record<string, Programme[]> = {};
+  private indexedSources = new Map<string, IndexedSource>();
+  private derivedEntries = new Map<string, DerivedEntry>();
   /** Offset of the first loaded feed that declares one. Display remains global. */
   tzOffsetMinutes: number | null = null;
   loaded = false;
@@ -81,20 +368,65 @@ class EpgServiceImpl {
   private states = new Map<string, SourceState>();
   private channelIdsByName = new Map<string, Map<string, string[]>>();
   private timeIndexes = new Map<string, { source: Programme[]; index: EpgTimeIndex }>();
-  private sourceOffsets = new Map<string, number>();
   private derivedOffsets = new Map<string, { id: string; baseId: string; minutes: number }>();
-  private programmeOrigins = new Map<string, ProgrammeOrigin>();
   private mappedChannelIds: string[] = [];
   private playlistChannels: Channel[] | null = null;
-  /** The per-source filter the last completed load was built from. */
-  private appliedFilters = new Map<string, SourceFilter | null>();
+  /** The filters the last completed load was built from, kept as their
+   *  inputs so a boot need not build them before the first screen. */
+  private applied: { memo: FilterMemo; sources: EpgSource[] } | null = null;
+  private indexRevision = 0;
+  private builtIndexRevision = -1;
+  private filterMemo: FilterMemo = emptyFilterMemo();
   private pendingWork: Promise<unknown> | null = null;
   private revision = 0;
+  private resetEpoch = 0;
   private mappingRevisionValue = 0;
+  private guideRevisionValue = 0;
   private lastIdleKey = '';
 
   get mappingRevision(): number {
     return this.mappingRevisionValue;
+  }
+
+  /** Changes whenever the published guide is replaced or cleared. */
+  get guideRevision(): number {
+    return this.guideRevisionValue;
+  }
+
+  getProgrammes(channelId: string): Programme[] | null {
+    return this.programmesOf(channelId) ?? null;
+  }
+
+  private startRangeCache: { key: string; value: { min: number; max: number } | null } | null = null;
+  // Per-channel offset copies come and go without a guide or mapping change.
+  private derivedRevision = 0;
+
+  /** Earliest and latest programme start across the guide, without flattening it. */
+  getProgrammeStartRange(): { min: number; max: number } | null {
+    // Every guide render asks; the scan walks every channel, so it runs once per guide change.
+    const key = `${this.guideRevisionValue}|${this.mappingRevisionValue}|${this.derivedRevision}`;
+    if (this.startRangeCache?.key === key) return this.startRangeCache.value;
+    const value = this.scanProgrammeStartRange();
+    this.startRangeCache = { key, value };
+    return value;
+  }
+
+  private scanProgrammeStartRange(): { min: number; max: number } | null {
+    let min = Infinity;
+    let max = -Infinity;
+    const visit = (programmes: Programme[], offsetMs: number): void => {
+      if (!programmes.length) return;
+      const first = programmes[0].start.getTime() + offsetMs;
+      const last = programmes[programmes.length - 1].start.getTime() + offsetMs;
+      if (first < min) min = first;
+      if (last > max) max = last;
+    };
+    this.indexedSources.forEach(entry => {
+      const all = entry.state.data.programmes;
+      for (const id in all) visit(all[id], entry.offsetMs);
+    });
+    this.derivedEntries.forEach(entry => visit(entry.programmes, 0));
+    return min === Infinity ? null : { min, max };
   }
 
   getNextRefreshDelayMs(intervalMs: number): number {
@@ -103,8 +435,8 @@ class EpgServiceImpl {
       // An idle source keeps no state; counting it as due re-arms a 0ms timer forever.
       if (this.isIdle(source)) continue;
       const state = this.states.get(source.url);
-      if (!state || state.needsRefresh) return 0;
-      nextDueAt = Math.min(nextDueAt, state.timestamp + intervalMs);
+      if (!state) return 0;
+      nextDueAt = Math.min(nextDueAt, this.refreshDueAt(state, intervalMs));
     }
     return nextDueAt === Number.POSITIVE_INFINITY
       ? intervalMs
@@ -116,23 +448,25 @@ class EpgServiceImpl {
    * playlist so stale programme data does not survive a reload.
    */
   reset(): void {
+    this.resetEpoch++;
     this.revision++;
-    this.channels = {};
-    this.programmes = {};
+    this.guideRevisionValue++;
+    this.indexedSources = new Map();
+    this.derivedEntries.clear();
     this.tzOffsetMinutes = null;
     this.loaded = false;
     this.mappingRevisionValue++;
     this.sources = [];
     this.states.clear();
+    this.indexRevision++;
     this.channelIdsByName.clear();
     this.timeIndexes.clear();
-    this.sourceOffsets.clear();
     this.derivedOffsets.clear();
-    this.programmeOrigins.clear();
     this.mappedChannelIds = [];
     this.lastIdleKey = '';
     this.playlistChannels = null;
-    this.appliedFilters.clear();
+    this.applied = null;
+    this.filterMemo = emptyFilterMemo();
   }
 
   load(
@@ -143,8 +477,25 @@ class EpgServiceImpl {
     return this.enqueue(() => this.runLoad(sources, channels, onDataPublished));
   }
 
-  restoreCached(sources: EpgSource[], channels?: Channel[]): Promise<void> {
-    return this.enqueue(() => this.runRestoreCached(sources, channels));
+  // `ready` holds the restore at the head of the queue, so work queued after
+  // it still waits for the cached guide.
+  restoreCached(
+    sources: EpgSource[],
+    channels?: Channel[],
+    ready?: Promise<unknown>,
+  ): Promise<void> {
+    const epoch = this.resetEpoch;
+    return this.enqueue(async () => {
+      if (ready) await ready;
+      // A reset while this waited means its sources were removed.
+      if (epoch !== this.resetEpoch) return;
+      // Resolves even when it fails, so the caller still starts refreshes.
+      try {
+        await this.runRestoreCached(sources, channels);
+      } catch (err) {
+        log.error('Cached guide restore failed:', err);
+      }
+    });
   }
 
   private async runRestoreCached(
@@ -154,8 +505,13 @@ class EpgServiceImpl {
     this.playlistChannels = channels ?? null;
     this.setSources(sources);
     this.mappedChannelIds = this.collectMappedChannelIds();
-    this.appliedFilters = new Map(this.sources.map((source) =>
-      [source.url, this.filterFor(source)] as const));
+    // A large playlist builds a source's filter only when it has a cached
+    // guide to check; a small one builds them all now, at little cost.
+    const memo = this.currentFilterMemo();
+    if (memo.channels !== null && memo.channels.length <= FILTER_SYNC_MAX_CHANNELS) {
+      this.prepareFilters(memo, this.sources);
+    }
+    this.applied = { memo, sources: this.sources };
     const revision = ++this.revision;
     const restored = await Promise.all(this.sources.map(async (source) => {
       try {
@@ -172,6 +528,7 @@ class EpgServiceImpl {
     for (const { source, result } of restored) {
       if (result !== 'missing') continue;
       this.states.delete(source.url);
+      this.indexRevision++;
       this.channelIdsByName.delete(source.url);
     }
     this.publish(revision);
@@ -209,18 +566,35 @@ class EpgServiceImpl {
     this.playlistChannels = channels ?? null;
     this.setSources(sources);
     this.mappedChannelIds = this.collectMappedChannelIds();
-    const filters = new Map(this.sources.map((source) =>
-      [source.url, this.filterFor(source)] as const));
+    const startRevision = this.revision;
+    const memo = this.currentFilterMemo();
+    const pending = this.prepareFilters(memo, this.sources);
+    if (pending) await pending;
+    const filters = new Map(this.sources.map(source =>
+      [source.url, this.filterIn(memo, source)] as const));
+    const applied = this.applied;
+    let unchanged = this.loaded
+      && applied !== null
+      && sameSourceList(previousSources, this.sources);
+    if (unchanged && applied && applied.memo !== memo) {
+      const prior = applied.memo;
+      // A filter the last load never built would come from channels renamed
+      // in place since then, so it cannot show what that load used; a key it
+      // took instead still does.
+      unchanged = prior.channels === null || applied.sources.every(source =>
+        prior.bySource.has(filterSourceKey(source)))
+        ? sameFilters(new Map(applied.sources.map(source =>
+          [source.url, this.filterIn(prior, source)] as const)), filters)
+        : sameKeys(prior, applied.sources, filters);
+    }
+    if (this.revision !== startRevision) return;
+    // Equal filters: keep only the new memo, so the old channel list can go.
+    this.applied = { memo, sources: this.sources };
     // Entering and leaving channel edit mode rebuilds the channel array to
     // reveal hidden entries, without changing which channels are eligible
     // or what they map to. Reloading on that would re-read the whole cached
     // guide, or start a second parse, for an identical filter.
-    if (this.loaded
-      && sameSourceList(previousSources, this.sources)
-      && sameFilters(this.appliedFilters, filters)) {
-      return;
-    }
-    this.appliedFilters = filters;
+    if (unchanged) return;
     const revision = ++this.revision;
     await Promise.all(this.sources.map((source) =>
       this.loadSource(source, revision, onDataPublished)));
@@ -258,14 +632,18 @@ class EpgServiceImpl {
     const sourcesToRefresh = this.sources.filter((source) => {
       if (idle.has(source.url)) return false;
       const state = this.states.get(source.url);
-      return force || !state || state.needsRefresh
-        || (refreshIntervalMs !== null
-          && Date.now() - state.timestamp >= refreshIntervalMs);
+      return force || !state || Date.now() >= this.refreshDueAt(state, refreshIntervalMs);
     });
     if (!sourcesToRefresh.length) return true;
 
-    const revision = ++this.revision;
     this.mappedChannelIds = this.collectMappedChannelIds();
+    const startRevision = this.revision;
+    const pending = this.prepareFilters(this.currentFilterMemo(), sourcesToRefresh);
+    if (pending) {
+      await pending;
+      if (this.revision !== startRevision) return false;
+    }
+    const revision = ++this.revision;
     const refreshed = await Promise.all(sourcesToRefresh.map(source =>
       this.fetchSource(source, this.filterFor(source), revision, onDataPublished)));
     if (revision !== this.revision) return false;
@@ -299,6 +677,17 @@ class EpgServiceImpl {
     return this.states.get(url)?.data.sourceName?.trim() || null;
   }
 
+  /** Whether the guide data for this channel carries program catch-up ids,
+   *  so a program without one has none. A channel whose programs carry none
+   *  at all is not trusted to: its ids may simply not have been kept. */
+  catchupIdsKnown(channel: Channel): boolean {
+    const url = this.getSourceUrl(channel);
+    if (!url || this.states.get(url)?.catchupIdsKnown !== true) return false;
+    const id = this.findChannelId(channel);
+    const programmes = id ? this.getProgrammes(id) : null;
+    return !!programmes && carriesCatchupIds(programmes);
+  }
+
   getSourceUrl(channel: Channel): string | null {
     const channelId = this.findChannelId(channel);
     if (!channelId) return null;
@@ -320,7 +709,7 @@ class EpgServiceImpl {
   // A time shift copies programmes without touching their text, so a shifted
   // or per-channel-offset list still matches its cached source list.
   programmeCacheOrigin(channelId: string): ProgrammeCacheOrigin | null {
-    const origin = this.programmeOrigins.get(channelId);
+    const origin = this.originOf(channelId);
     const timestamp = origin?.state.cacheTimestamp;
     if (!origin || timestamp === undefined) return null;
     return { url: origin.url, id: origin.id, timestamp };
@@ -336,45 +725,59 @@ class EpgServiceImpl {
     return records;
   }
 
+  /**
+   * The guide sources for the worker's Search matching, each with the cache
+   * record its loaded guide came from, or null when the worker cannot match
+   * as this service does: no sources, or a loaded guide it cannot read.
+   */
+  searchGuideSources(): SearchGuideSource[] | null {
+    if (!this.sources.length) return null;
+    const sources: SearchGuideSource[] = [];
+    for (const source of this.sources) {
+      const state = this.states.get(source.url);
+      const indexed = this.indexedSources.get(encodeURIComponent(source.url));
+      if (!state && !indexed) {
+        sources.push({ url: source.url, kind: source.kind, playlistIds: source.playlistIds, record: null });
+        continue;
+      }
+      const timestamp = state?.cacheTimestamp;
+      if (!state || indexed?.state !== state || timestamp === undefined || !state.cacheExact) return null;
+      sources.push({
+        url: source.url,
+        kind: source.kind,
+        playlistIds: source.playlistIds,
+        record: { store: 'epg-cache', key: source.url, timestamp },
+      });
+    }
+    return sources;
+  }
+
+  /** The guide channel this service matches for `channel` before any offset, with its programme count. */
+  searchMatchSample(channel: Channel): [string, number] {
+    const override = ChannelCustomizationService.overrideFor(channelKey(channel));
+    const baseId = this.findBaseChannelId(channel, override);
+    return baseId ? [baseId, this.programmesOf(baseId)?.length ?? 0] : ['', 0];
+  }
+
   getSourceOffsetMinutes(channel: Channel): number {
     const override = ChannelCustomizationService.overrideFor(channelKey(channel));
     const baseId = this.findBaseChannelId(channel, override);
-    return baseId ? this.sourceOffsets.get(baseId) ?? 0 : 0;
+    return baseId ? this.sourceOffsetOf(baseId) : 0;
   }
 
   private findBaseChannelId(channel: Channel, override: ChannelOverride | null): string | null {
     if (!this.sources.length) return this.findLegacyChannelId(channel);
-    if (override?.epgChannelId && this.channels[override.epgChannelId]) {
-      const mapped = this.splitChannelKey(override.epgChannelId);
-      const source = mapped && this.sources.find(item => item.url === mapped.url);
-      if (source && sourceAppliesToChannel(source, channel)) return override.epgChannelId;
-    }
-    const candidates = this.sources.filter(source => sourceAppliesToChannel(source, channel));
-
-    for (const source of candidates) {
-      if (!channel.id) continue;
-      const key = this.channelKey(source.url, channel.id);
-      if (this.programmes[key]?.length) return key;
-    }
-
-    const name = channel.name.toLowerCase();
-    const sourceName = (channel.sourceName ?? '').toLowerCase();
-    if (!name && !sourceName) return null;
-    for (const source of candidates) {
-      const state = this.states.get(source.url);
-      if (!state) continue;
-      const index = this.channelIdsByName.get(source.url);
-      const ids = [
-        ...(index?.get(name) ?? []),
-        ...(sourceName && sourceName !== name ? index?.get(sourceName) ?? [] : []),
-      ];
-      for (const id of ids) {
-        const key = this.channelKey(source.url, id);
-        if (this.programmes[key]?.length) return key;
-      }
-    }
-    return null;
+    return matchGuideChannel(channel, override?.epgChannelId, this.matchLookup);
   }
+
+  private readonly matchLookup: GuideMatchLookup = {
+    sources: () => this.sources,
+    hasChannel: key => !!this.channelOf(key),
+    programmeCount: key => this.programmesOf(key)?.length ?? 0,
+    idsByName: (url, name) => (this.states.get(url)
+      ? this.channelIdsByName.get(url)?.get(name) ?? []
+      : undefined),
+  };
 
   private applyChannelOffset(
     channel: Channel,
@@ -384,7 +787,7 @@ class EpgServiceImpl {
     const key = channelKey(channel);
     const previous = this.derivedOffsets.get(key);
     const deltaMinutes = override?.epgOffsetDeltaMinutes;
-    const sourceMinutes = this.sourceOffsets.get(baseId) ?? 0;
+    const sourceMinutes = this.sourceOffsetOf(baseId);
     if (deltaMinutes === undefined || deltaMinutes === 0) {
       this.removeDerivedOffset(key, previous);
       return baseId;
@@ -392,19 +795,17 @@ class EpgServiceImpl {
     const minutes = sourceMinutes + deltaMinutes;
     if (previous?.baseId === baseId && previous.minutes === minutes) return previous.id;
     this.removeDerivedOffset(key, previous);
-    const source = this.programmes[baseId];
+    const source = this.programmesOf(baseId);
     if (!source) return baseId;
     const id = `${baseId}::channel:${encodeURIComponent(key)}`;
-    const deltaMs = deltaMinutes * 60_000;
-    const shifted = source.map(programme => ({
-      ...programme,
-      start: new Date(programme.start.getTime() + deltaMs),
-      stop: new Date(programme.stop.getTime() + deltaMs),
-    }));
-    this.channels[id] = this.channels[baseId];
-    this.programmes[id] = shifted;
-    const origin = this.programmeOrigins.get(baseId);
-    if (origin) this.programmeOrigins.set(id, origin);
+    const shifted = shiftProgrammes(source, deltaMinutes * 60_000);
+    const guideChannel = this.channelOf(baseId);
+    this.derivedRevision++;
+    this.derivedEntries.set(id, {
+      channel: guideChannel,
+      programmes: shifted,
+      origin: this.originOf(baseId),
+    });
     this.timeIndexes.set(id, { source: shifted, index: new EpgTimeIndex(shifted) });
     this.derivedOffsets.set(key, { id, baseId, minutes });
     return id;
@@ -415,9 +816,8 @@ class EpgServiceImpl {
     derived: { id: string } | undefined,
   ): void {
     if (!derived) return;
-    delete this.channels[derived.id];
-    delete this.programmes[derived.id];
-    this.programmeOrigins.delete(derived.id);
+    this.derivedRevision++;
+    this.derivedEntries.delete(derived.id);
     this.timeIndexes.delete(derived.id);
     this.derivedOffsets.delete(key);
   }
@@ -455,6 +855,34 @@ class EpgServiceImpl {
       }
     }
     return entries;
+  }
+
+  /**
+   * Guide channels whose names are most alike `name`, best first, and whether
+   * the best has the same name. The mapping-search worker answers this; the
+   * page only when the worker fails.
+   */
+  getSimilarMappingCandidates(
+    channel: Channel,
+    name: string,
+    limit: number,
+    skipId = '',
+  ): { candidates: EpgMappingCandidate[]; sameName: boolean } {
+    const entries = this.getMappingSearchEntries(channel);
+    const ranked = rankSimilar(
+      entries.length,
+      index => fieldShapes(entries[index].fields),
+      name,
+      limit,
+      skipId ? index => entries[index].id === skipId : undefined,
+    );
+    return {
+      candidates: ranked.map(({ index }) => {
+        const entry = entries[index];
+        return { id: entry.id, channelId: entry.channelId, name: entry.name, sourceName: entry.sourceName };
+      }),
+      sameName: ranked.length > 0 && ranked[0].score >= SAME_NAME,
+    };
   }
 
   getLocalMappingCandidates(
@@ -528,10 +956,12 @@ class EpgServiceImpl {
       }
     }
     this.sources = merged;
+    this.indexRevision++;
     const active = new Set(merged.map((source) => source.url));
     for (const url of this.states.keys()) {
       if (!active.has(url)) {
         this.states.delete(url);
+        this.indexRevision++;
         this.channelIdsByName.delete(url);
       }
     }
@@ -559,33 +989,69 @@ class EpgServiceImpl {
     revision: number,
   ): Promise<CacheRestoreResult> {
     if (revision !== this.revision) return 'missing';
-    const filter = this.filterFor(source);
-    if (filter && isEmptyFilter(filter)) {
+    if (this.isIdle(source)) {
       this.states.delete(source.url);
+      this.indexRevision++;
       this.channelIdsByName.delete(source.url);
+      // Idle means its filter is empty; record that so a later load can
+      // compare against it instead of reloading every source.
+      const memo = this.currentFilterMemo();
+      memo.bySource.set(filterSourceKey(source), {
+        ...emptyFilter([]),
+        key: new FilterKey(source, this.mappedIdsFor(memo, source)).digest(),
+      });
       return 'missing';
     }
     const cached = await getCachedEpg(source.url);
     if (revision !== this.revision || !cached) return 'missing';
+    const memo = this.currentFilterMemo();
+    // Parsed with the very filter this playlist builds, so it needs no check.
+    let trusted = false;
+    if (cached.filter?.key !== undefined && memo.channels !== null) {
+      const key = await this.filterKeyIn(memo, source);
+      if (revision !== this.revision) return 'missing';
+      trusted = key === cached.filter.key;
+    }
+    let filter: SourceFilter | null = null;
+    let covered = true;
+    let filtered = { data: cached.data, changed: false };
+    if (!trusted) {
+      const pending = this.prepareFilters(memo, [source]);
+      if (pending) {
+        await pending;
+        if (revision !== this.revision) return 'missing';
+      }
+      filter = this.filterIn(memo, source);
+      covered = covers(cached.filter, filter);
+      filtered = filterParsedEpg(cached.data, filter);
+    }
     const age = Date.now() - cached.timestamp;
     const refreshIntervalMs = StorageService.getEpgRefreshIntervalMs();
     const hasTzField = 'tzOffsetMinutes' in cached.data;
+    // Program catch-up ids are kept only for the channels whose URL needs
+    // them; a trusted key means the same such channels as at the parse.
+    const idsCovered = trusted || !filter || catchupIdsCovered(cached.filter, filter);
     const hasChannelCatalog = !cached.filter
       || cached.data.channelCatalogComplete === true;
-    const covered = covers(cached.filter, filter);
-    const filtered = filterParsedEpg(cached.data, filter);
     // A filtered rewrite below keeps the timestamp and the kept id arrays.
-    this.setState(source.url, {
+    const stored = await this.setState(source.url, {
       data: filtered.data,
       timestamp: cached.timestamp,
-      needsRefresh: !hasTzField || !hasChannelCatalog || !covered,
+      needsRefresh: !hasTzField || !idsCovered || !hasChannelCatalog || !covered,
+      catchupIdsKnown: idsCovered,
       cacheTimestamp: cached.timestamp,
-    });
+      // A filtered copy may be written back under the same timestamp.
+      cacheExact: !filtered.changed,
+      ...(covered && filter ? { filterKey: filter.key } : cached.filter?.key !== undefined
+        ? { filterKey: cached.filter.key } : {}),
+    }, revision);
+    if (!stored) return 'missing';
     const fresh = (refreshIntervalMs === null || age < refreshIntervalMs)
       && hasTzField
+      && idsCovered
       && hasChannelCatalog
       && covered;
-    if (fresh && (filtered.changed || !filtersEqual(cached.filter, filter))) {
+    if (fresh && !trusted && (filtered.changed || !filtersEqual(cached.filter, filter))) {
       await setCachedEpg(
         source.url,
         filtered.data,
@@ -618,19 +1084,25 @@ class EpgServiceImpl {
     if (revision !== this.revision) return false;
     if (filter && isEmptyFilter(filter)) {
       this.states.delete(source.url);
+      this.indexRevision++;
       this.channelIdsByName.delete(source.url);
       return true;
     }
     const done = log.time(`fetch '${source.url}'`);
+    let result: ParsedEpg | null = null;
     try {
-      const { data: result, stats } = await fetchAndParseXMLTV(source.url, 120000, filter
+      const loaded = await fetchAndParseXMLTV(source.url, 120000, filter
         ? {
             channelIds: filter.ids,
             channelNames: filter.names,
+            catchupIdChannelIds: filter.catchupIds,
+            catchupIdChannelNames: filter.catchupNames,
             retainChannelCatalog: true,
             maxProgrammes: CONFIG.EPG.MAX_RETAINED_PROGRAMMES,
           }
-        : { maxProgrammes: CONFIG.EPG.MAX_RETAINED_PROGRAMMES });
+        : { maxProgrammes: CONFIG.EPG.MAX_RETAINED_PROGRAMMES }, true);
+      result = loaded.data;
+      const { stats } = loaded;
       if (revision !== this.revision) {
         done();
         return false;
@@ -643,19 +1115,44 @@ class EpgServiceImpl {
         done();
         return false;
       }
-      // A truncated parse is usable for this session, but it is not the
-      // guide the filter asked for — so it must not settle as the answer.
-      const truncated = stats.droppedBudget > 0;
+      // A feed cut off before </tv> holds only part of the guide, so it replaces
+      // the guide loaded for the same filter only when that one has fewer
+      // programmes still to air: an older fragment, or a whole guide gone stale.
+      const current = this.states.get(source.url);
+      if (stats.incomplete && current && this.hasProgrammes(source.url)
+        && current.filterKey === filter?.key
+        && !this.fuller(result, current)) {
+        log.warn('EPG feed ended early; keeping the previous data', 'event=epg.feed.incomplete',
+          'outcome=kept_previous', `kept=${String(programmeCount)}`);
+        current.retryAfter = Date.now() + CONFIG.EPG.INCOMPLETE_RETRY_MS;
+        done();
+        return false;
+      }
+      // A truncated or cut-off parse is usable for this session, but it is not
+      // the guide the filter asked for — so it must not settle as the answer.
+      const truncated = stats.droppedBudget > 0 || stats.incomplete;
       const state: SourceState = {
         data: result,
         timestamp: Date.now(),
-        needsRefresh: truncated,
+        // The same feed and selection truncate the same way again, so it is
+        // not refetched before its schedule; a changed selection reloads it,
+        // and a cut-off feed retries after INCOMPLETE_RETRY_MS.
+        needsRefresh: false,
+        catchupIdsKnown: true,
+        ...(stats.incomplete ? { incomplete: true } : {}),
+        ...(filter ? { filterKey: filter.key } : {}),
       };
-      this.setState(source.url, state);
+      if (!await this.setState(source.url, state, revision)) {
+        done();
+        return false;
+      }
       if (onDataPublished) this.publish(revision, onDataPublished);
       log.info('Loaded', source.url, '|', Object.keys(result.channels).length, 'channels,',
         programmeCount, 'programmes', filter ? `(of ${String(stats.programmesSeen)} seen)` : '');
-      if (truncated) {
+      if (stats.incomplete) {
+        log.warn('EPG feed ended early; partial guide, not cached', 'event=epg.feed.incomplete',
+          'outcome=partial', `kept=${String(programmeCount)}`);
+      } else if (truncated) {
         // Caching it under the full filter would make `covers()` report the
         // gap as covered on the next boot, turning it permanent and silent.
         log.warn(
@@ -676,6 +1173,7 @@ class EpgServiceImpl {
         );
         if (stored) {
           state.cacheTimestamp = cachedAt;
+          state.cacheExact = true;
           for (const listener of epgWriteListeners) listener(source.url);
         }
       } else {
@@ -687,7 +1185,36 @@ class EpgServiceImpl {
       log.error('Failed to load EPG:', source.url, err);
       done();
       return false;
+    } finally {
+      // Any path that skipped the cache write lets the worker drop its copy.
+      releaseHeldRecord(result);
     }
+  }
+
+  // Whether `next` has more programmes still to air than `current`, or as many
+  // when `current` is itself a partial guide.
+  private fuller(next: ParsedEpg, current: SourceState): boolean {
+    const now = Date.now();
+    const toAir = (data: ParsedEpg): number => {
+      let count = 0;
+      for (const id in data.programmes) {
+        for (const programme of data.programmes[id]) if (programme.stop.getTime() > now) count++;
+      }
+      return count;
+    };
+    const ahead = toAir(next) - toAir(current.data);
+    return current.incomplete ? ahead >= 0 : ahead > 0;
+  }
+
+  // A partial guide waits out INCOMPLETE_RETRY_MS before an unforced refresh.
+  private refreshDueAt(state: SourceState, intervalMs: number | null): number {
+    if (state.retryAfter !== undefined && Date.now() < state.retryAfter) return state.retryAfter;
+    if (state.incomplete) {
+      const retryAt = state.timestamp + CONFIG.EPG.INCOMPLETE_RETRY_MS;
+      return intervalMs === null ? retryAt : Math.min(retryAt, state.timestamp + intervalMs);
+    }
+    if (state.needsRefresh) return 0;
+    return intervalMs === null ? Number.POSITIVE_INFINITY : state.timestamp + intervalMs;
   }
 
   private hasProgrammes(url: string): boolean {
@@ -699,23 +1226,15 @@ class EpgServiceImpl {
     return false;
   }
 
-  private setState(url: string, state: SourceState): void {
+  // The state lands with its name index, so a lookup never sees one without
+  // the other. False when a newer load or a reset took over meanwhile.
+  private async setState(url: string, state: SourceState, revision: number): Promise<boolean> {
+    const index = await buildNameIndexSliced(state.data.channels);
+    if (revision !== this.revision) return false;
     this.states.set(url, state);
-    const index = new Map<string, string[]>();
-    for (const id in state.data.channels) {
-      const channel = state.data.channels[id];
-      const names = [channel.name, ...(channel.aliases ?? [])];
-      for (const value of names) {
-        const normalized = value.toLowerCase();
-        const ids = index.get(normalized);
-        if (ids) {
-          if (!ids.includes(id)) ids.push(id);
-        } else {
-          index.set(normalized, [id]);
-        }
-      }
-    }
+    this.indexRevision++;
     this.channelIdsByName.set(url, index);
+    return true;
   }
 
   /**
@@ -750,21 +1269,74 @@ class EpgServiceImpl {
    * by name only still resolves in `findChannelId`.
    */
   private filterFor(source: EpgSource): SourceFilter | null {
-    if (this.playlistChannels === null) return null;
-    const ids = new Set<string>();
-    const names = new Set<string>();
-    for (const override of this.mappedChannelIds) {
+    return this.filterIn(this.currentFilterMemo(), source);
+  }
+
+  private async filterKeyIn(memo: FilterMemo, source: EpgSource): Promise<string> {
+    const sourceKey = filterSourceKey(source);
+    const known = memo.bySource.get(sourceKey)?.key ?? memo.keys.get(sourceKey);
+    if (known !== undefined) return known;
+    const key = await filterKeySliced(source, memo.channels ?? [], this.mappedIdsFor(memo, source));
+    memo.keys.set(sourceKey, key);
+    return key;
+  }
+
+  private filterIn(memo: FilterMemo, source: EpgSource): SourceFilter | null {
+    if (memo.channels === null) return null;
+    const key = filterSourceKey(source);
+    let filter = memo.bySource.get(key);
+    if (!filter) {
+      filter = buildFilter(source, memo.channels, this.mappedIdsFor(memo, source));
+      memo.bySource.set(key, filter);
+    }
+    return filter;
+  }
+
+  // A boot asks for the same filter several times; each walk lowercases
+  // every channel name, so reuse it until the channels or mappings change.
+  private currentFilterMemo(): FilterMemo {
+    const mapped = this.mappedChannelIds.join('\n');
+    if (this.filterMemo.channels !== this.playlistChannels
+        || this.filterMemo.mapped !== mapped) {
+      this.filterMemo = {
+        channels: this.playlistChannels,
+        mapped,
+        mappedIds: this.mappedChannelIds.slice(),
+        bySource: new Map(),
+        keys: new Map(),
+      };
+    }
+    return this.filterMemo;
+  }
+
+  /** Builds `memo`'s missing filters for `sources` in slices that yield,
+   *  or returns null when there was nothing large left to build. */
+  private prepareFilters(memo: FilterMemo, sources: EpgSource[]): Promise<void> | null {
+    const channels = memo.channels;
+    if (channels === null) return null;
+    if (channels.length <= FILTER_SYNC_MAX_CHANNELS) {
+      for (const source of sources) this.filterIn(memo, source);
+      return null;
+    }
+    const missing = sources.filter(source => !memo.bySource.has(filterSourceKey(source)));
+    if (!missing.length) return null;
+    return (async () => {
+      for (const source of missing) {
+        const key = filterSourceKey(source);
+        if (memo.bySource.has(key)) continue;
+        const filter = await buildFilterSliced(source, channels, this.mappedIdsFor(memo, source));
+        memo.bySource.set(key, filter);
+      }
+    })();
+  }
+
+  private mappedIdsFor(memo: FilterMemo, source: EpgSource): string[] {
+    const ids: string[] = [];
+    for (const override of memo.mappedIds) {
       const mapped = this.splitChannelKey(override);
-      if (mapped?.url === source.url) ids.add(mapped.id);
+      if (mapped?.url === source.url) ids.push(mapped.id);
     }
-    for (const channel of this.playlistChannels) {
-      if (!sourceAppliesToChannel(source, channel)) continue;
-      if (channel.id) ids.add(channel.id);
-      // A rename keeps the source name, and findChannelId matches either one.
-      if (channel.name) names.add(channel.name.toLowerCase());
-      if (channel.sourceName) names.add(channel.sourceName.toLowerCase());
-    }
-    return { ids, names };
+    return ids;
   }
 
   // Whether `filterFor(source)` would be empty, without building it: this runs
@@ -779,12 +1351,17 @@ class EpgServiceImpl {
   }
 
   private rebuildIndexes(): void {
-    this.channels = {};
-    this.programmes = {};
+    // A load publishes as each source lands and once more at the end; the
+    // final pass would rebuild every guide index from identical state.
+    if (this.builtIndexRevision === this.indexRevision) return;
+    this.builtIndexRevision = this.indexRevision;
+    // Snapshot each source instead of copying every channel into one keyed
+    // map: a large guide made that the longest task of a load.
+    this.indexedSources = new Map();
+    this.derivedEntries.clear();
+    this.guideRevisionValue++;
     this.timeIndexes.clear();
-    this.sourceOffsets.clear();
     this.derivedOffsets.clear();
-    this.programmeOrigins.clear();
     this.tzOffsetMinutes = null;
     for (const source of this.sources) {
       const state = this.states.get(source.url);
@@ -793,31 +1370,15 @@ class EpgServiceImpl {
       if (this.tzOffsetMinutes === null && data.tzOffsetMinutes != null) {
         this.tzOffsetMinutes = data.tzOffsetMinutes;
       }
-      for (const id in data.channels) {
-        this.channels[this.channelKey(source.url, id)] = data.channels[id];
-      }
-      for (const id in data.programmes) {
-        const key = this.channelKey(source.url, id);
-        const offsetMinutes = source.offsetMinutes ?? 0;
-        const offsetMs = offsetMinutes * 60_000;
-        const shiftedPrograms = offsetMs === 0
-          ? data.programmes[id]
-          : data.programmes[id].map(program => ({
-              ...program,
-              start: new Date(program.start.getTime() + offsetMs),
-              stop: new Date(program.stop.getTime() + offsetMs),
-            }));
-        this.programmes[key] = shiftedPrograms;
-        this.programmeOrigins.set(key, { url: source.url, id, state });
-        this.sourceOffsets.set(key, offsetMinutes);
-        this.timeIndexes.set(key, {
-          source: shiftedPrograms,
-          index: new EpgTimeIndex(shiftedPrograms),
-        });
-      }
+      this.indexedSources.set(encodeURIComponent(source.url), {
+        source,
+        state,
+        offsetMs: (source.offsetMinutes ?? 0) * 60_000,
+        shifted: new Map(),
+      });
     }
     const staleMappings = this.mappedChannelIds
-      .filter(id => !this.channels[id]).length;
+      .filter(id => !this.channelOf(id)).length;
     if (staleMappings) {
       log.warn(
         'Saved EPG mappings no longer match loaded guide channels',
@@ -828,7 +1389,7 @@ class EpgServiceImpl {
   }
 
   private getTimeIndex(channelId: string): EpgTimeIndex | null {
-    const programmes = this.programmes[channelId];
+    const programmes = this.programmesOf(channelId);
     if (!programmes) return null;
     const cached = this.timeIndexes.get(channelId);
     if (cached?.source === programmes) return cached.index;
@@ -837,31 +1398,76 @@ class EpgServiceImpl {
     return index;
   }
 
+  private locate(key: string): { entry: IndexedSource; id: string } | null {
+    const separator = key.indexOf('::');
+    if (separator < 0) return null;
+    const entry = this.indexedSources.get(key.slice(0, separator));
+    return entry ? { entry, id: key.slice(separator + 2) } : null;
+  }
+
+  private programmesOf(key: string): Programme[] | undefined {
+    const derived = this.derivedEntries.get(key);
+    if (derived) return derived.programmes;
+    const at = this.locate(key);
+    if (!at) return undefined;
+    const { entry, id } = at;
+    const programmes = ownValue(entry.state.data.programmes, id);
+    if (!programmes || entry.offsetMs === 0) return programmes;
+    let shifted = entry.shifted.get(id);
+    if (!shifted) {
+      shifted = shiftProgrammes(programmes, entry.offsetMs);
+      entry.shifted.set(id, shifted);
+    }
+    return shifted;
+  }
+
+  private channelOf(key: string): EpgChannel | undefined {
+    const derived = this.derivedEntries.get(key);
+    if (derived) return derived.channel;
+    const at = this.locate(key);
+    return at ? ownValue(at.entry.state.data.channels, at.id) : undefined;
+  }
+
+  private originOf(key: string): ProgrammeOrigin | null {
+    const derived = this.derivedEntries.get(key);
+    if (derived) return derived.origin;
+    const at = this.locate(key);
+    if (!at || !ownValue(at.entry.state.data.programmes, at.id)) return null;
+    return { url: at.entry.source.url, id: at.id, state: at.entry.state };
+  }
+
+  private sourceOffsetOf(key: string): number {
+    if (this.derivedEntries.has(key)) return 0;
+    const at = this.locate(key);
+    return at && ownValue(at.entry.state.data.programmes, at.id)
+      ? at.entry.source.offsetMinutes ?? 0
+      : 0;
+  }
+
   private channelKey(url: string, id: string): string {
-    return `${encodeURIComponent(url)}::${id}`;
+    return guideChannelKey(url, id);
   }
 
   private splitChannelKey(key: string): { url: string; id: string } | null {
-    const separator = key.indexOf('::');
-    if (separator < 0) return null;
-    try {
-      return {
-        url: decodeURIComponent(key.slice(0, separator)),
-        id: key.slice(separator + 2),
-      };
-    } catch {
-      return null;
-    }
+    return splitEpgChannelKey(key);
   }
 
   private findLegacyChannelId(channel: Channel): string | null {
-    if (channel.id && this.programmes[channel.id]) return channel.id;
+    if (channel.id && this.programmesOf(channel.id)) return channel.id;
     if (!channel.name) return null;
     const name = channel.name.toLowerCase();
-    for (const id in this.channels) {
-      if (matchesChannelName(this.channels[id], name, '')) return id;
-    }
-    return null;
+    let found: string | null = null;
+    this.indexedSources.forEach((entry, prefix) => {
+      if (found) return;
+      const channels = entry.state.data.channels;
+      for (const id in channels) {
+        if (matchesChannelName(channels[id], name, '')) {
+          found = `${prefix}::${id}`;
+          return;
+        }
+      }
+    });
+    return found;
   }
 }
 
@@ -924,9 +1530,23 @@ function sameFilters(
   return true;
 }
 
+function sameKeys(
+  prior: FilterMemo,
+  priorSources: EpgSource[],
+  next: ReadonlyMap<string, SourceFilter | null>,
+): boolean {
+  if (priorSources.length !== next.size) return false;
+  return priorSources.every((source) => {
+    const sourceKey = filterSourceKey(source);
+    const key = prior.bySource.get(sourceKey)?.key ?? prior.keys.get(sourceKey);
+    return key !== undefined && key === next.get(source.url)?.key;
+  });
+}
+
 function sameFilter(current: SourceFilter | null, next: SourceFilter | null): boolean {
   if (!current || !next) return current === next;
-  return sameSet(current.ids, next.ids) && sameSet(current.names, next.names);
+  return sameSet(current.ids, next.ids) && sameSet(current.names, next.names)
+    && sameSet(current.catchupIds, next.catchupIds) && sameSet(current.catchupNames, next.catchupNames);
 }
 
 function sameSet(current: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
@@ -943,7 +1563,25 @@ function serializeFilter(filter: SourceFilter | null): CachedEpgFilter | null {
   return filter && {
     ids: [...filter.ids],
     names: [...filter.names],
+    key: filter.key,
+    ...(filter.catchupIds.size ? { catchupIds: [...filter.catchupIds] } : {}),
+    ...(filter.catchupNames.size ? { catchupNames: [...filter.catchupNames] } : {}),
   };
+}
+
+/** Whether the cached guide kept the program catch-up ids `wanted` needs. */
+function catchupIdsCovered(
+  cached: CachedEpgFilter | null | undefined,
+  wanted: SourceFilter,
+): boolean {
+  if (!wanted.catchupIds.size && !wanted.catchupNames.size) return true;
+  // A guide parsed without a filter kept every id.
+  if (!cached) return true;
+  const ids = new Set(cached.catchupIds ?? []);
+  const names = new Set(cached.catchupNames ?? []);
+  for (const id of wanted.catchupIds) if (!ids.has(id)) return false;
+  for (const name of wanted.catchupNames) if (!names.has(name)) return false;
+  return true;
 }
 
 function filtersEqual(
@@ -951,11 +1589,15 @@ function filtersEqual(
   wanted: SourceFilter | null,
 ): boolean {
   if (!cached || !wanted) return !cached && !wanted;
-  if (cached.ids.length !== wanted.ids.size || cached.names.length !== wanted.names.size) {
+  if (cached.ids.length !== wanted.ids.size || cached.names.length !== wanted.names.size
+    || (cached.catchupIds?.length ?? 0) !== wanted.catchupIds.size
+    || (cached.catchupNames?.length ?? 0) !== wanted.catchupNames.size) {
     return false;
   }
   return cached.ids.every((id) => wanted.ids.has(id))
-    && cached.names.every((name) => wanted.names.has(name));
+    && cached.names.every((name) => wanted.names.has(name))
+    && (cached.catchupIds ?? []).every((id) => wanted.catchupIds.has(id))
+    && (cached.catchupNames ?? []).every((name) => wanted.catchupNames.has(name));
 }
 
 function filterParsedEpg(

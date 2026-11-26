@@ -1,18 +1,36 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { PlaylistEntry, WatchlistEntry, WatchlistKind } from '../types';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type {
+  PlaylistEntry, ResumeEntry, ResumeKind, VodQueueItem, WatchlistEntry, WatchlistKind,
+} from '../types';
 import type { CatalogSortPreference } from '../utils/catalog-sort';
 
 const { catalogMock, storageMock, watchlistState, toastMock } = vi.hoisted(() => {
-  const watchlistState = { entries: [] as WatchlistEntry[] };
+  const watchlistState = {
+    entries: [] as WatchlistEntry[],
+    marks: {} as Record<string, { watched?: boolean; hidden?: boolean }>,
+  };
+  const setMarks = (kind: string, ids: string[], flags: { watched?: boolean; hidden?: boolean }) => {
+    for (const id of ids) watchlistState.marks[`${kind}|${id}`] = { ...watchlistState.marks[`${kind}|${id}`], ...flags };
+  };
   return {
     catalogMock: { loadSeriesCategories: vi.fn(), loadSeries: vi.fn(), loadSeriesInfo: vi.fn() },
     watchlistState,
     storageMock: {
+      getLlmConfig: vi.fn(() => ({ baseUrl: 'http://host/v1', model: 'm1' })),
       getCatalogSort: vi.fn((): CatalogSortPreference => ({ by: 'default', direction: 'asc' })),
       setCatalogSort: vi.fn((_kind: 'vod' | 'series', _sort: CatalogSortPreference) => true),
       getResumeList: vi.fn(() => [] as unknown[]),
-      getResume: vi.fn(() => null),
+      catalogMarkIds: vi.fn((_accountId: string, kind: string, flag: 'watched' | 'hidden') =>
+        new Set(Object.keys(watchlistState.marks)
+          .filter(key => key.split('|')[0] === kind && watchlistState.marks[key][flag])
+          .map(key => key.split('|')[1]))),
+      setCatalogMark: vi.fn((_accountId: string, kind: string, id: string,
+        flags: { watched?: boolean; hidden?: boolean }) => setMarks(kind, [id], flags)),
+      setCatalogMarks: vi.fn((_accountId: string, kind: string, ids: string[],
+        flags: { watched?: boolean; hidden?: boolean }) => setMarks(kind, ids, flags)),
+      isWatched: vi.fn(() => false),
+      getResume: vi.fn((_accountId: string, _kind: ResumeKind, _itemId: string): ResumeEntry | null => null),
       clearResume: vi.fn(),
       getWatchlist: vi.fn(() => watchlistState.entries),
       isWatchlisted: vi.fn((_accountId: string, _kind: WatchlistKind, itemId: string) =>
@@ -30,12 +48,24 @@ const { catalogMock, storageMock, watchlistState, toastMock } = vi.hoisted(() =>
     toastMock: { showToast: vi.fn() },
   };
 });
+const { llmMock } = vi.hoisted(() => {
+  const translateVod = vi.fn();
+  // Each item of a batch answered as the tests set the one-item answer.
+  const translateVods = vi.fn((items: unknown[], target: string, signal: AbortSignal) => Promise.all(items.map(item =>
+    Promise.resolve(translateVod(item, target, signal)).then((text: unknown) => ({ text }), (error: unknown) => ({ error })))));
+  return { llmMock: { isReady: vi.fn(() => false), translateVod, translateVods } };
+});
+vi.mock('../services/llm/llm-service', () => ({ LlmService: { isReady: llmMock.isReady } }));
+vi.mock('../services/vod-translation', () => ({ translateVods: llmMock.translateVods }));
 vi.mock('../services/xtream-catalog', () => catalogMock);
 vi.mock('../services/storage-service', () => ({ StorageService: storageMock }));
 vi.mock('./toast', () => ({ showToast: toastMock.showToast }));
 
 import { Series } from './series';
 import { Focus } from '../navigation/focus-scope';
+import { ProgramTranslation, resetProgramTranslationForTests, TRANSLATION_DWELL_MS } from './program-translation';
+import { ParentalControlService } from '../services/parental-control';
+import { LlmError } from '../services/llm/client';
 
 const account: PlaylistEntry = {
   id: 'x1', name: 'X', url: 'http://host:8080', source: 'xtream', xtream: { username: 'u', password: 'p' },
@@ -53,6 +83,7 @@ beforeEach(() => {
   Focus.uninstall();
   Element.prototype.scrollIntoView = vi.fn();
   vi.clearAllMocks();
+  watchlistState.marks = {};
   // clearAllMocks clears calls but not implementations; re-establish defaults so a
   // prior test's mockReturnValue override doesn't leak (order-safety).
   storageMock.getResumeList.mockReturnValue([]);
@@ -353,6 +384,124 @@ async function openDetail(view: Series) {
 }
 
 describe('Series detail', () => {
+  it('shows a watched episode and hides the series from its detail', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    watchlistState.marks['episode|e1'] = { watched: true };
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(container.querySelector('[data-episode-id="e1"] .episode-watched')?.textContent).toBe('Watched');
+    view.focusScope.track(JSON.stringify(['detail', '', 'hide']));
+    view.handleAction('select');
+    expect(storageMock.setCatalogMark).toHaveBeenCalledWith('x1', 'series', 's1', { hidden: true });
+  });
+
+  describe('watched marks', () => {
+    const label = (key: string) => container.querySelector(`[data-key="${key}"]`)?.textContent?.trim();
+    const select = (view: Series, key: string) => {
+      view.focusScope.track(JSON.stringify(['detail', '', key]));
+      view.handleAction('select');
+    };
+
+    it('marks the whole series, then clears it again', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      const { view } = await openWith();
+      await openDetail(view);
+      expect(label('watched')).toBe('Mark as watched');
+      select(view, 'watched');
+      expect(storageMock.setCatalogMarks).toHaveBeenCalledWith('x1', 'episode', ['e1', 'e2'], { watched: true });
+      expect(watchlistState.marks['series|s1']).toEqual({ watched: true });
+      expect(toastMock.showToast).toHaveBeenLastCalledWith('Marked as watched');
+      expect(label('watched')).toBe('Mark as not watched');
+      expect(label('season-watched')).toBe('Mark season as not watched');
+      expect(container.querySelector('[data-key="ep-mark:e1"]')?.classList.contains('watched')).toBe(true);
+      select(view, 'watched');
+      expect(watchlistState.marks['episode|e1']).toEqual({ watched: false });
+      expect(watchlistState.marks['series|s1']).toEqual({ watched: false });
+      expect(label('watched')).toBe('Mark as watched');
+    });
+
+    it('marks a season, dropping its place in Continue Watching, and the last one marks the series', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      storageMock.getResumeList.mockReturnValue([{
+        accountId: 'x1', kind: 'episode', itemId: 'e1', name: 'Series One', poster: '', ext: 'mp4',
+        position: 100, duration: 1500, updatedAt: 1,
+        watchlistOwner: { kind: 'series', itemId: 's1' },
+      }]);
+      // A hidden series' places stay out of Continue Watching, but not out of storage.
+      watchlistState.marks['series|s1'] = { hidden: true };
+      const { view } = await openWith();
+      await (view as unknown as { openDetail(s: unknown): Promise<void> }).openDetail(series('s1', 'Series One'));
+      select(view, 'season-watched');
+      expect(storageMock.setCatalogMarks).toHaveBeenCalledWith('x1', 'episode', ['e1'], { watched: true });
+      expect(storageMock.clearResume).toHaveBeenCalledWith('x1', 'episode', 'e1');
+      expect(toastMock.showToast).toHaveBeenLastCalledWith('Season marked as watched');
+      expect(watchlistState.marks['series|s1'].watched).toBeFalsy();
+      select(view, 'season:2');
+      select(view, 'season-watched');
+      expect(watchlistState.marks['series|s1']).toEqual({ hidden: true, watched: true });
+    });
+
+    it('toggles one episode by its mark or the green key', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      const { view } = await openWith();
+      await openDetail(view);
+      select(view, 'ep-mark:e1');
+      expect(watchlistState.marks['episode|e1']).toEqual({ watched: true });
+      expect(container.querySelector('[data-episode-id="e1"] .episode-watched')).not.toBeNull();
+      view.focusScope.track(JSON.stringify(['detail', '', 'ep:e1']));
+      view.handleAction('green');
+      expect(watchlistState.marks['episode|e1']).toEqual({ watched: false });
+      expect(toastMock.showToast).toHaveBeenLastCalledWith('Marked as not watched');
+    });
+
+    it("leaves another account's series mark alone when the account switches", async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      const { view } = await openWith();
+      await openDetail(view);
+      watchlistState.marks['series|s1'] = { watched: true };
+      void view.open({ ...account, id: 'x2' });
+      expect(storageMock.setCatalogMark).not.toHaveBeenCalledWith('x2', 'series', 's1', { watched: false });
+      expect(watchlistState.marks['series|s1']).toEqual({ watched: true });
+    });
+
+    it('offers no series mark when its seasons list no episodes', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue({ ...SERIES_INFO, episodesBySeason: { 1: [], 2: [] } });
+      const { view } = await openWith();
+      await openDetail(view);
+      expect(container.querySelector('[data-key="watched"]')).toBeNull();
+    });
+
+    it('makes a watched series unwatched once it lists a new episode', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      watchlistState.marks['series|s1'] = { watched: true };
+      watchlistState.marks['episode|e1'] = { watched: true };
+      const { view } = await openWith();
+      expect(container.querySelector('.catalog-tile[data-item-id="s1"] .catalog-watched-badge')).not.toBeNull();
+      await openDetail(view);
+      expect(watchlistState.marks['series|s1']).toEqual({ watched: false });
+      expect(label('watched')).toBe('Mark as watched');
+    });
+
+    it('keeps Down on the watched marks column', async () => {
+      catalogMock.loadSeriesInfo.mockResolvedValue({
+        ...SERIES_INFO,
+        seasons: [1],
+        episodesBySeason: { 1: [SERIES_INFO.episodesBySeason[1][0], { ...SERIES_INFO.episodesBySeason[2][0], season: 1, episode: 2 }] },
+      });
+      const { view } = await openWith();
+      await openDetail(view);
+      view.focusScope.track(JSON.stringify(['detail', '', 'ep-mark:e1']));
+      document.documentElement.classList.add('keyboard-nav');
+      for (let i = 0; i < 2; i++) { // the first press shows the ring
+        view.handleAction('down');
+        Focus.input();
+        Focus.flush();
+      }
+      document.documentElement.classList.remove('keyboard-nav');
+      expect(view.focusScope.focusKey).toBe(JSON.stringify(['detail', '', 'ep-mark:e2']));
+    });
+  });
+
   it('renders a bounded episode window for a 50,000-item season', async () => {
     const episodes = Array.from({ length: 50_000 }, (_, index) => ({
       id: `e${String(index)}`,
@@ -571,6 +720,27 @@ describe('Series detail', () => {
     expect(toastMock.showToast).toHaveBeenLastCalledWith('Removed from Watchlist');
   });
 
+  it('shows a loaded poster card inside the page, so it scrolls away with the header', async () => {
+    const images: Array<{ url: string; onload: (() => void) | null }> = [];
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      url = '';
+      set src(value: string) { this.url = value; images.push(this); }
+    });
+    try {
+      catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+      const { view } = await openWith();
+      await openDetail(view);
+      expect(container.querySelector('.detail-poster-art')).toBeNull();
+      images.find((img) => img.url === 'http://host/series.jpg')!.onload!();
+      expect(container.querySelector<HTMLImageElement>('.series-detail .detail-poster-art img')?.src)
+        .toBe('http://host/series.jpg');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('renders a season selector and the first season\'s episodes, and plays from the start', async () => {
     catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
     const { view, handlers } = await openWith();
@@ -583,8 +753,6 @@ describe('Series detail', () => {
       .toContain('Cast Actor 1, Actor 2');
     expect(container.querySelectorAll('.detail-cast')[1]?.textContent)
       .toContain('Director Director 1');
-    expect(container.querySelector<HTMLImageElement>('.series-detail-poster img')?.src)
-      .toBe('http://host/series.jpg');
     expect(container.querySelector('.series-season-btn[data-season="1"]')?.textContent).toContain('Season 1');
     expect(container.querySelector('.series-season-btn[data-season="2"]')).not.toBeNull();
     expect(container.querySelector('.episode-row[data-episode-id="e1"]')?.textContent).toContain('Episode One');
@@ -597,13 +765,18 @@ describe('Series detail', () => {
       itemId: 'e1', accountId: 'x1', kind: 'episode', resumeSecs: 0,
       url: 'http://host:8080/series/u/p/e1.mp4',
       title: expect.stringContaining('S1E1'),
-      watchlistOwner: { kind: 'series', itemId: 's1' },
+      episodeTitle: 'Episode One',
+      // The series' ids, for the online subtitle search.
+      searchMeta: { season: 1, episode: 1, imdbId: '1234567', tmdbId: '7654' },
+      watchlistOwner: {
+        kind: 'series', itemId: 's1', name: 'Series One', poster: 'http://host/series.jpg',
+      },
       episodeQueue: [
         expect.objectContaining({
           itemId: 'e2',
           url: 'http://host:8080/series/u/p/e2.mkv',
           title: expect.stringContaining('S2E1'),
-          watchlistOwner: { kind: 'series', itemId: 's1' },
+          watchlistOwner: expect.objectContaining({ kind: 'series', itemId: 's1' }),
         }),
       ],
     }));
@@ -638,13 +811,15 @@ describe('Series detail', () => {
     view.handleAction('select');
     expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({
       itemId: 'e2', kind: 'episode', url: 'http://host:8080/series/u/p/e2.mkv',
+      previousEpisodes: [expect.objectContaining({ itemId: 'e1' })],
+      episodeQueue: [],
     }));
   });
 
   it('marks an episode with a resume point and passes its saved position', async () => {
     catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
     storageMock.getResume.mockImplementation((_a: string, _k: string, id: string) =>
-      id === 'e1' ? { accountId: 'x1', kind: 'episode', itemId: 'e1', name: '', poster: '', position: 450, duration: 1500, updatedAt: 1 } : null);
+      id === 'e1' ? { accountId: 'x1', kind: 'episode', itemId: 'e1', name: '', poster: '', ext: 'mp4', position: 450, duration: 1500, updatedAt: 1 } : null);
     const { view, handlers } = await openWith();
     await openDetail(view);
 
@@ -655,104 +830,256 @@ describe('Series detail', () => {
     expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({ itemId: 'e1', resumeSecs: 450 }));
   });
 
-  it('continues the series from its Continue entry on the detail screen', async () => {
-    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
-    storageMock.getResumeList.mockReturnValue([{
-      accountId: 'x1', kind: 'episode', itemId: 'e2', name: 'Series One — S2E1', poster: '', ext: 'mkv',
-      position: 0, duration: 0, updatedAt: 1, nextUp: true, watchlistOwner: { kind: 'series', itemId: 's1' },
-    }]);
-    const { view, handlers } = await openWith();
-    await openDetail(view);
-
-    const btn = container.querySelector<HTMLElement>('[data-action="continue-series"]')!;
-    expect(btn.textContent).toContain('Watch S2E1');
-    // The season of the queued episode is the one shown.
-    expect(container.querySelector('.series-season-btn.active')?.textContent).toContain('2');
-    btn.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
-    view.handleAction('select');
-    expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({ itemId: 'e2', resumeSecs: 0 }));
+  const ownedResume = (
+    itemId: string, name: string, updatedAt: number, extra: Partial<ResumeEntry> = {},
+  ): ResumeEntry => ({
+    accountId: 'x1', kind: 'episode', itemId, name, poster: 'http://host/ep.jpg', ext: 'mp4',
+    position: 450, duration: 1500, updatedAt, categoryId: '1',
+    watchlistOwner: { kind: 'series', itemId: 's1' }, ...extra,
   });
 
-  it('resumes the in-progress episode and removes the series from Continue Watching', async () => {
-    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
-    storageMock.getResumeList.mockReturnValue([{
-      accountId: 'x1', kind: 'episode', itemId: 'e1', name: 'Series One — S1E1', poster: '', ext: 'mp4',
-      position: 450, duration: 1500, updatedAt: 1, watchlistOwner: { kind: 'series', itemId: 's1' },
-    }]);
-    const { view, handlers } = await openWith();
-    await openDetail(view);
+  it('shows one stacked Continue Watching tile per series, for its latest episode', async () => {
+    storageMock.getResumeList.mockReturnValue([
+      ownedResume('e2', 'Series One — S2E1 — Episode Two', 2),
+      ownedResume('e1', 'Series One — S1E1', 1),
+    ]);
+    await openWith();
+    const tiles = container.querySelectorAll<HTMLElement>('[data-rail-key="continue"] .catalog-tile');
+    expect(tiles).toHaveLength(1);
+    expect(tiles[0].classList.contains('catalog-tile-stack')).toBe(true);
+    expect(tiles[0].dataset.itemId).toBe('s1');
+    expect(tiles[0].querySelector('.catalog-tile-name')?.textContent).toBe('Series One');
+    expect(tiles[0].querySelector('.catalog-tile-sub')?.textContent).toBe('S2 E1');
+  });
 
-    const btn = container.querySelector<HTMLElement>('[data-action="continue-series"]')!;
-    expect(btn.textContent).toContain('Continue S1E1');
-    btn.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+  it('opens the series on the resumed season, focused on Resume, which keeps the episode queue', async () => {
+    const next: VodQueueItem = {
+      url: 'http://host:8080/series/u/p/e3.mkv', title: 'Series One — S2E2',
+      poster: '', accountId: 'x1', itemId: 'e3', kind: 'episode', subtitles: [],
+    };
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    storageMock.getResumeList.mockReturnValue([ownedResume('e2', 'Series One — S2E1 — Episode Two', 2, {
+      episodeQueue: [next],
+      watchlistOwner: { kind: 'series', itemId: 's1', name: 'Series One', poster: 'http://host/series.jpg' },
+    })]);
+    storageMock.getResume.mockImplementation((_a: string, _k: string, id: string) =>
+      id === 'e2' ? ownedResume('e2', '', 2) : null);
+    const { view, handlers } = await openWith([{ id: '1', name: 'Cat A' }], []);
+    const tile = container.querySelector('[data-rail-key="continue"] .catalog-tile') as HTMLElement;
+    tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    await Promise.resolve(); await Promise.resolve();
+
+    expect(container.querySelector('.detail-title')?.textContent).toBe('Series One');
+    expect(container.querySelector('.series-season-btn.active')?.getAttribute('data-season')).toBe('2');
+    const resume = container.querySelector('.catalog-layer-detail .focused');
+    expect(resume?.getAttribute('data-action')).toBe('resume');
+    expect(resume?.textContent).toContain('S2 E1');
     view.handleAction('select');
     expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({
-      itemId: 'e1', resumeSecs: 450, episodeQueue: [expect.objectContaining({ itemId: 'e2' })],
+      itemId: 'e2', resumeSecs: 450, url: 'http://host:8080/series/u/p/e2.mkv',
     }));
+  });
 
-    const remove = container.querySelector<HTMLElement>('[data-action="remove-resume"]')!;
+  it('removes every episode of the series from Continue Watching', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    storageMock.getResumeList.mockReturnValue([
+      ownedResume('e2', 'Series One — S2E1 — Episode Two', 2),
+      ownedResume('e1', 'Series One — S1E1', 1),
+    ]);
+    const { view } = await openWith();
+    await openDetail(view);
+    storageMock.getResumeList.mockReturnValue([]);
+    const remove = container.querySelector('[data-action="remove-resume"]') as HTMLElement;
     remove.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
     view.handleAction('select');
-    expect(storageMock.clearResume).toHaveBeenCalledWith('x1', 'episode', 'e1');
+
+    expect(storageMock.clearResume.mock.calls).toEqual([['x1', 'episode', 'e2'], ['x1', 'episode', 'e1']]);
+    expect(toastMock.showToast).toHaveBeenLastCalledWith('Removed from Continue Watching');
+    expect(container.querySelector('[data-action="resume"]')).toBeNull();
+    expect(container.querySelector('[data-action="remove-resume"]')).toBeNull();
   });
 
-  it('shows one Continue tile per series', async () => {
-    const owner = { kind: 'series', itemId: 's1' };
-    storageMock.getResumeList.mockReturnValue(['e2', 'e1'].map((itemId, i) => ({
-      accountId: 'x1', kind: 'episode', itemId, name: itemId, poster: '', ext: 'mp4',
-      position: 100, duration: 600, updatedAt: 2 - i, watchlistOwner: owner,
-    })));
-    await openWith();
-    expect(container.querySelector('[data-resume-episode="e2"]')).not.toBeNull();
-    expect(container.querySelector('[data-resume-episode="e1"]')).toBeNull();
-  });
-
-  it('opens the series from a Continue tile with Continue focused, without playing', async () => {
-    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
-    storageMock.getResumeList.mockReturnValue([{
-      accountId: 'x1', kind: 'episode', itemId: 'e2', name: 'Series One — S2E1', poster: '', ext: 'mkv',
-      position: 300, duration: 1500, updatedAt: 1, watchlistOwner: { kind: 'series', itemId: 's1' },
-    }]);
-    const { view, handlers } = await openWith();
-    const tile = container.querySelector<HTMLElement>('.catalog-tile[data-resume-episode="e2"]')!;
-    tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
-    view.handleAction('select');
-    await vi.waitFor(() => expect(container.querySelector('[data-action="continue-series"]')).not.toBeNull());
-
-    expect(handlers.onPlayVod).not.toHaveBeenCalled();
-    expect(catalogMock.loadSeriesInfo).toHaveBeenCalledWith(expect.anything(), 's1', expect.anything());
-    expect(container.querySelector('.detail-title')?.textContent).toBe('Series One');
-    expect(container.querySelector('[data-episode-id]')).not.toBeNull();
-    expect(view.focusScope.focusKey).toBe(JSON.stringify(['detail', '', 'continue-series']));
-  });
-
-  it('restores the remaining episode queue from Continue Watching', async () => {
-    const next = {
-      url: 'http://host:8080/series/u/p/e2.mkv', title: 'Series One — S2E1 — Episode Two',
-      poster: '', accountId: 'x1', itemId: 'e2', kind: 'episode', subtitles: [],
-    };
+  it('reads the episode code from the entry, not a title that looks like one', async () => {
     storageMock.getResumeList.mockReturnValue([
-      {
-        accountId: 'x1', kind: 'episode', itemId: 'e1', name: 'Series One — S1E1',
-        poster: '', ext: 'mp4', position: 450, duration: 1500, updatedAt: 1,
-        episodeQueue: [next],
-        watchlistOwner: { kind: 'series', itemId: 's1' },
-      },
+      ownedResume('e2', 'Series One — S2E1 — Recap — S9E9', 2, { season: 2, episode: 1 }),
+      { ...ownedResume('e7', 'Series Two — S1E3 — Recap — S9E9', 1),
+        watchlistOwner: { kind: 'series', itemId: 's2' } },
     ]);
-    // Episode list unavailable: Continue falls back to the queue stored with the entry.
-    catalogMock.loadSeriesInfo.mockResolvedValue(null);
+    await openWith();
+    const tiles = container.querySelectorAll('[data-rail-key="continue"] .catalog-tile');
+    expect(Array.from(tiles, tile => [
+      tile.querySelector('.catalog-tile-name')?.textContent,
+      tile.querySelector('.catalog-tile-sub')?.textContent,
+    ])).toEqual([['Series One', 'S2 E1'], ['Series Two', 'S1 E3']]);
+  });
+
+  it('follows playback into the next season when it returns to the detail', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    storageMock.getResumeList.mockReturnValue([ownedResume('e1', 'Series One — S1E1', 1)]);
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(container.querySelector('.series-season-btn.active')?.getAttribute('data-season')).toBe('1');
+    storageMock.getResumeList.mockReturnValue([ownedResume('e2', 'Series One — S2E1', 2)]);
+    view.refreshPlaybackState();
+    expect(container.querySelector('.series-season-btn.active')?.getAttribute('data-season')).toBe('2');
+    expect(container.querySelector('.episode-row[data-episode-id="e2"]')).not.toBeNull();
+  });
+
+  it('stays on the browsed season when playback leaves the series\' place unchanged', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    storageMock.getResumeList.mockReturnValue([ownedResume('e1', 'Series One — S1E1', 1)]);
     const { view, handlers } = await openWith();
-    const tile = container.querySelector('.catalog-tile[data-resume-episode="e1"]') as HTMLElement;
+    await openDetail(view);
+    const season2 = container.querySelector('.series-season-btn[data-season="2"]') as HTMLElement;
+    season2.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    const row = container.querySelector('.episode-row[data-episode-id="e2"]') as HTMLElement;
+    row.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({ itemId: 'e2' }));
+    view.refreshPlaybackState();
+    expect(container.querySelector('.series-season-btn.active')?.getAttribute('data-season')).toBe('2');
+    expect(container.querySelector('.catalog-layer-detail .focused')?.getAttribute('data-episode-id')).toBe('e2');
+  });
+
+  it('keeps the episode code when Resume plays before the series info arrives', async () => {
+    catalogMock.loadSeriesInfo.mockReturnValue(new Promise(() => undefined));
+    storageMock.getResumeList.mockReturnValue([
+      ownedResume('e2', 'Series One — S2E1', 2, { season: 2, episode: 1, imdbId: '123' }),
+      ownedResume('e7', 'Series One — S1E3', 1),
+    ]);
+    const { view, handlers } = await openWith();
+    const tile = container.querySelector('[data-rail-key="continue"] .catalog-tile') as HTMLElement;
     tile.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
     view.handleAction('select');
-    await vi.waitFor(() => expect(container.querySelector('[data-action="continue-series"]')).not.toBeNull());
-    container.querySelector<HTMLElement>('[data-action="continue-series"]')!
-      .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    await Promise.resolve();
+    expect(container.querySelector('.catalog-layer-detail .focused')?.getAttribute('data-action')).toBe('resume');
     view.handleAction('select');
-    expect(handlers.onPlayVod).toHaveBeenCalledWith(expect.objectContaining({
-      episodeQueue: [next],
-      watchlistOwner: { kind: 'series', itemId: 's1' },
+    expect(handlers.onPlayVod).toHaveBeenLastCalledWith(expect.objectContaining({
+      itemId: 'e2', searchMeta: { season: 2, episode: 1, imdbId: '123' },
     }));
+  });
+
+  it('offers Play, not Resume, for a queued episode not yet started', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    const queued = { ...ownedResume('e1', 'Series One — S1E1', 1), position: 0, duration: 0 };
+    storageMock.getResumeList.mockReturnValue([queued]);
+    storageMock.getResume.mockImplementation((_a: string, _k: string, id: string) => id === 'e1' ? queued : null);
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(container.querySelector('[data-action="resume"]')?.textContent).toContain('Play');
+    expect(container.querySelector('[data-action="resume"]')?.textContent).not.toContain('Resume');
+    expect(container.querySelector('.episode-row[data-episode-id="e1"] .episode-resume')).toBeNull();
+  });
+
+  it('keeps a held name and an instant switch through a re-render', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    const { view } = await openWith();
+    await openDetail(view);
+    view.focusScope.track(JSON.stringify(['detail', '', 'hide']));
+    const hide = () => container.querySelector<HTMLElement>('[data-action="hide"]')!;
+    hide().dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+    expect(hide().classList.contains('name-held')).toBe(true);
+    const internals = view as unknown as { renderDetail(restoreFocus?: boolean): void; instantRow: HTMLElement | null };
+    internals.instantRow = hide().parentElement;
+    hide().parentElement!.classList.add('names-instant');
+    internals.renderDetail(false);
+    expect(hide().classList.contains('name-held')).toBe(true);
+    expect(hide().parentElement!.classList.contains('names-instant')).toBe(true);
+  });
+
+  it('ends an instant name switch only after the latest one\'s frames', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
+    try {
+      const { view } = await openWith();
+      await openDetail(view);
+      const swap = (action: string) => (view as unknown as { swapNames(el: HTMLElement): void })
+        .swapNames(container.querySelector<HTMLElement>(`[data-action="${action}"]`)!);
+      const row = container.querySelector<HTMLElement>('[data-action="watchlist"]')!.parentElement!;
+      const frame = () => frames.splice(0).forEach((callback) => callback(0));
+      swap('watchlist');
+      swap('watched');
+      expect(row.classList.contains('names-instant')).toBe(true);
+      frame();
+      swap('hide');
+      frame();
+      expect(row.classList.contains('names-instant')).toBe(true);
+      frame();
+      frame();
+      expect(row.classList.contains('names-instant')).toBe(false);
+    } finally {
+      raf.mockRestore();
+    }
+  });
+
+  it('measures the round actions\' names once, not on every re-render', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    const measured = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const width = this.classList.contains('detail-icon-name') ? 100 : 0;
+      return { left: 0, top: 0, width, height: 0, right: width, bottom: 0, x: 0, y: 0, toJSON() {} } as DOMRect;
+    });
+    try {
+      const { view } = await openWith();
+      await openDetail(view);
+      const names = () => measured.mock.contexts.filter((el) => (el as HTMLElement).classList.contains('detail-icon-name')).length;
+      expect(names()).toBeGreaterThan(0);
+      expect(container.querySelector<HTMLElement>('.detail-icon-row')?.style.getPropertyValue('--name-width')).toBe('100px');
+      const before = names();
+      (view as unknown as { renderDetail(restoreFocus?: boolean): void }).renderDetail(false);
+      expect(names()).toBe(before);
+      expect(container.querySelector<HTMLElement>('.detail-icon-row')?.style.getPropertyValue('--name-width')).toBe('100px');
+    } finally {
+      measured.mockRestore();
+    }
+  });
+
+  it('draws resume progress only once a queued episode has been started', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+    let entry = { ...ownedResume('e1', 'Series One — S1E1', 1), position: 0 };
+    storageMock.getResumeList.mockImplementation(() => [entry]);
+    storageMock.getResume.mockImplementation((_a: string, _k: string, id: string) => id === 'e1' ? entry : null);
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(container.querySelector('[data-action="resume"] .detail-btn-progress')).toBeNull();
+    entry = { ...entry, position: 450 };
+    view.handleAction('back');
+    await openDetail(view);
+    expect(container.querySelector('[data-action="resume"] .detail-btn-progress')).not.toBeNull();
+  });
+
+  it('shows a loaded series\' poster for an entry saved without one', async () => {
+    storageMock.getResumeList.mockReturnValue([ownedResume('e1', 'Series One — S1E1', 1)]);
+    await openWith(undefined, [{ ...series('s1', 'Series One'), poster: 'http://host/series.jpg' }]);
+    const tile = container.querySelector('[data-rail-key="continue"] .catalog-tile')!;
+    expect(tile.querySelector('img')?.getAttribute('src')).toBe('http://host/series.jpg');
+  });
+
+  it('spaces the Continue grid for the episode-code line', async () => {
+    storageMock.getResumeList.mockReturnValue(Array.from({ length: 12 }, (_, i) =>
+      ({ ...ownedResume(`e${i}`, `Series ${i} — S1E1`, 12 - i), watchlistOwner: { kind: 'series', itemId: `s${i}` } })));
+    await openWith();
+    container.querySelector<HTMLElement>('[data-collection-manage="continue"]')!.click();
+    const grid = container.querySelector('.catalog-layer-grid .catalog-grid')!;
+    expect(grid.classList.contains('catalog-grid-captioned')).toBe(true);
+    const tops = Array.from(grid.querySelectorAll<HTMLElement>('.catalog-grid-cell'), cell => cell.style.top);
+    expect(tops).toContain('419px');
+    expect(tops).not.toContain('395px');
+  });
+
+  it('removes a grouped series tile from the managed collection as a whole', async () => {
+    storageMock.getResumeList.mockReturnValue([
+      ownedResume('e2', 'Series One — S2E1 — Episode Two', 2),
+      ownedResume('e1', 'Series One — S1E1', 1),
+    ]);
+    const { view } = await openWith();
+    container.querySelector<HTMLElement>('[data-collection-manage="continue"]')!.click();
+    const mark = container.querySelector('.catalog-layer-grid .catalog-remove-mark') as HTMLElement;
+    mark.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    view.handleAction('select');
+    expect(storageMock.clearResume.mock.calls).toEqual([['x1', 'episode', 'e2'], ['x1', 'episode', 'e1']]);
   });
 
   it('shows an empty state when the series has no seasons', async () => {
@@ -791,5 +1118,175 @@ describe('Series deep-link (openItem)', () => {
     logs.mockRestore();
     expect(onDetailBack).toHaveBeenCalledTimes(1);
     expect(handlers.onBack).not.toHaveBeenCalled();
+  });
+});
+
+describe('Series detail translation', () => {
+  beforeEach(() => {
+    // Earlier tests' views stay on the page, and their late art would ask for their own details.
+    Array.from(document.body.children).forEach(el => { if (el !== container) el.remove(); });
+    vi.useFakeTimers();
+    llmMock.isReady.mockReturnValue(true);
+    llmMock.translateVod.mockImplementation(async (text: { title: string; description: string }) =>
+      ({ title: `${text.title} (de)`, description: text.description ? `${text.description} (de)` : '' }));
+    catalogMock.loadSeriesInfo.mockResolvedValue(SERIES_INFO);
+  });
+  afterEach(() => {
+    resetProgramTranslationForTests();
+    llmMock.isReady.mockReturnValue(false);
+    document.documentElement.classList.remove('keyboard-nav');
+    // A view left on the page would still ask for its own detail's translation.
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  it('translates the series and its episodes on screen in one request', async () => {
+    const { view } = await openWith();
+    await openDetail(view);
+    view.focusScope.track(JSON.stringify(['detail', '', 'translate']));
+    view.handleAction('select');
+    expect(ProgramTranslation.active).toBe(true);
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVods.mock.calls.map(call => call[0])).toEqual([[
+      { title: 'Series One', description: 'Series plot.' },
+      { title: 'Episode One', description: 'Ep plot.' },
+    ]]);
+    expect(container.querySelector('.series-detail .detail-title')!.textContent).toBe('Series One (de)');
+    expect(container.querySelector('.series-detail .detail-plot')!.textContent).toBe('AI translation · Series plot. (de)');
+    expect(container.querySelector('[data-episode-id="e1"] .episode-name')!.textContent).toBe('Episode One (de)');
+    expect(container.querySelector('[data-episode-id="e1"] .episode-plot')!.textContent).toBe('AI translation · Ep plot. (de)');
+
+    // The focus moving onto an episode already translated asks for nothing more.
+    container.querySelector('[data-episode-id="e1"]')!.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVods).toHaveBeenCalledTimes(1);
+  });
+
+  const translateButton = () => container.querySelector<HTMLElement>('.series-detail [data-key="translate"]');
+  const hoverEpisode = (id: string) =>
+    container.querySelector(`[data-episode-id="${id}"]`)!.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+  const select = (view: Series, key: string) => {
+    view.focusScope.track(JSON.stringify(['detail', '', key]));
+    view.handleAction('select');
+  };
+  const manyEpisodes = {
+    ...SERIES_INFO,
+    seasons: [1],
+    episodesBySeason: { 1: ['e1', 'e2', 'e3', 'e4'].map((id, i) => ({
+      id, title: `Episode ${i + 1}`, season: 1, episode: i + 1, containerExtension: 'mp4', durationSecs: 1500, plot: `Plot ${i + 1}.`, poster: '',
+    })) },
+  };
+
+  it('translates the name of a series whose info failed to load', async () => {
+    catalogMock.loadSeriesInfo.mockRejectedValue(new Error('offline'));
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(container.querySelector('.catalog-hint')?.textContent).toBeTruthy();
+    select(view, 'translate');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod.mock.calls.map(call => call[0])).toEqual([{ title: 'Series One', description: '' }]);
+    expect(container.querySelector('.series-detail .detail-title')!.textContent).toBe('Series One (de)');
+    // Below the title, whose line clamp would cut it.
+    expect(container.querySelector('.series-detail .detail-title-label')!.textContent).toBe('AI translation');
+  });
+
+  it('sends nothing from a series parental controls protect, its episodes included', async () => {
+    vi.spyOn(ParentalControlService, 'protects').mockReturnValue(true);
+    ProgramTranslation.toggle();
+    const { view } = await openWith();
+    await openDetail(view);
+    expect(translateButton()).toBeNull();
+    hoverEpisode('e1');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-episode-id="e1"] .episode-plot')!.textContent).toBe('Ep plot.');
+    vi.restoreAllMocks();
+  });
+
+  it('sends nothing for a series in an unknown category while parental controls are on', async () => {
+    // Its category is locked, but the item doesn't say which one it is in.
+    vi.spyOn(ParentalControlService, 'enabled', 'get').mockReturnValue(true);
+    vi.spyOn(ParentalControlService, 'protects').mockReturnValue(false);
+    ProgramTranslation.toggle();
+    const { view } = await openWith([{ id: '', name: 'Cat A' }], [series('s1', 'Series One', '')]);
+    await openDetail(view);
+    expect(translateButton()).toBeNull();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it('sends nothing for an episode left by Back or played before the focus rested', async () => {
+    ProgramTranslation.toggle();
+    const { view, handlers } = await openWith();
+    await openDetail(view);
+    hoverEpisode('e1');
+    view.handleAction('select');
+    expect(handlers.onPlayVod).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+
+    view.refreshPlaybackState();
+    hoverEpisode('e1');
+    view.handleAction('back');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVod).not.toHaveBeenCalled();
+  });
+
+  it('sends the episodes on screen once, however fast the focus moves among them', async () => {
+    catalogMock.loadSeriesInfo.mockResolvedValue(manyEpisodes);
+    ProgramTranslation.toggle();
+    const { view } = await openWith();
+    await openDetail(view);
+    document.documentElement.classList.add('keyboard-nav');
+    view.focusScope.track(JSON.stringify(['detail', '', 'ep:e1']));
+    Focus.flush();
+    for (let i = 0; i < 3; i++) {
+      view.handleAction('down');
+      Focus.input();
+      Focus.flush();
+      await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS / 4);
+    }
+    expect(view.focusScope.focusKey).toBe(JSON.stringify(['detail', '', 'ep:e4']));
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(llmMock.translateVods).toHaveBeenCalledTimes(1);
+    expect((llmMock.translateVods.mock.calls[0][0] as Array<{ title: string }>).map(item => item.title))
+      .toEqual(['Series One', 'Episode 1', 'Episode 2', 'Episode 3', 'Episode 4']);
+  });
+
+  for (const [reason, message] of [['cap', 'Daily AI limit reached. Translation paused.'], ['auth', 'AI setup problem. Translation paused.']] as const) {
+    it(`turns translation off with a message on a ${reason} error`, async () => {
+      llmMock.translateVod.mockRejectedValue(new LlmError(reason, 'x'));
+      const { view } = await openWith();
+      await openDetail(view);
+      select(view, 'translate');
+      expect(translateButton()!.getAttribute('aria-label')).toBe('Show original');
+      await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+      expect(toastMock.showToast).toHaveBeenCalledWith(message);
+      expect(ProgramTranslation.active).toBe(false);
+      expect(translateButton()!.getAttribute('aria-label')).toBe('Translate with AI');
+      expect(translateButton()!.classList.contains('on')).toBe(false);
+    });
+  }
+
+  it('asks again for a series translation that failed when Translate is pressed', async () => {
+    llmMock.translateVod.mockRejectedValueOnce(new LlmError('network', 'offline'));
+    const { view } = await openWith();
+    await openDetail(view);
+    select(view, 'translate');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(container.querySelector('.series-detail .detail-plot')!.textContent).toBe('Translation failed · Series plot.');
+    expect(translateButton()!.getAttribute('aria-label')).toBe('Translate with AI');
+
+    const seriesCalls = () => llmMock.translateVod.mock.calls.filter(call => (call[0] as { title: string }).title === 'Series One');
+    select(view, 'translate');
+    expect(ProgramTranslation.active).toBe(true);
+    // The press asks again at once, without the focus pause.
+    expect(seriesCalls()).toHaveLength(2);
+    expect(container.querySelector('.series-detail .detail-plot')!.textContent).toBe('Translating… · Series plot.');
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(seriesCalls()).toHaveLength(2);
+    expect(container.querySelector('.series-detail .detail-plot')!.textContent).toBe('AI translation · Series plot. (de)');
+    expect(translateButton()!.getAttribute('aria-label')).toBe('Show original');
   });
 });

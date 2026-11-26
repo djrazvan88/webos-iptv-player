@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const { fetchTextMock } = vi.hoisted(() => ({ fetchTextMock: vi.fn() }));
 vi.mock('../utils/fetch-helper', async (importOriginal) => ({
@@ -6,9 +6,24 @@ vi.mock('../utils/fetch-helper', async (importOriginal) => ({
   fetchLimitedText: fetchTextMock,
 }));
 
+const { runWorkerTaskMock, retained } = vi.hoisted(() => ({ runWorkerTaskMock: vi.fn(), retained: { count: 0 } }));
+vi.mock('../workers/app-worker-client', () => ({
+  appWorkerGeneration: () => 1,
+  runAppWorkerTask: runWorkerTaskMock,
+  retainAppWorker: () => {
+    retained.count++;
+    let held = true;
+    return () => {
+      if (held) retained.count--;
+      held = false;
+    };
+  },
+}));
+
 import { FetchTextError } from '../utils/fetch-helper';
 import { CONFIG } from '../config';
-import { createXtreamClient } from './xtream-client';
+import { createXtreamClient, loadLiveStreamsCatalog } from './xtream-client';
+import { heldRecord, releaseHeldRecord } from './held-records';
 
 const creds = { baseUrl: 'http://host:8080', username: 'u1', password: 'p1' };
 
@@ -218,6 +233,161 @@ describe('XtreamClient live archive metadata', () => {
   });
 });
 
+describe('Xtream Live catalog in the app worker', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('parses the catalog off the UI thread when a worker is available', async () => {
+    vi.stubGlobal('Worker', class {});
+    runWorkerTaskMock.mockResolvedValueOnce({ available: true, streams: [] });
+    expect(await createXtreamClient(creds).getLiveStreamsResult()).toEqual({
+      available: true,
+      streams: [],
+    });
+    expect(runWorkerTaskMock).toHaveBeenCalledWith('xtream.live-streams', expect.objectContaining({
+      url: expect.stringContaining('action=get_live_streams'),
+    }));
+    expect(fetchTextMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to this thread when the worker fails', async () => {
+    vi.stubGlobal('Worker', class {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    runWorkerTaskMock.mockRejectedValueOnce(new Error('worker crashed'));
+    fetchTextMock.mockResolvedValueOnce('[{"stream_id":1,"name":"ch1"}]');
+    const result = await createXtreamClient(creds).getLiveStreamsResult();
+    expect(result.available).toBe(true);
+    expect(result.streams).toHaveLength(1);
+    expect(fetchTextMock).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      '[Xtream]',
+      'Xtream live catalog worker failed',
+      'event=xtream.live_catalog.worker_failed',
+      expect.any(Error),
+    );
+    warn.mockRestore();
+  });
+
+  it('keeps a request failure the worker reports without refetching', async () => {
+    vi.stubGlobal('Worker', class {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    runWorkerTaskMock.mockResolvedValueOnce({ available: false, streams: [], failure: 'invalid_json' });
+    expect(await createXtreamClient(creds).getLiveStreamsResult())
+      .toEqual({ available: false, streams: [] });
+    expect(fetchTextMock).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('returns a failure code instead of throwing in the worker', async () => {
+    const request = { url: 'http://host/a', timeout: 1000, maxBytes: 1000 };
+    fetchTextMock.mockResolvedValueOnce('<html>nope</html>');
+    expect(await loadLiveStreamsCatalog(request))
+      .toEqual({ available: false, streams: [], failure: 'invalid_json' });
+    fetchTextMock.mockResolvedValueOnce('[{"stream_id":1,"name":"ch1"}]');
+    const loaded = await loadLiveStreamsCatalog(request);
+    expect(loaded.available).toBe(true);
+    expect(loaded.streams).toHaveLength(1);
+    expect(loaded.failure).toBeUndefined();
+  });
+});
+
+describe('whole Xtream catalog in the app worker', () => {
+  const item = { accountId: 'x1', streamId: '1', categoryId: '1' };
+  function holdStream() {
+    let finish: (response: object) => void = () => {};
+    runWorkerTaskMock.mockImplementation((task: string, _payload: unknown, onChunk?: (chunk: object) => void) => {
+      if (task !== 'xtream.catalog-stream') return Promise.resolve();
+      return new Promise((resolve) => {
+        finish = (response) => {
+          onChunk?.({ kind: 'vod', items: [item] });
+          resolve(response);
+        };
+      });
+    });
+    return {
+      finish: () => finish({ items: 1, inputBytes: 1, elapsedMs: 1, held: { token: 'h1', bytes: 10 } }),
+    };
+  }
+  const tasks = () => runWorkerTaskMock.mock.calls.map(call => call[0] as string);
+
+  it('shares one load between callers asking at once', async () => {
+    const stream = holdStream();
+    const client = createXtreamClient(creds);
+    const first = client.getAllVodStreams(['1']);
+    const second = client.getAllVodStreams(['1']);
+    stream.finish();
+    const list = await first;
+    expect(list).toEqual([item]);
+    expect(await second).toBe(list);
+    expect(heldRecord(list)?.bytes).toBe(10);
+    expect(tasks()).toEqual(['xtream.catalog-stream']);
+  });
+
+  it('keeps the worker running while it holds a list for the page', async () => {
+    vi.useFakeTimers();
+    try {
+      const base = retained.count;
+      const client = createXtreamClient(creds);
+      let stream = holdStream();
+      let load = client.getAllVodStreams(['1']);
+      stream.finish();
+      const cached = await load;
+      expect(retained.count).toBe(base + 1);
+      releaseHeldRecord(cached);
+      expect(retained.count).toBe(base);
+
+      stream = holdStream();
+      load = client.getAllVodStreams(['2']);
+      stream.finish();
+      const forgotten = await load;
+      expect(retained.count).toBe(base + 1);
+      vi.advanceTimersByTime(CONFIG.XTREAM.HELD_LIST_MS);
+      expect(retained.count).toBe(base);
+      expect(heldRecord(forgotten)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the list a load held when every caller canceled it first', async () => {
+    const stream = holdStream();
+    const a = new AbortController();
+    const load = createXtreamClient(creds).getAllVodStreams(['1'], a.signal);
+    a.abort();
+    await expect(load).rejects.toMatchObject({ code: 'cancelled' });
+    stream.finish();
+    await vi.waitFor(() => expect(runWorkerTaskMock).toHaveBeenLastCalledWith('cache.release-held', { token: 'h1' }));
+  });
+
+  it('cancels the worker load once every caller has aborted', async () => {
+    holdStream();
+    const client = createXtreamClient(creds);
+    const a = new AbortController();
+    const b = new AbortController();
+    const first = client.getAllVodStreams(['1'], a.signal);
+    const second = client.getAllVodStreams(['1'], b.signal);
+    a.abort();
+    await expect(first).rejects.toMatchObject({ code: 'cancelled' });
+    expect(tasks()).toEqual(['xtream.catalog-stream']);
+    b.abort();
+    await expect(second).rejects.toMatchObject({ code: 'cancelled' });
+    const token = (runWorkerTaskMock.mock.calls[0][1] as { token: string }).token;
+    expect(runWorkerTaskMock).toHaveBeenLastCalledWith('xtream.catalog-stream.cancel', { token });
+  });
+
+  it('starts a new load after a canceled one', async () => {
+    const stream = holdStream();
+    const client = createXtreamClient(creds);
+    const a = new AbortController();
+    const first = client.getAllVodStreams(['1'], a.signal);
+    a.abort();
+    await expect(first).rejects.toMatchObject({ code: 'cancelled' });
+    const second = client.getAllVodStreams(['1']);
+    stream.finish();
+    expect(await second).toEqual([item]);
+    expect(tasks().filter(task => task === 'xtream.catalog-stream')).toHaveLength(2);
+  });
+});
+
 describe('XtreamClient program archive listings', () => {
   it('parses timestamps and explicit has_archive flags', async () => {
     fetchTextMock.mockResolvedValue(JSON.stringify({
@@ -381,6 +551,26 @@ describe('XtreamClient VOD', () => {
     });
   });
 
+  it('keeps a listed backdrop on movies and series', async () => {
+    fetchTextMock.mockResolvedValue(JSON.stringify([
+      { stream_id: 1, series_id: 1, name: 'a', category_id: '1', backdrop_path: ['', ' http://host/b.jpg '] },
+      { stream_id: 2, series_id: 2, name: 'b', category_id: '1', backdrop_path: [] },
+    ]));
+    const client = createXtreamClient(creds);
+    expect((await client.getVodStreams('1')).map(item => item.backdrop)).toEqual(['http://host/b.jpg', undefined]);
+    expect((await client.getSeries('1')).map(item => item.backdrop)).toEqual(['http://host/b.jpg', undefined]);
+  });
+
+  it('keeps a listed genre on movies and series', async () => {
+    fetchTextMock.mockResolvedValue(JSON.stringify([
+      { stream_id: 1, series_id: 1, name: 'a', category_id: '1', genre: ' g1, g2 ' },
+      { stream_id: 2, series_id: 2, name: 'b', category_id: '1', genre: '' },
+    ]));
+    const client = createXtreamClient(creds);
+    expect((await client.getVodStreams('1')).map(item => item.genre)).toEqual(['g1, g2', undefined]);
+    expect((await client.getSeries('1')).map(item => item.genre)).toEqual(['g1, g2', undefined]);
+  });
+
   it('getVodStreams with no category omits the category_id param', async () => {
     fetchTextMock.mockResolvedValue('[]');
     await createXtreamClient(creds).getVodStreams();
@@ -404,9 +594,21 @@ describe('XtreamClient VOD', () => {
     );
     expect(info).toEqual({
       plot: 'A plot', cast: 'Actor', director: 'Dir', genre: 'Drama',
-      releaseDate: '2020-01-01', durationSecs: 5400, poster: 'http://host/p.png', subtitles: [],
+      releaseDate: '2020-01-01', durationSecs: 5400, poster: 'http://host/p.png', backdrop: '', subtitles: [],
       imdbId: '', tmdbId: '', year: 2020,
     });
+  });
+
+  it('takes the first non-empty series backdrop', async () => {
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: ['', 'http://host/b.jpg'] } }));
+    expect((await createXtreamClient(creds).getSeriesInfo('1'))!.backdrop).toBe('http://host/b.jpg');
+  });
+
+  it('takes the first non-empty VOD backdrop from an array or a string', async () => {
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: ['', 'http://host/b.jpg'] } }));
+    expect((await createXtreamClient(creds).getVodInfo('10'))!.backdrop).toBe('http://host/b.jpg');
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: 'http://host/c.jpg' } }));
+    expect((await createXtreamClient(creds).getVodInfo('10'))!.backdrop).toBe('http://host/c.jpg');
   });
 
   it('classifies malformed catalog JSON instead of returning an empty catalog', async () => {
@@ -687,6 +889,7 @@ describe('XtreamClient Series', () => {
       releaseDate: '',
       episodeRunTimeMins: 0,
       poster: '',
+      backdrop: '',
       rating: '',
       imdbId: '',
       tmdbId: '',

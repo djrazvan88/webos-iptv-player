@@ -1,6 +1,6 @@
 import { CONFIG } from '../config';
 import type { CatchupInfo, CatchupProgressEntry, Channel } from '../types';
-import { channelKey } from '../utils/channel';
+import { catchupNeedsId } from '../utils/catchup-url';
 import { EpgService } from './epg-service';
 import { PlaylistService } from './playlist-service';
 import { StorageService } from './storage-service';
@@ -25,21 +25,20 @@ function matchesPlaylist(channel: Channel, playlistId?: string): boolean {
   return !playlistId || channel.playlistIds.includes(playlistId);
 }
 
-function resolveLegacyProgress(
-  progress: CatchupProgressEntry,
-  channel: Channel,
-): CatchupProgressEntry | null {
-  if (progress.title !== undefined) return progress;
+interface CatchupIdLookup {
+  id?: string;
+  /** False while the guide cannot tell: not loaded, or cached without ids. */
+  known: boolean;
+}
+
+// Progress saved before catch-up ids were kept takes the guide's, for the
+// channels whose URL needs one.
+function savedCatchupId(channel: Channel, progress: CatchupProgressEntry): CatchupIdLookup {
+  if (progress.catchupId || !catchupNeedsId(channel)) return { id: progress.catchupId, known: true };
   const epgId = EpgService.findChannelId(channel);
-  if (!epgId) return null;
+  if (!epgId || !EpgService.catchupIdsKnown(channel)) return { known: false };
   const programme = EpgService.getProgrammeAtStart(epgId, progress.progStart);
-  if (!programme) return null;
-  return {
-    ...progress,
-    title: programme.title,
-    description: programme.description,
-    icon: programme.icon,
-  };
+  return programme ? { id: programme.catchupId, known: true } : { known: false };
 }
 
 function removeUnavailable(progress: CatchupProgressEntry): void {
@@ -51,7 +50,8 @@ export const RecentlyWatchedService = {
     const items: RecentlyWatchedItem[] = [];
 
     for (const entry of StorageService.getRecentlyWatchedLive()) {
-      const resolved = PlaylistService.resolveChannelKey(entry.channelKey);
+      const resolved = PlaylistService.resolveChannelKey(entry.channelKey, undefined,
+        channel => matchesPlaylist(channel, playlistId));
       if (!resolved || !matchesPlaylist(resolved.channel, playlistId)) continue;
       items.push({
         kind: 'live',
@@ -62,39 +62,35 @@ export const RecentlyWatchedService = {
 
     for (const stored of StorageService.getAllCatchupProgress()) {
       if (stored.completed || stored.position < CONFIG.CATCHUP.RESUME_MIN_SECS) continue;
-      const resolved = PlaylistService.resolveChannelKey(stored.channelKey);
+      const resolved = PlaylistService.resolveChannelKey(stored.channelKey, undefined,
+        channel => matchesPlaylist(channel, playlistId));
       if (!resolved || !matchesPlaylist(resolved.channel, playlistId)) continue;
-      if (!XtreamArchiveService.isAvailable(resolved.channel, stored.progStart)) {
+      const lookup = savedCatchupId(resolved.channel, stored);
+      // Kept until the guide can say whether the program has an id.
+      if (!lookup.known) continue;
+      if (!XtreamArchiveService.isAvailable(resolved.channel, stored.progStart, Date.now(), lookup.id)) {
         removeUnavailable(stored);
         continue;
       }
-      const progress = resolveLegacyProgress(stored, resolved.channel);
-      if (!progress) continue;
       items.push({
         kind: 'catchup',
         ...resolved,
-        progress,
-        updatedAt: progress.updatedAt,
+        progress: stored,
+        updatedAt: stored.updatedAt,
       });
     }
 
-    const deduped = new Map<string, RecentlyWatchedItem>();
-    for (const item of items) {
-      const key = item.kind === 'live'
-        ? `live:${channelKey(item.channel)}`
-        : `catchup:${channelKey(item.channel)}:${item.progress.progStart}`;
-      const existing = deduped.get(key);
-      if (!existing || item.updatedAt > existing.updatedAt) deduped.set(key, item);
-    }
-
-    return [...deduped.values()]
+    return items
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, CONFIG.RECENTLY_WATCHED.MAX_VISIBLE_ITEMS);
   },
 
   async catchupInfo(item: Extract<RecentlyWatchedItem, { kind: 'catchup' }>): Promise<CatchupInfo | null> {
     await XtreamArchiveService.load(item.channel);
-    if (!XtreamArchiveService.isAvailable(item.channel, item.progress.progStart)) {
+    const lookup = savedCatchupId(item.channel, item.progress);
+    if (!lookup.known) return null;
+    const catchupId = lookup.id;
+    if (!XtreamArchiveService.isAvailable(item.channel, item.progress.progStart, Date.now(), catchupId)) {
       removeUnavailable(item.progress);
       return null;
     }
@@ -105,6 +101,7 @@ export const RecentlyWatchedService = {
       description: item.progress.description ?? '',
       icon: item.progress.icon ?? '',
       epgSourceUrl: item.progress.epgSourceUrl,
+      ...(catchupId ? { catchupId } : {}),
       resumeSecs: item.progress.position,
     };
   },

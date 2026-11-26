@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { CONFIG } from '../config';
 import { StorageService } from '../services/storage-service';
 import type { Action, NumberEvent } from '../types';
@@ -120,6 +120,18 @@ describe('KeyHandler', () => {
       move(124, 100);
       press(K.BACK);
       expect(seen).toEqual([true]);
+    });
+
+    it.each(['cursor-hide key', 'hidden cursor event', 'window leave'])('tells pointer-gone listeners on a %s', cause => {
+      const gone = vi.fn();
+      const off = InputMode.onPointerGone(gone);
+      move(134, 100);
+      if (cause === 'cursor-hide key') press(K.CURSOR_HIDE);
+      else if (cause === 'hidden cursor event') {
+        document.dispatchEvent(new CustomEvent('cursorStateChange', { detail: { visibility: false } }));
+      } else document.documentElement.dispatchEvent(new MouseEvent('mouseleave'));
+      off();
+      expect(gone).toHaveBeenCalledTimes(1);
     });
 
     it('stops counting a key as after the pointer once cursorStateChange hides the cursor', () => {
@@ -921,7 +933,7 @@ describe('KeyHandler', () => {
     let first: HTMLElement;
     let next: HTMLElement;
     let hit: HTMLElement;
-    let onNext: ReturnType<typeof vi.fn>;
+    let onNext: Mock<(event: Event) => void>;
     let root: HTMLElement;
     let screen = 10000;
 
@@ -944,7 +956,7 @@ describe('KeyHandler', () => {
       track.getBoundingClientRect = () => new DOMRect(0, 100, 500, 200);
       const scope = Focus.register({ id: 'edge-hover', root });
       Focus.setBase(() => scope);
-      onNext = vi.fn();
+      onNext = vi.fn<(event: Event) => void>();
       next.addEventListener('nav:hover', onNext);
       for (const clientX of [200, 490]) {
         screen++;

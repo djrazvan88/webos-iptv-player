@@ -5,7 +5,7 @@ with 50,000 channels, groups, programs, movies, series, categories, and episodes
 uses IndexedDB and localStorage fixtures so network and fixture generation are
 excluded from the measured view operations.
 Playwright rebuilds the current database schema and seeds current-format
-records directly, so schema upgrades and legacy-data migration are not measured.
+records directly, so schema upgrades are not measured.
 
 ## Commands
 
@@ -30,8 +30,10 @@ npm run benchmark
 
 `BENCHMARK_TOLERANCE` controls the comparison allowance and defaults to 15%.
 `BENCHMARK_ABSOLUTE_TOLERANCE_MS` defaults to 3ms, preventing tiny navigation
-metrics from failing on insignificant scheduler jitter. The larger of the
-percentage and absolute allowances is used.
+metrics from failing on insignificant scheduler jitter. Frame metrics
+(`*.frame.*`, `*FrameMs`, `*FrameGapMs`) move in whole frames, so
+`BENCHMARK_FRAME_TOLERANCE_MS` (default 17ms) lets one missed frame pass.
+The larger of the percentage and absolute allowances is used.
 The comparator rejects mismatched scale, CPU rate, browser, schema version, or
 sample counts instead of comparing incompatible reports.
 
@@ -54,19 +56,154 @@ with an include Live-category filter keeping 30 of the 605 categories (about
 their RSS and heap measurements remain informational because allocator and
 process lifetime effects vary between runs.
 
+### Cold-launch time to interactive
+
+The `interactive` phase launches the app with an empty profile against a
+local Xtream, M3U, and XMLTV server and measures when the user can first act.
+Each run uses a fresh browser context, so nothing is cached unless the flow
+is a warm one:
+
+| Flow | Measured |
+|---|---|
+| `m3u` | A 200,000-channel M3U with EPG until a D-pad key moves focus in Live |
+| `xtreamMovies` | An Xtream account until Live, then Movies, answer a key |
+| `m3uWarm`, `xtreamMoviesWarm` | The same relaunch after a seed launch filled the caches |
+| `searchCold` | Search opened at once: input ready, the first candidate for a typed query, then all results once movies and series are indexed (`allResultsMs`) |
+| `searchSteady` | The same after Live is ready |
+| `searchSteadyWarm` | `searchSteady` on a relaunch after a seed launch searched once, so the catalogs and every Search index are cached |
+
+`live.appVisibleMs` records when the app's own UI (the docked tab bar over
+a view) first shows, with or without channel rows; `live.visibleMs` waits
+for the first channel row. `live.appInteractiveMs` records when the app
+answers its first key, an Up press as soon as the UI shows, and
+`live.appKeyLatencyMs` times that press; `live.interactiveMs` presses Down
+after the first row. The app metrics come from a second launch of each
+run, so the early Up press changes nothing the other metrics time.
+Live shows its first channels while the rest of a playlist arrives, so
+`live.loadedMs` records when the whole playlist finished loading, which can
+come after the first key.
+
+The Xtream fixture holds 50,000 Live streams, 200,000 movies, 200,000 series,
+and 5,000 categories per type. Each run also records long tasks, request
+counts per route, and IndexedDB read and commit counts.
+
+Each run also reports the Live list's channel count, which must match the
+fixture. The app renders only the current view, so a run that ended away
+from Live, in Movies or Search, reports the count the playlist load logged
+instead, or none if the load had not finished.
+
+Once Live (`m3u`) or Movies (`xtreamMovies`) answers its first key, the
+probe keeps pressing Up and Down every `keyIntervalMs` (500 ms) until no
+background event has fired for 3 s and the main thread had no idle period
+missing for over 1 s in those 3 s, since sliced work such as building the
+EPG filter for 200,000 channels runs short tasks back to back and logs
+nothing. `afterReady` reports these keys'
+latency, each from the moment the key was due to the frame its ring
+moved, so a key queued behind a long task counts its wait, plus the long
+tasks in that window. Background work the app defers past the first key,
+such as the playlist cache write, shows up here. A run that does not go
+quiet before the settle timeout fails, since its `afterReady` window would
+be cut short. A Search flow fails when it misses a needle, except a movie
+or series needle in a run whose catalogs loaded only in part
+(`search.partialCatalogs` counts the `xtream.catalog.partial` events).
+
+A warm flow first launches unthrottled in the same browser context and
+waits until the background settles and the playlist cache was written;
+then it unloads the app to a blank page, still unthrottled, and relaunches
+with the device and network profile, measuring only that launch. After every measured launch the runner forces a GC and
+records the main-thread heap as `heap.retainedMiB`, with `heap.peakMiB`
+sampled every 250 ms; `heap.workerPeakMiB` is the peak sum of the live
+Worker heaps, and `heap.workerRetainedMiB` their sum after a forced GC at
+the end of the run (0 when the app already terminated an idle Worker).
+`heap.totalPeakMiB` is the peak of the main-thread and Worker heaps sampled
+together, and `heap.totalRetainedMiB` their retained sum.
+
+Chromium throttles the page's CPU but not a Worker's
+([crbug.com/383348380](https://crbug.com/383348380)), so the app Worker
+runs at desktop speed and work moved into it would look free. The runner
+attaches to each Worker over CDP, samples its CPU profile, and attributes
+the samples to the app's Worker requests (`m3u.load`, `xmltv.load`,
+`search.prewarm`, …). `work` reports, up to the first key (`readyMs`: Live
+for `m3u`, Movies for `xtreamMovies`, the first candidate for Search) and
+from then until the run ended:
+
+- `main.beforeReadyMs`, `main.afterReadyMs` — main-thread long-task time;
+- `worker.beforeReadyMs`, `worker.afterReadyMs` — Worker CPU, every sample;
+- `worker.criticalMs` — Worker CPU before the first key while the main
+  thread ran no long task, i.e. time the first key waited on the Worker;
+- `worker.projectedDelayMs` — `criticalMs` × (CPU rate − 1), what that wait
+  adds on the device, and `projectedReadyMs` — `readyMs` plus it;
+- `workerTasks` — per request: count, span, CPU, CPU before the first key,
+  and when the last one ended.
+
+`projectedReadyMs` is an estimate: it assumes the Worker's critical-path
+CPU is not hidden behind other waits on the device. The main thread's long
+tasks count only tasks over 50 ms, while Worker CPU counts every sample.
+`BENCHMARK_INTERACTIVE_WORKER_THROTTLE=1` instead throttles the Worker at
+the page's rate by pausing it through the debugger, to show how late
+results reorder the launch; the debugger inflates the Worker's own CPU
+about 1.8x, so this mode reports no projection, and the comparator rejects
+a baseline recorded in the other mode.
+
+The phase emulates a TV, not the development computer. `webos4` (default)
+and `c5` set the CPU throttling rate from an entry-level webOS 4 SoC and the
+OLED77C5 TV baseline, and delay IndexedDB events: each read-only request by
+`idbReadMs`, and each transaction that wrote data by `idbCommitMs` plus a
+5 ms `fsyncMs`. Chromium before M124 syncs every IndexedDB write transaction
+to the TV's eMMC; Playwright's IndexedDB does not. The 5 ms is an estimate,
+not a TV measurement, so test the 2–20 ms range when a result depends on it.
+
+The full benchmark skips this phase. `BENCHMARK_INTERACTIVE_ONLY=1` runs
+only it and writes
+`test-output/benchmarks/interactive-latest.json`, and the `--interactive`
+comparator gates and updates only the interactive part of `baseline.json`:
+
+```bash
+BENCHMARK_INTERACTIVE_ONLY=1 npm run benchmark
+node benchmarks/compare.mjs --interactive            # compare
+node benchmarks/compare.mjs --interactive --update   # replace this part
+```
+
+At full scale one run of the seven flows takes several minutes on a
+desktop host, mostly the two Search flows. These variables shrink or change it:
+
+| Variable | Default |
+|---|---|
+| `BENCHMARK_INTERACTIVE_RUNS` | `5` |
+| `BENCHMARK_INTERACTIVE_FLOWS` | `m3u,m3uWarm,xtreamMovies,xtreamMoviesWarm,searchCold,searchSteady,searchSteadyWarm` |
+| `BENCHMARK_INTERACTIVE_NETWORKS` | `unthrottled,50mbps` (also `50mbps-rtt50`, `50mbps-rtt150`) |
+| `BENCHMARK_INTERACTIVE_DEVICE` | `webos4` (or `c5`) |
+| `BENCHMARK_INTERACTIVE_CPU_RATE`, `_IDB_READ_MS`, `_IDB_COMMIT_MS`, `_IDB_FSYNC_MS` | From the device |
+| `BENCHMARK_INTERACTIVE_LIVE`, `_MOVIES`, `_SERIES`, `_CATEGORIES`, `_M3U_CHANNELS`, `_EPG_PROGRAMMES` | 50,000, 200,000, 200,000, 5,000, 200,000, 2 |
+| `BENCHMARK_INTERACTIVE_M3U_HEADER` | Unset; extra `#EXTM3U` attributes such as `catchup="shift" catchup-days="7"` (playlist-wide catch-up) |
+| `BENCHMARK_INTERACTIVE_RUN_TIMEOUT_MS` | `600000` |
+| `BENCHMARK_INTERACTIVE_WORKER_THROTTLE` | Unset; `1` throttles the Worker live instead of projecting its CPU |
+| `BENCHMARK_INTERACTIVE_PROFILE_DIR` | Unset; a directory saves a page and a per-Worker `.cpuprofile` per run |
+| `BENCHMARK_INTERACTIVE_ALLOW_INCOMPLETE` | Unset; set to skip the completeness assertions |
+
+The p50 of every interactive timing is gated with a 100 ms floor
+(`BENCHMARK_INTERACTIVE_ABSOLUTE_TOLERANCE_MS`). IndexedDB counts are
+deterministic and gated with a floor of one; Search gates reads and commits
+per catalog request because a faster app fetches more categories within its
+load budget. `heap.retainedMiB` is gated with an 8 MiB floor, and
+`heap.peakMiB` is informational. `work.projectedReadyMs` of `m3u` and
+`xtreamMovies` is gated like a timing; the rest of `work` is informational. The comparator rejects a baseline recorded with a different
+device, Worker throttle mode, fixture, run count, or network list.
+
 ## What is measured
 
 | Suite | Metrics |
 |---|---|
-| Startup | Cached playlist, indexes, and EPG restoration until Channels is visible; hover-to-next-frame latency is regression-gated |
-| Cold load | Uncached 50,000-channel M3U fetch, production parse, index build, and first useful render |
-| Raw parsing | Production M3U and XMLTV parsers plus the production playlist derived-index builder over generated 50,000-item data, and a provider-shaped guide parsed twice — whole feed vs. programmes pre-filtered to the 15% of channels a playlist keeps while retaining the lightweight XMLTV channel catalog for manual mapping, each bracketed by a forced GC so `parsers.xmltvCatalog` reports both duration and retained heap; `parsers.xmltvPipelineBuffered` and `parsers.xmltvPipeline` fetch the same gzip guide through the legacy buffered and production worker-streaming paths, with end-to-end timing, maximum animation-frame gap, and separate forced-GC CDP page-heap sampling; derived-index duration, production XMLTV duration, and frame gap are regression-gated |
+| Startup | Cached playlist, indexes, and EPG restoration until Live shows the whole list; then `settle` waits until no Long Task for 1 s and gates the longest one (the deferred guide restore), and hover-to-next-frame latency, measured after it, is regression-gated |
+| Cold load | Uncached 50,000-channel M3U fetch, production parse, index build, and render of the whole list |
+| Raw parsing | Production M3U and XMLTV parsers plus the production playlist derived-index builder over generated 50,000-item data, and a provider-shaped guide parsed twice — whole feed vs. programmes pre-filtered to the 15% of channels a playlist keeps while retaining the lightweight XMLTV channel catalog for manual mapping, each bracketed by a forced GC so `parsers.xmltvCatalog` reports both duration and retained heap; `parsers.xmltvPipeline` fetches a gzip guide through the production worker-streaming path, with end-to-end timing, maximum animation-frame gap, and separate forced-GC CDP page-heap sampling; derived-index duration, production XMLTV duration, and frame gap are regression-gated |
 | Channel List | Bounded DOM size and D-pad handler p50/p95/max |
 | Recently Watched | Full rendering at the 50-entry product maximum, alternating 88px Live and 100px Catch-up rows |
 | Player Sidebar | Open-to-visible latency, bounded DOM size, D-pad handler distribution, channel-search query handler/frame distributions, and a separately measured frame-paced reveal of pre-decoded logos |
 | EPG open, search, and mapping | Red-key-to-visible and red-key-to-first-frame latency, the longest Long Task during that transition, channel-search query distributions, and manual mapping query distributions over a 50,000-channel guide |
 | EPG Channel List | 50,000 channels, bounded DOM/extent, and navigation distribution under `epg.channelList` |
 | EPG Program List | 50,000 programs for one channel, bounded DOM/extent, and navigation distribution under `epg.programList` |
+| EPG Timeline | The Timeline layout over its own guide under `epg.timeline`: Red-key-to-visible and first-frame latency, the longest Long Task during the open, bounded pooled rows, cells, and Guide DOM nodes, and D-pad distributions for row moves within the page and scrolling down and up, programme moves within the page and paging the window right and left, Channel Down/Up pages of rows, and Red back to now |
 | Groups | Repeated All/large/small switching plus a separate 50,000-unique-group reload covering Channel List, Sidebar, and EPG group navigation |
 | Movies | Category load, 50,000-item grid load, DOM size, and navigation |
 | Series | Category/grid/detail load, grid navigation, and episode navigation |
@@ -86,6 +223,23 @@ Structural assertions independently require every virtualized collection to
 retain a bounded DOM window and the full scale-derived scroll extent.
 Large extents use JavaScript-style digit separators, for example
 `"3_600_000px"`, instead of browser-generated scientific notation.
+
+`epg.timeline` reloads the app after Parental Controls with
+`iptv_guide_layout` set to `"timeline"` and a guide of its own for the same
+50,000 channels: programmes from two hours before the present half hour to
+six after on every channel, 30 to 120 minutes long, and on the first 32 rows
+30-minute programmes from 18 hours before to 22 after, so the 3-hour window
+pages through filled rows. The original guide is restored before the M3U
+Search reload. Every sample checks that its key did what it is filed under:
+`rows.inPage` alternates Down and Up without scrolling, `rows.scrollDown` and
+`rows.scrollUp` scroll the rows on every key, `programmes.inPage` alternates
+Right and Left within the page, `programmes.pageRight` and
+`programmes.pageLeft` turn the page on every key, `channelDown` and
+`channelUp` move a page of rows, and `now` presses Red after Left turned the
+page back. Like every suite, it runs with the default `reduced` animation
+setting, so the focus ring moves without its `full`-mode slide. The open's
+first frame and longest Long Task, the handler and frame p95 of every
+distribution, and the Guide's DOM node count are regression-gated.
 
 Xtream Search uses broad and no-match query shapes:
 
@@ -186,6 +340,20 @@ orchestration for the desktop benchmark, while `tv-runner.mjs` owns Node/CDP
 orchestration for the TV benchmark — connecting to the device, reloading the
 app, injecting the shared functions via `Runtime.evaluate`, and writing the
 report.
+
+Live shows its first channels while the rest of a playlist arrives, under a
+progress bar along the tab bar. Every reload that times or counts channels
+(`waitForPlaylistLoaded`) waits for a Live row and for that bar to end, so
+startup, cold-load, group, and large-playlist times still mean the whole list
+is ready; an older build without the bar shows Live only once its list has
+loaded, so the same wait measures it alike.
+
+The TV run warns instead of failing on one known device deviation: a warm
+Search open that rebuilt an index the TV's small storage quota left unstored.
+
+The Movies All Categories rail lists every fixture category, the six empty
+ones included, since it is the catalog's complete index once some categories
+have no rail.
 
 The desktop XMLTV pipeline uses Playwright's immediate route fulfillment to
 isolate CPU and memory cost. The TV run starts temporary LAN HTTP servers for

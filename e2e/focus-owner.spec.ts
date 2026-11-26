@@ -1,4 +1,5 @@
 import {
+  liveLoaded,
   test,
   expect,
   enterTab,
@@ -8,6 +9,7 @@ import {
   seedPlaylist,
   PLAYLIST_URL,
   type Page,
+  startClock,
 } from './helpers';
 
 // channelKey mirrors src/utils/channel.ts (fnv1a of the URL sans query/fragment).
@@ -32,14 +34,14 @@ async function seedLaterReminder(page: Page): Promise<void> {
 }
 
 async function setup(page: Page): Promise<void> {
-  await page.clock.install();
+  await startClock(page);
   await neuterVideo(page);
   await routePlaylist(page);
   await routeLiveManifest(page);
   await seedPlaylist(page, PLAYLIST_URL);
   await seedLaterReminder(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 }
 
 const owner = (page: Page) => page.locator('[data-ring-owner]');

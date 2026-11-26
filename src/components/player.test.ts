@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi, type Mock } from 'vitest';
 
 const { healthMock, playlistMock } = vi.hoisted(() => ({
   healthMock: {
@@ -22,17 +22,24 @@ vi.mock('../services/epg-service', () => ({
 }));
 vi.mock('../services/storage-service', () => ({
   StorageService: {
-    setLastChannel: vi.fn(), setLastChannelKey: vi.fn(),
+    getLastChannel: vi.fn(() => null), setLastChannel: vi.fn(),
+    getLlmConfig: vi.fn(() => ({ enabled: false })),
     getSubtitlePref: vi.fn(), setSubtitlePref: vi.fn(),
     getAudioPref: vi.fn(), setAudioPref: vi.fn(),
-    setResume: vi.fn(), clearResume: vi.fn(),
+    setResume: vi.fn(), clearResume: vi.fn(), setCatalogMark: vi.fn(), getResumeList: vi.fn(() => []), getResume: vi.fn(() => null),
     removeWatchlist: vi.fn(),
     getPickedOnlineSub: vi.fn(), setPickedOnlineSub: vi.fn(),
     setCatchupProgress: vi.fn(), getCatchupProgress: vi.fn(), clearCatchupProgress: vi.fn(),
+    getChannelResume: vi.fn(() => null), setChannelResume: vi.fn(),
     touchRecentlyWatchedLive: vi.fn(),
     getSubtitleOffset: vi.fn(() => 0), setSubtitleOffset: vi.fn(),
+    getAspectRatio: vi.fn(() => 'auto'), setAspectRatio: vi.fn(),
     getChannelCycleMode: vi.fn(() => 'global'),
     getLiveReconnectAttempts: vi.fn(() => 3),
+    getHeaderPlayback: vi.fn(() => 'off'),
+    getVideoQuality: vi.fn(() => 'auto'),
+    getQualityOverride: vi.fn(() => null),
+    setQualityOverride: vi.fn(),
     getPlayerOsdTimeoutMs: vi.fn(() => 5000),
     getPlaylists: vi.fn(() => [{
       id: 'x',
@@ -62,10 +69,12 @@ import {
   streamUrlMime,
 } from '../utils/url';
 import { StorageService } from '../services/storage-service';
+import { t } from '../i18n';
 import { showToast } from './toast';
 import { probeMedia } from '../services/media-probe';
 import { CONFIG } from '../config';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { KeyHandler } from '../navigation/key-handler';
+import { channelKey } from '../utils/channel';
 import { ParentalControlService } from '../services/parental-control';
 import { VodSubtitles } from '../services/vod-subtitles';
 import { HlsSubtitles } from '../services/hls-subtitles';
@@ -84,21 +93,8 @@ const XTREAM_CHANNEL = {
   ...CHANNEL,
   catchup: 'xtream',
   catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/42.ts',
-  catchupSources: [
-    {
-      kind: 'path-ts' as const,
-      url: 'http://host/timeshift/u1/p1/{duration}/{start}/42.ts',
-    },
-    {
-      kind: 'path-bare' as const,
-      url: 'http://host/timeshift/u1/p1/{duration}/{start}/42',
-    },
-    {
-      kind: 'legacy-ts' as const,
-      url: 'http://host/streaming/timeshift.php?username=u1&password=p1'
-        + '&stream=42&start={start}&duration={duration}&extension=ts',
-    },
-  ],
+  catchupAccountId: 'x',
+  catchupStreamId: '42',
   catchupTimeZone: 'America/New_York',
 };
 const DERIVED_XTREAM_CHANNEL = {
@@ -226,7 +222,7 @@ let container: HTMLElement;
 let player: Player;
 let video: HTMLVideoElement;
 let allowAutoRevealOsd: boolean;
-let onHealthChanged: ReturnType<typeof vi.fn>;
+let onHealthChanged: Mock<NonNullable<ConstructorParameters<typeof Player>[4]>>;
 
 // The desktop path probes the stream's Content-Type before routing; stub it so
 // tests stay offline and deterministic (HLS → hls.js fallback sets video.src).
@@ -253,7 +249,7 @@ beforeEach(() => {
   healthMock.recordPlaybackSuccess.mockResolvedValue(false);
   vi.mocked(probeMedia).mockResolvedValue(null);
   allowAutoRevealOsd = true;
-  onHealthChanged = vi.fn();
+  onHealthChanged = vi.fn<NonNullable<ConstructorParameters<typeof Player>[4]>>();
   player = new Player(
     container,
     vi.fn(),
@@ -276,6 +272,10 @@ const bar = () => container.querySelector('.osd-progress-bar') as HTMLElement;
 // follows another key.
 const remoteKeys = () => { setInputMode('keys'); setInputMode('keys'); };
 const elapsed = () => container.querySelector('.osd-time-current')!.textContent;
+const commitSeek = () => vi.advanceTimersByTime(CONFIG.PLAYER.SEEK_COMMIT_DELAY);
+const press = (action: 'left' | 'right', times: number) => {
+  for (let i = 0; i < times; i++) player.handleAction(action);
+};
 
 describe('Player authorization gates', () => {
   it('defers live playback until the authorizer runs the action', () => {
@@ -368,18 +368,36 @@ describe('Player catch-up seeking', () => {
     expect(player.canSeek()).toBe(true);
   });
 
-  it('Right seeks forward by the step, Left back; the bar + label follow', () => {
-    player.handleAction('right');
+  it('Left/Right move a pending target that is applied once the presses stop', () => {
+    press('right', 3); // a 2-minute programme caps each step at 10s
+    expect(video.currentTime).toBe(0);
+    expect(elapsed()).toBe('0:00');
+    expect(container.querySelector('.osd-scrub-time')!.textContent).toBe('0:30');
+    expect(container.querySelector('.osd-scrub-delta')!.textContent).toBe('+0:30');
+
+    commitSeek();
     expect(video.currentTime).toBe(30);
     expect(bar().style.width).toBe('25%');
     expect(elapsed()).toBe('0:30');
-
-    player.handleAction('right');
-    expect(video.currentTime).toBe(60);
-    expect(bar().style.width).toBe('50%');
+    expect(container.querySelector('[data-scrub]')).toBeNull();
 
     player.handleAction('left');
-    expect(video.currentTime).toBe(30);
+    commitSeek();
+    expect(video.currentTime).toBe(20);
+  });
+
+  it('OK applies a pending target at once; Back drops it', () => {
+    press('right', 2);
+    player.handleAction('select');
+    expect(video.currentTime).toBe(20);
+    expect(video.paused).toBe(false);
+
+    press('right', 2);
+    expect(player.cancelScrub()).toBe(true);
+    commitSeek();
+    expect(video.currentTime).toBe(20);
+    expect(container.querySelector('[data-scrub]')).toBeNull();
+    expect(player.cancelScrub()).toBe(false);
   });
 
   it('accumulates repeated seeks while the native position is still stale', () => {
@@ -388,14 +406,16 @@ describe('Player catch-up seeking', () => {
     player.init(video);
     player.play(0, CATCHUP);
 
-    player.handleAction('right');
+    press('right', 3);
+    commitSeek();
     expect(asyncVideo.requestedTime()).toBe(30);
     expect(elapsed()).toBe('0:30');
 
     video.dispatchEvent(new Event('timeupdate'));
     expect(elapsed()).toBe('0:30');
 
-    player.handleAction('right');
+    press('right', 3);
+    commitSeek();
     expect(asyncVideo.requestedTime()).toBe(60);
     expect(bar().style.width).toBe('50%');
     expect(elapsed()).toBe('1:00');
@@ -411,10 +431,12 @@ describe('Player catch-up seeking', () => {
   });
 
   it('clamps seeks to [0, duration]', () => {
-    player.handleAction('left'); // 0 - 30 → 0
+    player.handleAction('left'); // 0 - 10 → 0
+    commitSeek();
     expect(video.currentTime).toBe(0);
-    for (let i = 0; i < 5; i++) player.handleAction('right'); // 150 → clamp 120
-    expect(video.currentTime).toBe(120);
+    press('right', 15); // 150 → stops short of the end
+    commitSeek();
+    expect(video.currentTime).toBe(120 - CONFIG.PLAYER.SEEK_END_PAD);
   });
 
   const stubBar = () => {
@@ -447,7 +469,8 @@ describe('Player catch-up seeking', () => {
     stubBar();
     container.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 250, clientY: 18 }));
     player.handleAction('right'); // d-pad seek clears the tracked cursor
-    expect(video.currentTime).toBe(30);
+    commitSeek();
+    expect(video.currentTime).toBe(10);
     player.handleAction('select');
     expect(video.paused).toBe(true); // paused (cursor cleared), not seeked to the stale pointer
   });
@@ -468,6 +491,122 @@ describe('Player catch-up seeking', () => {
   it('is no longer seekable once the OSD hides', () => {
     player.hideOSD();
     expect(player.canSeek()).toBe(false);
+  });
+});
+
+describe('Player scrubbing', () => {
+  const FLUSSONIC_CHANNEL = {
+    ...CHANNEL,
+    catchup: 'flussonic',
+    catchupSource: 'http://host/g1/c1/archive-{utc}-3600.m3u8?token=t1',
+  };
+  const HOUR_CATCHUP = { ...CATCHUP, end: CATCHUP.start + 3600 };
+
+  it('steps grow while one direction is held and restart on reversal', () => {
+    video = fakeVideo(3600);
+    player.init(video);
+    player.play(0, HOUR_CATCHUP);
+    press('right', 4); // key repeat within one hold tier: 4 × 10
+    expect(container.querySelector('.osd-scrub-time')!.textContent).toBe('0:40');
+    vi.advanceTimersByTime(CONFIG.PLAYER.SEEK_STEP_HOLD);
+    player.handleAction('right'); // +30
+    vi.advanceTimersByTime(CONFIG.PLAYER.SEEK_STEP_HOLD);
+    player.handleAction('right'); // +60
+    expect(container.querySelector('.osd-scrub-time')!.textContent).toBe('2:10');
+    player.handleAction('left'); // reversal: back to the 10s step
+    commitSeek();
+    expect(video.currentTime).toBe(120);
+  });
+
+  it('requests the Flussonic frame for the target wall-clock time', () => {
+    const srcs: string[] = [];
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(value: string) { srcs.push(value); }
+    });
+    playlistMock.getByIndex.mockReturnValue(FLUSSONIC_CHANNEL);
+    video = fakeVideo(3600);
+    player.init(video);
+    player.play(0, HOUR_CATCHUP);
+    press('right', 4);
+    vi.advanceTimersByTime(CONFIG.PLAYER.SEEK_PREVIEW_DEBOUNCE);
+    expect(srcs).toEqual([`http://host/g1/c1/${HOUR_CATCHUP.start + 40}-preview.jpg?token=t1`]);
+  });
+
+  it('logs where each seek came from and where it landed', () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const seeks = () => info.mock.calls.map(call => call.join(' ')).filter(line => /event=seek\.(commit|cancel)/.test(line));
+    video = fakeVideo(3600);
+    player.init(video);
+    player.play(0, HOUR_CATCHUP);
+    press('right', 2);
+    vi.advanceTimersByTime(CONFIG.PLAYER.SEEK_COMMIT_DELAY);
+    press('right', 1);
+    player.handleAction('select');
+    press('left', 1);
+    expect(player.cancelScrub()).toBe(true);
+    const seekbar = container.querySelector('[data-seekbar]') as HTMLElement;
+    seekbar.getBoundingClientRect = () => ({ left: 0, right: 1000, width: 1000, top: 0, bottom: 36 }) as DOMRect;
+    expect(player['osd'].seekAtPointer(250, 18)).toBe(true);
+    expect(seeks()).toEqual([
+      '[Player] Seek event=seek.commit via=timer kind=catchup from=0 to=20',
+      '[Player] Seek event=seek.commit via=ok kind=catchup from=20 to=30',
+      '[Player] Seek canceled event=seek.cancel via=back kind=catchup from=30 to=20',
+      '[Player] Seek event=seek.commit via=pointer kind=catchup from=30 to=900',
+    ]);
+    info.mockRestore();
+  });
+
+  it('previews the hovered seek-bar spot without seeking', () => {
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { fn(0); return 1; });
+    player.play(0, CATCHUP);
+    const seekbar = container.querySelector('[data-seekbar]') as HTMLElement;
+    seekbar.getBoundingClientRect = () => ({ left: 0, right: 1000, width: 1000, top: 0, bottom: 36 }) as DOMRect;
+    container.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 500, clientY: 18 }));
+    expect(container.querySelector('.osd-scrub-time')!.textContent).toBe('1:00');
+    expect(container.querySelector('.osd-scrub-delta')).toBeNull();
+    expect(video.currentTime).toBe(0);
+    player.handleAction('right'); // keys drop the pointer's preview
+    expect(container.querySelector('.osd-scrub-time')!.textContent).toBe('0:10');
+  });
+
+  it('drops the hovered preview frame when the OSD hides', () => {
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { fn(0); return 1; });
+    player.play(0, CATCHUP);
+    const preview = (player as unknown as { preview: { thumbnailAt(t: number | null): unknown } }).preview;
+    const lookup = vi.spyOn(preview, 'thumbnailAt');
+    const seekbar = container.querySelector('[data-seekbar]') as HTMLElement;
+    seekbar.getBoundingClientRect = () => ({ left: 0, right: 1000, width: 1000, top: 0, bottom: 36 }) as DOMRect;
+    container.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 500, clientY: 18 }));
+    expect(lookup).toHaveBeenLastCalledWith(60);
+    player.hideOSD();
+    expect(lookup).toHaveBeenLastCalledWith(null);
+  });
+
+  it('applies a pending target without re-showing an OSD hidden meanwhile', () => {
+    player.play(0, CATCHUP);
+    press('right', 3);
+    player.hideOSD();
+    commitSeek();
+    expect(video.currentTime).toBe(30);
+    expect(container.querySelector('#player-osd')!.classList.contains('hidden')).toBe(true);
+  });
+
+  it('drops a pending target when playback shrinks into the live preview', () => {
+    player.play(0, CATCHUP);
+    press('right', 3);
+    player.enterLivePreview();
+    commitSeek();
+    expect(video.currentTime).toBe(0);
+  });
+
+  it('drops a pending target when suspend swaps the video element', () => {
+    player.play(0, CATCHUP);
+    Object.defineProperty(video, 'parentNode', { value: { replaceChild() {} } });
+    press('right', 3);
+    player.suspend();
+    expect(container.querySelector('.osd-scrub-time')).toBeNull();
   });
 });
 
@@ -539,8 +678,7 @@ describe('Player catch-up pause/play', () => {
   });
 
   it('resyncAV seeks backward by RESYNC_SEEK_BACK to force a pipeline re-lock', () => {
-    player.handleAction('right'); // → 30
-    player.handleAction('right'); // → 60
+    video.currentTime = 60;
     player.resyncAV();
     expect(video.currentTime).toBe(60 - CONFIG.PLAYER.RESYNC_SEEK_BACK);
   });
@@ -552,8 +690,7 @@ describe('Player catch-up pause/play', () => {
   });
 
   it('resyncAV debounces while a resync is already in flight', () => {
-    player.handleAction('right'); // → 30
-    player.handleAction('right'); // → 60
+    video.currentTime = 60;
     player.resyncAV();            // → 59.5, now resyncing
     expect(video.currentTime).toBe(60 - CONFIG.PLAYER.RESYNC_SEEK_BACK);
     video.currentTime = 100;      // pretend playback advanced
@@ -569,9 +706,21 @@ describe('Player catch-up pause/play', () => {
     expect(osd.textContent).not.toContain('Resyncing');
   });
 
+  it('keeps a status message up when a guide refresh lands', () => {
+    const osd = container.querySelector('#player-osd')!;
+    player.resyncAV();
+    player.refreshOsd();
+    expect(osd.textContent).toContain('Resyncing');
+  });
+
+  it('redraws the OSD when the tracks change, so it follows a translation\'s progress', () => {
+    const refresh = vi.spyOn(player, 'refreshOsd');
+    (player as unknown as { tracks: { options: { onChanged: () => void } } }).tracks.options.onChanged();
+    expect(refresh).toHaveBeenCalled();
+  });
+
   it('a pointer click on the resync control seeks backward', () => {
-    player.handleAction('right'); // → 30
-    player.handleAction('right'); // → 60
+    video.currentTime = 60;
     const btn = container.querySelector('[data-resync]') as HTMLElement;
     btn.getBoundingClientRect = () => ({ left: 900, right: 932, width: 32, top: 0, bottom: 32 }) as DOMRect;
     container.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 916, clientY: 16 }));
@@ -598,7 +747,6 @@ describe('Player catch-up completion', () => {
     ]);
     expect(sources[0].url)
       .toBe('http://host/timeshift/u1/p1/{duration}/{start}/42.m3u8');
-    expect(DERIVED_XTREAM_CHANNEL).not.toHaveProperty('catchupSources');
   });
 
   it('resolves an Xtream timeshift URL in the provider timezone', async () => {
@@ -614,6 +762,212 @@ describe('Player catch-up completion', () => {
       .toContain('/timeshift/u1/p1/62/2026-07-21:15-30/42.m3u8');
   });
 
+  describe('unbounded catch-up URLs', () => {
+    const SHIFT_CHANNEL = {
+      ...CHANNEL, url: 'http://host/play/c1.ts', catchup: 'shift', catchupSource: '',
+    };
+    const loads = () => {
+      const pipeline = (player as unknown as {
+        pipeline: { load(url: string, extras: unknown, opts?: unknown): void };
+      }).pipeline;
+      return vi.spyOn(pipeline, 'load');
+    };
+    const keepElement = () => vi.spyOn(
+      player as unknown as { recreateVideoEl(): void }, 'recreateVideoEl',
+    ).mockImplementation(() => {});
+    const utcOf = (url: string) => Number(/[?&]utc=(\d+)/.exec(url)?.[1]);
+
+    beforeEach(() => {
+      vi.setSystemTime(new Date((CATCHUP.start + 600) * 1000));
+      video = fakeVideo(Infinity);
+      player.init(video);
+      playlistMock.getByIndex.mockReturnValue(SHIFT_CHANNEL);
+    });
+
+    it('resumes by starting the URL at the resume position', async () => {
+      player.play(0, { ...CATCHUP, resumeSecs: 30 });
+      await flush();
+      expect(utcOf(video.src)).toBe(CATCHUP.start + 30);
+      video.dispatchEvent(new Event('loadedmetadata'));
+      expect(video.currentTime).toBe(0);
+    });
+
+    it('seeks by rebuilding the URL and shows program-relative time', async () => {
+      keepElement();
+      player.play(0, CATCHUP);
+      await flush();
+      player.showOSD();
+      expect(player.canSeek()).toBe(true);
+      const load = loads();
+      video.currentTime = 20;
+      press('right', 1);
+      commitSeek();
+      const target = 20 + 10;
+      expect(utcOf(load.mock.calls[0][0])).toBe(CATCHUP.start + target);
+      video.currentTime = 5;
+      video.dispatchEvent(new Event('timeupdate'));
+      player.showOSD();
+      expect(elapsed()).toBe('0:35');
+    });
+
+    it('returns to live when playback reaches the program end', async () => {
+      keepElement();
+      player.play(0, { ...CATCHUP, resumeSecs: 100 });
+      await flush();
+      const load = loads();
+      video.currentTime = 19;
+      video.dispatchEvent(new Event('timeupdate'));
+      expect(load).not.toHaveBeenCalled();
+      video.currentTime = 20;
+      video.dispatchEvent(new Event('timeupdate'));
+      expect(load.mock.calls[0][0]).toBe('http://host/play/c1.ts');
+      expect(vi.mocked(StorageService.setCatchupProgress)).toHaveBeenCalledWith(
+        expect.objectContaining({ completed: true, position: 120 }), 7,
+      );
+    });
+
+    it('a stall reload continues from the program position', async () => {
+      keepElement();
+      player.play(0, { ...CATCHUP, resumeSecs: 40 });
+      await flush();
+      const load = loads();
+      video.currentTime = 15;
+      (player as unknown as { reloadCurrentStream(): void }).reloadCurrentStream();
+      expect(utcOf(load.mock.calls[0][0])).toBe(CATCHUP.start + 55);
+    });
+
+    it('does not finish early when the stream from the offset is shorter than the program', async () => {
+      video = fakeVideo(1200);
+      player.init(video);
+      const hour = { ...CATCHUP, end: CATCHUP.start + 3600, resumeSecs: 2400 };
+      player.play(0, hour);
+      await flush();
+      vi.mocked(StorageService.setCatchupProgress).mockClear();
+      video.currentTime = 30;
+      player.handleAction('back');
+      expect(StorageService.setCatchupProgress).toHaveBeenCalledWith(
+        expect.objectContaining({ position: 2430, duration: 3600, completed: false }), 7);
+    });
+
+    it('stays paused when a seek reloads the stream', async () => {
+      keepElement();
+      player.play(0, CATCHUP);
+      await flush();
+      player.showOSD();
+      player.handleAction('pause');
+      expect(video.paused).toBe(true);
+      press('right', 1);
+      commitSeek();
+      // The fresh stream autoplays, then reports it is playing.
+      void video.play();
+      video.dispatchEvent(new Event('playing'));
+      expect(video.paused).toBe(true);
+    });
+  });
+
+  it('a stall reload resumes bounded catch-up where it was', async () => {
+    vi.spyOn(player as unknown as { recreateVideoEl(): void }, 'recreateVideoEl')
+      .mockImplementation(() => {});
+    player.play(0, CATCHUP);
+    await flush();
+    video.currentTime = 50;
+    (player as unknown as { reloadCurrentStream(): void }).reloadCurrentStream();
+    video.currentTime = 0;
+    video.dispatchEvent(new Event('loadedmetadata'));
+    expect(video.currentTime).toBe(50);
+  });
+
+  it('plays live with a notice when the catch-up URL cannot be built', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(showToast).mockClear();
+    playlistMock.getByIndex.mockReturnValue({
+      ...CHANNEL, catchupSource: 'http://host/catchup/{catchup-id}',
+    });
+    player.play(0, CATCHUP);
+    await flush();
+    expect(video.src).toBe('http://host/play/c1');
+    expect(showToast).toHaveBeenCalledWith(t('epg.catchupUnavailable'));
+    expect(player.getCurrentCatchupStart()).toBeNull();
+    vi.mocked(StorageService.setCatchupProgress).mockClear();
+    video.currentTime = 60;
+    player.handleAction('back');
+    expect(StorageService.setCatchupProgress).not.toHaveBeenCalled();
+    expect(warn.mock.calls.map(args => args.join(' '))).toEqual(expect.arrayContaining([
+      expect.stringContaining('event=catchup.url.unavailable type=default'),
+    ]));
+    warn.mockRestore();
+  });
+
+  it('plays a vod program from its catch-up id and saves the id with progress', async () => {
+    playlistMock.getByIndex.mockReturnValue({ ...CHANNEL, catchup: 'vod', catchupSource: '' });
+    player.play(0, { ...CATCHUP, catchupId: 'http://host/vod/p1.m3u8' });
+    await flush();
+    expect(video.src).toBe('http://host/vod/p1.m3u8');
+    vi.mocked(StorageService.setCatchupProgress).mockClear();
+    video.currentTime = 60;
+    player.handleAction('back');
+    expect(StorageService.setCatchupProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ catchupId: 'http://host/vod/p1.m3u8', position: 60 }), 7);
+  });
+
+  it('uses an explicit Xtream catch-up source as written', async () => {
+    const start = Date.UTC(2026, 6, 21, 19, 30) / 1000;
+    playlistMock.getByIndex.mockReturnValue({
+      ...CHANNEL,
+      url: 'http://host/live/u1/p1/42.ts',
+      catchup: 'xtream',
+      catchupSource: 'http://host/archive/{start}/{duration}?c={channel-id}',
+      catchupTimeZone: 'UTC',
+    });
+    player.play(0, { ...CATCHUP, start, end: start + 3600 });
+    await flush();
+    expect(video.src).toBe('http://host/archive/2026-07-21:19-30/60?c=c1');
+  });
+
+  it('builds M3U catch-up URLs through the catch-up URL builder', async () => {
+    vi.setSystemTime(new Date((CATCHUP.start + 600) * 1000));
+    playlistMock.getByIndex.mockReturnValue({
+      ...CHANNEL, url: 'http://host/play/c1.ts?token=t1', catchup: 'shift', catchupSource: '',
+    });
+    player.play(0, CATCHUP);
+    await flush();
+    expect(video.src).toBe(
+      `http://host/play/c1.ts?token=t1&utc=${CATCHUP.start}&lutc=${CATCHUP.start + 600}`,
+    );
+
+    playlistMock.getByIndex.mockReturnValue({
+      ...CHANNEL,
+      catchupSource: 'http://host/catchup/c1/{utc}/{utc}?d={duration:60}',
+      catchupCorrection: 1,
+    });
+    player.play(0, CATCHUP);
+    await flush();
+    expect(video.src)
+      .toBe(`http://host/catchup/c1/${CATCHUP.start + 3600}/${CATCHUP.start + 3600}?d=2`);
+  });
+
+  it('reports an unknown catch-up type that falls back to the source template', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    playlistMock.getByIndex.mockReturnValue({ ...CHANNEL, catchup: 'custom' });
+    player.play(0, CATCHUP);
+    await flush();
+    expect(video.src).toBe(`http://host/catchup/c1?start=${CATCHUP.start}&end=${CATCHUP.end}`);
+    expect(info.mock.calls.map(args => args.join(' '))).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('event=catchup.type.unknown fallback=default'),
+      ]),
+    );
+    info.mockRestore();
+  });
+
+  it('fills the current time in a live stream URL', async () => {
+    vi.setSystemTime(new Date(CATCHUP.start * 1000));
+    playlistMock.getByIndex.mockReturnValue({ ...CHANNEL, url: 'http://host/play/c1?now={lutc}' });
+    player.play(0);
+    await flush();
+    expect(video.src).toBe(`http://host/play/c1?now=${CATCHUP.start}`);
+  });
+
   it('tries each Xtream catch-up candidate once in order', async () => {
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     HTMLMediaElement.prototype.pause = vi.fn();
@@ -627,36 +981,32 @@ describe('Player catch-up completion', () => {
 
     player.play(0, { ...CATCHUP, start, end: start + 3600 });
     await flush();
-    expect(realVideo.src).toContain('/timeshift/');
+    const urls: string[] = [];
+    let video = realVideo;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      video = container.querySelector('video')!;
+      urls.push(video.src);
+      video.dispatchEvent(new Event('error'));
+      await flush();
+    }
 
-    realVideo.dispatchEvent(new Event('error'));
-    await flush();
-    const bareVideo = container.querySelector('video')!;
-    expect(bareVideo.src).toContain(
-      '/timeshift/u1/p1/60/2026-07-21:15-30/42',
-    );
-    expect(bareVideo.src).not.toContain('42.ts');
-
-    bareVideo.dispatchEvent(new Event('error'));
-    await flush();
-    const legacyVideo = container.querySelector('video')!;
-    expect(legacyVideo.src).toContain(
+    expect(urls[0]).toContain('/timeshift/u1/p1/60/2026-07-21:15-30/42.ts');
+    expect(urls[1]).toMatch(/\/timeshift\/u1\/p1\/60\/2026-07-21:15-30\/42$/);
+    expect(urls[3]).toContain(
       '/streaming/timeshift.php?username=u1&password=p1&stream=42' +
       '&start=2026-07-21:15-30&duration=60&extension=ts',
     );
-
-    legacyVideo.dispatchEvent(new Event('error'));
-    expect(container.querySelector('video')).toBe(legacyVideo);
+    expect(container.querySelector('video')).toBe(video);
     expect(warn.mock.calls.map(args => args.join(' '))).toEqual(
       expect.arrayContaining([
         expect.stringContaining(
-          'event=xtream.catchup.variant.attempted variant=path-bare attempt=2 total=3',
+          'event=xtream.catchup.variant.attempted variant=path-bare attempt=2 total=6',
         ),
         expect.stringContaining(
-          'event=xtream.catchup.variant.attempted variant=legacy-ts attempt=3 total=3',
+          'event=xtream.catchup.variant.attempted variant=legacy-ts attempt=4 total=6',
         ),
         expect.stringContaining(
-          'event=xtream.catchup.variant.failed variant=legacy-ts attempt=3 total=3',
+          'event=xtream.catchup.variant.failed variant=legacy-hls attempt=6 total=6',
         ),
       ]),
     );
@@ -703,6 +1053,163 @@ describe('Player catch-up completion', () => {
     expect(container.querySelector('video')!.src).toContain('/play/'); // live URL on the fresh element
     expect(player.canSeek()).toBe(false); // live, not seekable
     expect(onPlaybackChanged).toHaveBeenLastCalledWith(0, null);
+  });
+});
+
+describe('Player playlist movie files', () => {
+  const MOVIE = {
+    ...CHANNEL_NO_CATCHUP, catchup: '', catchupSource: '', url: 'http://host/movies/m1.mkv?token=t1',
+  };
+
+  beforeEach(() => {
+    playlistMock.getByIndex.mockReturnValue(MOVIE);
+    vi.mocked(StorageService.getChannelResume).mockReturnValue(null);
+    vi.mocked(StorageService.setChannelResume).mockClear();
+    video = fakeVideo(1800);
+    player.init(video);
+  });
+
+  it('seeks and pauses like VOD', () => {
+    player.play(0);
+    expect(player.canSeek()).toBe(true);
+    expect(container.querySelector('[data-seekbar]')).not.toBeNull();
+    expect(container.querySelector('.osd-time-end')!.textContent).toBe('30:00');
+
+    press('right', 3);
+    commitSeek();
+    expect(video.currentTime).toBe(30);
+    expect(elapsed()).toBe('0:30');
+
+    player.handleAction('select');
+    expect(video.paused).toBe(true);
+  });
+
+  it.each([
+    ['a live-format URL', 'http://host/live/c1.ts', 1800],
+    ['an extensionless URL', 'http://host/play/c1', 1800],
+    ['a placeholder length', 'http://host/movies/m1.mp4', 2 ** 32],
+  ])('stays live for %s', (_label, url, duration) => {
+    playlistMock.getByIndex.mockReturnValue({ ...MOVIE, url });
+    video = fakeVideo(duration);
+    player.init(video);
+    player.play(0);
+    expect(player.canSeek()).toBe(false);
+    expect(container.querySelector('[data-seekbar]')).toBeNull();
+  });
+
+  it('stays live when the file URL plays through an MSE library', () => {
+    const pipeline = (player as unknown as { pipeline: { isMseActive(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'isMseActive').mockReturnValue(true);
+    player.play(0);
+    expect(player.canSeek()).toBe(false);
+    expect(container.querySelector('[data-seekbar]')).toBeNull();
+  });
+
+  it('drops the point at the end and keeps the OSD up to play it again', () => {
+    player.play(0);
+    player.hideOSD();
+    video.currentTime = 1800;
+    video.pause();
+    video.dispatchEvent(new Event('ended'));
+    expect(StorageService.setChannelResume).toHaveBeenLastCalledWith(
+      expect.objectContaining({ position: 1800, duration: 1800 }));
+    expect(container.querySelector('#player-osd')!.classList.contains('hidden')).toBe(false);
+    expect(player.canSeek()).toBe(true);
+  });
+
+  // An ended pipeline stays terminal on webOS, so playing again needs a fresh element.
+  describe('after the end', () => {
+    let ended: HTMLVideoElement;
+    beforeEach(() => {
+      HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+      HTMLMediaElement.prototype.pause = vi.fn();
+      HTMLMediaElement.prototype.load = vi.fn();
+      ended = document.createElement('video');
+      Object.defineProperty(ended, 'duration', { value: 1800, configurable: true });
+      Object.defineProperty(ended, 'paused', { get: () => true, configurable: true });
+      Object.defineProperty(ended, 'currentTime', { value: 1800, writable: true, configurable: true });
+      container.appendChild(ended);
+      player.init(ended);
+      player.play(0);
+      ended.dispatchEvent(new Event('ended'));
+    });
+    const fresh = () => container.querySelector('video')!;
+
+    it('OK plays the file again from the start on a fresh element', async () => {
+      player.handleAction('select');
+      await flush();
+      expect(fresh()).not.toBe(ended);
+      expect(fresh().src).toContain('/movies/m1.mkv');
+      Object.defineProperty(fresh(), 'duration', { value: 1800, configurable: true });
+      fresh().dispatchEvent(new Event('loadedmetadata'));
+      expect(fresh().currentTime).toBe(0);
+    });
+
+    it('a seek plays the file again from its target on a fresh element', async () => {
+      player.handleAction('left');
+      commitSeek();
+      await flush();
+      expect(fresh()).not.toBe(ended);
+      Object.defineProperty(fresh(), 'duration', { value: 1800, configurable: true });
+      fresh().dispatchEvent(new Event('loadedmetadata'));
+      expect(fresh().currentTime).toBeGreaterThan(1700);
+      expect(fresh().currentTime).toBeLessThan(1800);
+    });
+  });
+
+  it('starts no point when the live preview stops', () => {
+    player.enterLivePreview();
+    player.play(0);
+    video.currentTime = 120;
+    player.stop();
+    expect(StorageService.setChannelResume).not.toHaveBeenCalled();
+  });
+
+  it('starts no point while browsing in the live preview, but keeps one up to date', () => {
+    player.enterLivePreview();
+    player.play(0);
+    video.currentTime = 120;
+    vi.advanceTimersByTime(CONFIG.CATCHUP.CHECKPOINT_INTERVAL);
+    video.dispatchEvent(new Event('timeupdate'));
+    expect(StorageService.setChannelResume).not.toHaveBeenCalled();
+
+    vi.mocked(StorageService.getChannelResume).mockReturnValue({
+      channelKey: channelKey(MOVIE), position: 60, duration: 1800, updatedAt: 1,
+    });
+    vi.advanceTimersByTime(CONFIG.CATCHUP.CHECKPOINT_INTERVAL);
+    video.dispatchEvent(new Event('timeupdate'));
+    expect(StorageService.setChannelResume).toHaveBeenLastCalledWith(
+      expect.objectContaining({ position: 120 }));
+  });
+
+  it('resumes where the file was left and saves the new point on stop', () => {
+    vi.mocked(StorageService.getChannelResume).mockReturnValue({
+      channelKey: channelKey(MOVIE), position: 600, duration: 1800, updatedAt: 1,
+    });
+    player.play(0);
+    video.dispatchEvent(new Event('loadedmetadata'));
+    expect(video.currentTime).toBe(600);
+
+    press('right', 3);
+    commitSeek();
+    player.stop();
+    expect(StorageService.setChannelResume).toHaveBeenLastCalledWith(expect.objectContaining({
+      channelKey: channelKey(MOVIE), position: 630, duration: 1800,
+    }));
+  });
+
+  it('saves the point when paused and when switching channels', () => {
+    player.play(0);
+    video.currentTime = 120;
+    player.handleAction('select');
+    expect(StorageService.setChannelResume).toHaveBeenLastCalledWith(
+      expect.objectContaining({ position: 120 }));
+
+    video.currentTime = 150;
+    playlistMock.getByIndex.mockReturnValue(CHANNEL);
+    player.play(1);
+    expect(StorageService.setChannelResume).toHaveBeenLastCalledWith(
+      expect.objectContaining({ channelKey: channelKey(MOVIE), position: 150 }));
   });
 });
 
@@ -765,6 +1272,25 @@ describe('Player live playback', () => {
     expect(healthMock.recordPlaybackFailure).not.toHaveBeenCalled();
   });
 
+  it('starts the stall watchdog with playback on webOS', async () => {
+    const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Web0S; Linux/SmartTV) Chrome/53.0');
+    onTestFinished(() => ua.mockRestore());
+    Object.defineProperties(video, {
+      paused: { get: () => true, configurable: true },
+      readyState: { value: 0, configurable: true },
+      networkState: { value: 2, configurable: true },
+    });
+    const reload = vi.spyOn(player as unknown as { reloadCurrentStream(): void }, 'reloadCurrentStream')
+      .mockImplementation(() => {});
+    player.play(0);
+    await flush();
+
+    vi.advanceTimersByTime(
+      CONFIG.PLAYER.STALL_POLL_MS * (CONFIG.PLAYER.STALL_FREEZE_TICKS + 1),
+    );
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
   it('detects a stalled initial load even while autoplay has not unpaused the video', async () => {
     Object.defineProperties(video, {
       paused: { get: () => true, configurable: true },
@@ -782,6 +1308,76 @@ describe('Player live playback', () => {
       CONFIG.PLAYER.STALL_POLL_MS * (CONFIG.PLAYER.STALL_FREEZE_TICKS + 1),
     );
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('leaves a stall during a Luna start to the Luna deadline', async () => {
+    Object.defineProperties(video, {
+      readyState: { value: 0, configurable: true },
+      networkState: { value: 2, configurable: true },
+    });
+    player.play(0);
+    await flush();
+    const pipeline = (player as unknown as { pipeline: { isLunaStarting(): boolean } }).pipeline;
+    const starting = vi.spyOn(pipeline, 'isLunaStarting').mockReturnValue(true);
+    const reload = vi.spyOn(player as unknown as { reloadCurrentStream(): void }, 'reloadCurrentStream')
+      .mockImplementation(() => {});
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const watchdog = (player as unknown as { stallWatchdog: { start(): void } }).stallWatchdog;
+    watchdog.start();
+    const freeze = CONFIG.PLAYER.STALL_POLL_MS * CONFIG.PLAYER.STALL_FREEZE_TICKS;
+
+    vi.advanceTimersByTime(freeze * 2);
+    expect(reload).not.toHaveBeenCalled();
+    const held = info.mock.calls.map(args => args.join(' '))
+      .filter(text => text.includes('event=playback.luna.stall.held'));
+    expect(held).toHaveLength(1);
+    expect(held[0]).toContain('reloads=0/3');
+
+    // Fallen back to the element: its stall reloads with the full budget.
+    starting.mockReturnValue(false);
+    vi.advanceTimersByTime(freeze);
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('gives the element a whole freeze window after a Luna fallback', async () => {
+    Object.defineProperties(video, {
+      readyState: { value: 0, configurable: true },
+      networkState: { value: 2, configurable: true },
+    });
+    player.play(0);
+    await flush();
+    const internals = player as unknown as {
+      pipeline: { isLunaStarting(): boolean; callbacks: { onPlaybackPathChange(): void } };
+      stallWatchdog: { start(): void };
+    };
+    const starting = vi.spyOn(internals.pipeline, 'isLunaStarting').mockReturnValue(true);
+    const reload = vi.spyOn(player as unknown as { reloadCurrentStream(): void }, 'reloadCurrentStream')
+      .mockImplementation(() => {});
+    internals.stallWatchdog.start();
+    // The first tick takes the baseline; the rest count frozen.
+    vi.advanceTimersByTime(CONFIG.PLAYER.STALL_POLL_MS * CONFIG.PLAYER.STALL_FREEZE_TICKS);
+
+    // The Luna deadline fires just before the tick that completes the freeze.
+    starting.mockReturnValue(false);
+    internals.pipeline.callbacks.onPlaybackPathChange();
+    vi.advanceTimersByTime(CONFIG.PLAYER.STALL_POLL_MS);
+    expect(reload).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(CONFIG.PLAYER.STALL_POLL_MS * (CONFIG.PLAYER.STALL_FREEZE_TICKS - 1));
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a recovery reload after a Luna fallback on the element', async () => {
+    player.play(0);
+    await flush();
+    const pipeline = (player as unknown as {
+      pipeline: { load(url: string, extras: unknown, opts?: { reload?: boolean }): void };
+    }).pipeline;
+    const load = vi.spyOn(pipeline, 'load');
+    vi.spyOn(player as unknown as { recreateVideoEl(): void }, 'recreateVideoEl')
+      .mockImplementation(() => {});
+    (player as unknown as { reloadCurrentStream(): void }).reloadCurrentStream();
+    expect(load.mock.calls[0][2]).toEqual(expect.objectContaining({ reload: true }));
   });
 
   it('does not retry a live stream the user pauses after playback starts', async () => {
@@ -802,6 +1398,333 @@ describe('Player live playback', () => {
       CONFIG.PLAYER.STALL_POLL_MS * CONFIG.PLAYER.STALL_FREEZE_TICKS * 2,
     );
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('logs the Luna stream URL, not the placeholder, on a Luna playback error', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    Object.defineProperty(video, 'currentSrc', {
+      configurable: true, get: () => `http://app/${CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER}`,
+    });
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    player.init(video);
+    const pipeline = (player as unknown as { pipeline: { lunaStreamUrl(): string } }).pipeline;
+    vi.spyOn(pipeline, 'lunaStreamUrl').mockReturnValue('http://host/live/u/p/1.m3u8');
+    player.play(0);
+
+    video.dispatchEvent(new Event('error'));
+
+    const line = error.mock.calls.map(args => args.join(' '))
+      .find(text => text.includes('event=playback.video.error'));
+    expect(line).toContain(diagnosticStreamUrl('http://host/live/u/p/1.m3u8'));
+    expect(line).not.toContain(CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER);
+  });
+
+  it('logs the channel URL, not the placeholder, on an error after a Luna fallback', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    // The restored element keeps the placeholder as currentSrc until its next
+    // resource selection.
+    Object.defineProperty(video, 'currentSrc', {
+      configurable: true, get: () => `file:///app/${CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER}`,
+    });
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    player.init(video);
+    player.play(0);
+
+    video.dispatchEvent(new Event('error'));
+
+    const line = error.mock.calls.map(args => args.join(' '))
+      .find(text => text.includes('event=playback.video.error'));
+    expect(line).toContain(diagnosticStreamUrl(CHANNEL.url));
+    expect(line).not.toContain(CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER);
+  });
+
+  it('hands a channel that never started to the next header step instead of reconnecting', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    player.init(video);
+    const pipeline = (player as unknown as { pipeline: { escalate(): boolean } }).pipeline;
+    const retry = vi.spyOn(pipeline, 'escalate').mockReturnValue(true);
+    player.play(0);
+
+    video.dispatchEvent(new Event('error'));
+
+    expect(retry).toHaveBeenCalledOnce();
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .not.toContain('event=playback.video.error');
+
+    retry.mockClear();
+    video.dispatchEvent(new Event('playing'));
+    video.dispatchEvent(new Event('error'));
+    expect(retry).not.toHaveBeenCalled();
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toContain('event=playback.video.error');
+  });
+
+  it('reopens a proxied stream that had played once, then takes the normal error path', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const internals = player as unknown as {
+      pipeline: { isProxied(): boolean };
+      reloadCurrentStream(): void;
+    };
+    vi.spyOn(internals.pipeline, 'isProxied').mockReturnValue(true);
+    const reload = vi.spyOn(internals, 'reloadCurrentStream').mockImplementation(() => {});
+    player.play(0);
+    video.dispatchEvent(new Event('playing'));
+
+    video.dispatchEvent(new Event('error'));
+
+    expect(reload).toHaveBeenCalledOnce();
+    expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toContain('event=playback.proxy.reopen');
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .not.toContain('event=playback.video.error');
+
+    video.dispatchEvent(new Event('error'));
+    expect(reload).toHaveBeenCalledOnce();
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toContain('event=playback.video.error');
+  });
+
+  it('does not reopen a proxy session for a stream that never started', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const internals = player as unknown as {
+      pipeline: { isProxied(): boolean };
+      reloadCurrentStream(): void;
+      onStartupFailure(failure: 'unsupported', probe: { readyState: number; networkState: number }, ms: number): void;
+    };
+    vi.spyOn(internals.pipeline, 'isProxied').mockReturnValue(true);
+    const reload = vi.spyOn(internals, 'reloadCurrentStream').mockImplementation(() => {});
+    player.play(0);
+
+    internals.onStartupFailure('unsupported', { readyState: 0, networkState: 2 }, 10000);
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+      .not.toContain('event=playback.proxy.reopen');
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toContain('event=playback.video.error');
+  });
+
+  it('treats the proxy step a played Luna stream moved to as unstarted', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const internals = player as unknown as {
+      pipeline: {
+        isProxied(): boolean; isHeaderChain(): boolean;
+        callbacks: { onStepRestarted(): void };
+      };
+      reloadCurrentStream(): void;
+      startupWatchdog: { start(): void };
+    };
+    vi.spyOn(internals.pipeline, 'isProxied').mockReturnValue(true);
+    vi.spyOn(internals.pipeline, 'isHeaderChain').mockReturnValue(true);
+    const reload = vi.spyOn(internals, 'reloadCurrentStream').mockImplementation(() => {});
+    const watchdog = vi.spyOn(internals.startupWatchdog, 'start');
+    player.play(0);
+    video.dispatchEvent(new Event('playing'));
+    watchdog.mockClear();
+
+    internals.pipeline.callbacks.onStepRestarted();
+    expect(watchdog).toHaveBeenCalled();
+    playlistMock.getByIndex.mockClear();
+    video.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(2000);
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+      .not.toContain('event=playback.proxy.reopen');
+    expect(playlistMock.getByIndex).toHaveBeenCalledWith(1);
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toMatch(/event=playback\.recovery\.exhausted .*chain=unstarted/);
+  });
+
+  it('reconnects a live channel that played when its reload finds the source gone', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const internals = player as unknown as {
+      reloadCurrentStream(): void;
+      onStartupFailure(failure: 'unsupported', probe: { readyState: number; networkState: number }, ms: number): void;
+    };
+    player.play(0);
+    video.dispatchEvent(new Event('playing'));
+    internals.reloadCurrentStream();
+    playlistMock.getByIndex.mockClear();
+
+    internals.onStartupFailure('unsupported', { readyState: 0, networkState: 3 }, 500);
+    vi.advanceTimersByTime(2000);
+
+    expect(playlistMock.getByIndex).not.toHaveBeenCalledWith(1);
+    expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toMatch(/event=playback\.recovery\.reload .*cause=error .*reloads=1\//);
+  });
+
+  it('gives up on a header channel no step started instead of rerunning its chain', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const pipeline = (player as unknown as { pipeline: { isHeaderChain(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'isHeaderChain').mockReturnValue(true);
+    player.play(0);
+    playlistMock.getByIndex.mockClear();
+
+    video.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(2000);
+
+    expect(container.querySelector('video')).toBe(video);
+    expect(playlistMock.getByIndex).toHaveBeenCalledWith(1);
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toMatch(/event=playback\.recovery\.exhausted .*cause=error .*chain=unstarted/);
+  });
+
+  it('fails a channel only the proxy could play at once when the proxy is unavailable', async () => {
+    playlistMock.channels = [{}, {}];
+    playlistMock.getByIndex.mockReturnValue({ ...CHANNEL, httpHeaders: { Referer: 'http://host/' } });
+    vi.mocked(StorageService.getHeaderPlayback).mockReturnValue('proxy');
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      player.play(0);
+      await vi.waitFor(() => expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+        .toContain('event=playback.chain.stopped'));
+      playlistMock.getByIndex.mockClear();
+      vi.advanceTimersByTime(10000);
+
+      expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+        .not.toContain('event=playback.recovery.reload');
+      expect(error.mock.calls.map(args => args.join(' ')).join('\n')
+        .match(/event=playback\.video\.error/g)).toHaveLength(1);
+      expect(playlistMock.getByIndex).toHaveBeenCalledWith(1);
+    } finally {
+      vi.mocked(StorageService.getHeaderPlayback).mockReturnValue('off');
+    }
+  });
+
+  it('leaves a header step that hangs to the startup watchdog, which escalates it', async () => {
+    playlistMock.channels = [{}, {}];
+    Object.assign(video, { readyState: 0, networkState: 2 });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const internals = player as unknown as {
+      pipeline: { isHeaderChain(): boolean; canEscalate(): boolean; escalate(): boolean };
+      stallWatchdog: { start(): void };
+    };
+    vi.spyOn(internals.pipeline, 'isHeaderChain').mockReturnValue(true);
+    vi.spyOn(internals.pipeline, 'canEscalate').mockReturnValue(true);
+    const escalate = vi.spyOn(internals.pipeline, 'escalate').mockReturnValue(true);
+    player.play(0);
+    await flush();
+    video.dispatchEvent(new Event('loadstart'));
+    internals.stallWatchdog.start();
+    playlistMock.getByIndex.mockClear();
+
+    vi.advanceTimersByTime(CONFIG.PLAYER.STALL_POLL_MS * (CONFIG.PLAYER.STALL_FREEZE_TICKS + 1));
+    expect(escalate).not.toHaveBeenCalled();
+    expect(playlistMock.getByIndex).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(CONFIG.PLAYER.STARTUP_TIMEOUT);
+    expect(escalate).toHaveBeenCalled();
+    expect(playlistMock.getByIndex).not.toHaveBeenCalled();
+  });
+
+  it('gives up on a hanging header chain with no step left, without rerunning it', async () => {
+    playlistMock.channels = [{}, {}];
+    Object.assign(video, { readyState: 0, networkState: 2 });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const internals = player as unknown as {
+      pipeline: { isHeaderChain(): boolean; canEscalate(): boolean };
+      stallWatchdog: { start(): void };
+      reloadCurrentStream(): void;
+    };
+    vi.spyOn(internals.pipeline, 'isHeaderChain').mockReturnValue(true);
+    vi.spyOn(internals.pipeline, 'canEscalate').mockReturnValue(false);
+    const reload = vi.spyOn(internals, 'reloadCurrentStream');
+    player.play(0);
+    await flush();
+    video.dispatchEvent(new Event('loadstart'));
+    internals.stallWatchdog.start();
+    playlistMock.getByIndex.mockClear();
+
+    vi.advanceTimersByTime(CONFIG.PLAYER.STALL_POLL_MS * (CONFIG.PLAYER.STALL_FREEZE_TICKS + 1));
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(playlistMock.getByIndex).toHaveBeenCalledWith(1);
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .toMatch(/event=playback\.recovery\.exhausted .*cause=stall .*chain=unstarted/);
+  });
+
+  it('still reconnects a header channel that played before it stalled', () => {
+    playlistMock.channels = [{}, {}];
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    video = document.createElement('video');
+    container.appendChild(video);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    player.init(video);
+    const pipeline = (player as unknown as { pipeline: { isHeaderChain(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'isHeaderChain').mockReturnValue(true);
+    player.play(0);
+    video.dispatchEvent(new Event('playing'));
+    playlistMock.getByIndex.mockClear();
+
+    video.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(2000);
+    const second = container.querySelector('video')!;
+    expect(second).not.toBe(video);
+
+    second.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(2000);
+    expect(container.querySelector('video')).not.toBe(second);
+    expect(playlistMock.getByIndex).not.toHaveBeenCalled();
   });
 
   it('coalesces errors and reconnects the same channel before advancing', async () => {
@@ -879,6 +1802,20 @@ describe('Player live playback', () => {
     expect(healthMock.recordPlaybackFailure).toHaveBeenCalledOnce();
   });
 
+  it('says HTTP headers are off when a channel that needed them fails', async () => {
+    playlistMock.channels = [{}, {}];
+    player.play(0);
+    await flush();
+    const pipeline = (player as unknown as { pipeline: { headersTurnedOff(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'headersTurnedOff').mockReturnValue(true);
+    Object.defineProperty(video, 'error', { configurable: true, value: { code: 4, message: '' } });
+
+    video.dispatchEvent(new Event('error'));
+
+    expect(container.querySelector('#player-osd')?.textContent)
+      .toContain('Playback error — HTTP headers are off. Trying the next channel…');
+  });
+
   it('cancels a pending reconnect when the user changes channel or stops', async () => {
     playlistMock.channels = [{}, {}];
     player.play(0);
@@ -920,6 +1857,167 @@ describe('Player live playback', () => {
     video.dispatchEvent(new Event('playing'));
     await flush();
     expect(onHealthChanged).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Player Luna suspend and resume', () => {
+  type LunaPipeline = { isLunaActive(): boolean; lunaClock(): (() => number) | null };
+
+  function startOnLuna(duration: number, at: number) {
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    const v = document.createElement('video');
+    let paused = false;
+    Object.defineProperties(v, {
+      duration: { value: duration, configurable: true },
+      paused: { get: () => paused, configurable: true },
+      pause: { value: () => { paused = true; }, configurable: true },
+    });
+    container.appendChild(v);
+    player.init(v);
+    player.play(0);
+    const pipeline = (player as unknown as { pipeline: LunaPipeline }).pipeline;
+    const active = vi.spyOn(pipeline, 'isLunaActive').mockReturnValue(true);
+    vi.spyOn(pipeline, 'lunaClock').mockReturnValue(() => at);
+    return { unload: () => active.mockReturnValue(false) };
+  }
+
+  // The element the resumed load plays on, with a working clock.
+  function reloaded(duration: number) {
+    const fresh = player.getVideoElement()!;
+    let time = 0;
+    const pause = vi.fn();
+    Object.defineProperties(fresh, {
+      duration: { value: duration, configurable: true },
+      currentTime: { get: () => time, set: (t: number) => { time = t; }, configurable: true },
+      pause: { value: pause, configurable: true },
+    });
+    return { fresh, pause, time: () => time };
+  }
+
+  const events = (spy: { mock: { calls: unknown[][] } }, name: string) => spy.mock.calls
+    .map(args => args.join(' ')).filter(text => text.includes(`event=${name} `));
+
+  it('reloads a paused finite stream at its position and pauses it again', () => {
+    const luna = startOnLuna(60, 11.1);
+    (player as unknown as { pauseToggle(): void }).pauseToggle();
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    player.suspend();
+    luna.unload();
+    player.resume();
+    const { fresh, pause, time } = reloaded(60);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+    expect(time()).toBe(11.1);
+    expect(pause).not.toHaveBeenCalled();
+    fresh.dispatchEvent(new Event('playing'));
+
+    expect(pause).toHaveBeenCalledOnce();
+    expect((player as unknown as { userPaused: boolean }).userPaused).toBe(true);
+    expect(events(info, 'playback.luna.suspend')).toEqual([
+      expect.stringContaining('kind=finite atS=10 paused=1'),
+    ]);
+    expect(events(info, 'playback.luna.resume')).toEqual([
+      expect.stringContaining('atS=10 paused=1'),
+    ]);
+    fresh.dispatchEvent(new Event('playing'));
+    expect(pause).toHaveBeenCalledOnce();
+  });
+
+  function startProxied(duration: number, at: number) {
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.load = vi.fn();
+    const v = document.createElement('video');
+    let paused = false;
+    Object.defineProperties(v, {
+      duration: { value: duration, configurable: true },
+      currentTime: { get: () => at, set: () => {}, configurable: true },
+      paused: { get: () => paused, configurable: true },
+    });
+    container.appendChild(v);
+    player.init(v);
+    const pipeline = (player as unknown as { pipeline: { isProxied(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'isProxied').mockReturnValue(true);
+    player.play(0);
+    v.dispatchEvent(new Event('playing'));
+    return Object.assign(v, { systemPause: () => { paused = true; } });
+  }
+
+  type ProxyCallbacks = { pipeline: { callbacks: { onProxyExpired(): void } }; pendingSeekTarget: number | null };
+
+  it('releases a proxied stream the TV paused before hiding the app, and resumes it where it was', () => {
+    const v = startProxied(60, 11.1);
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    v.systemPause();
+
+    player.suspend();
+    expect(player.getVideoElement()).not.toBe(v);
+    player.resume();
+    const { fresh, pause, time } = reloaded(60);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+    fresh.dispatchEvent(new Event('playing'));
+
+    expect(time()).toBe(11.1);
+    expect(pause).not.toHaveBeenCalled();
+    expect(events(info, 'playback.luna.suspend')).toEqual([
+      expect.stringContaining('kind=finite atS=10 paused=0'),
+    ]);
+  });
+
+  it('reopens a session the service expired under a played stream, at its pending seek', () => {
+    const v = startProxied(60, 11.1);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const internals = player as unknown as ProxyCallbacks;
+    internals.pendingSeekTarget = 30;
+
+    internals.pipeline.callbacks.onProxyExpired();
+    const { fresh, time } = reloaded(60);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+
+    expect(fresh).not.toBe(v);
+    expect(time()).toBe(30);
+  });
+
+  it('reopens an expired proxy session for a finite stream where it was', () => {
+    const v = startProxied(60, 11.1);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    v.dispatchEvent(new Event('error'));
+    const { fresh, time } = reloaded(60);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+
+    expect(fresh).not.toBe(v);
+    expect(time()).toBe(11.1);
+  });
+
+  it('resumes a proxied finite stream hidden while it played where it was', () => {
+    startProxied(60, 11.1);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    player.suspend();
+    player.resume();
+    const { fresh, time } = reloaded(60);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+
+    expect(time()).toBe(11.1);
+  });
+
+  it('reloads a playing live stream at its edge and keeps it playing', () => {
+    const luna = startOnLuna(Infinity, 30);
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    player.suspend();
+    luna.unload();
+    player.resume();
+    const { fresh, pause, time } = reloaded(Infinity);
+    fresh.dispatchEvent(new Event('loadedmetadata'));
+    fresh.dispatchEvent(new Event('playing'));
+
+    expect(time()).toBe(0);
+    expect(pause).not.toHaveBeenCalled();
+    expect(events(info, 'playback.luna.suspend')).toEqual([
+      expect.stringContaining('kind=live atS=0 paused=0'),
+    ]);
   });
 });
 
@@ -987,6 +2085,33 @@ describe('Player Recently Watched recording', () => {
   });
 });
 
+describe('Player aspect ratio', () => {
+  afterEach(() => {
+    vi.mocked(StorageService.getAspectRatio).mockImplementation(() => 'auto');
+    vi.mocked(StorageService.setAspectRatio).mockReset();
+  });
+
+  it('remembers the choice per channel and restores it on tune-in', () => {
+    const saved: Record<string, string> = {};
+    vi.mocked(StorageService.setAspectRatio).mockImplementation((key, mode) => { saved[key] = mode; });
+    vi.mocked(StorageService.getAspectRatio).mockImplementation(key => (saved[key] ?? 'auto') as 'auto');
+    const changed = vi.fn();
+    player.onAspectRatioChange(changed);
+    playlistMock.getByIndex.mockImplementation((i: number) => (i === 1 ? CHANNEL_NO_CATCHUP : CHANNEL));
+
+    player.play(0);
+    player.setAspectRatio('zoom');
+    expect(saved[channelKey(CHANNEL)]).toBe('zoom');
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    player.play(1);
+    expect(player.getAspectRatio()).toBe('auto');
+    player.play(0);
+    expect(player.getAspectRatio()).toBe('zoom');
+    expect(changed).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('Player native subtitle retry', () => {
   it('re-applies only the native subtitle compositor once playback starts', () => {
     const apply = vi.fn();
@@ -1041,14 +2166,57 @@ describe('Player live DVR', () => {
   });
 
   it('Left rewinds by the step, moving the bar', () => {
-    player.handleAction('left'); // 60 - 30 = 30
+    press('left', 3); // a 60s window caps each step at 10s
+    commitSeek();
     expect(live.currentTime).toBe(30);
     expect((container.querySelector('.osd-progress-bar') as HTMLElement).style.width).toBe('50%');
   });
 
-  it('Right near the live edge snaps to the edge (end - pad)', () => {
-    player.handleAction('right'); // 60 + 30 → clamp 60 → snap 60 - PAD
-    expect(live.currentTime).toBe(60 - PAD);
+  it('logs where a seek landed and how far behind live', () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    press('left', 3);
+    commitSeek();
+    const seekbar = container.querySelector('[data-seekbar]') as HTMLElement;
+    seekbar.getBoundingClientRect = () => ({ left: 0, right: 1000, width: 1000, top: 0, bottom: 36 }) as DOMRect;
+    expect(player['osd'].seekAtPointer(1000, 18)).toBe(true);
+    expect(info.mock.calls.map(call => call.join(' ')).filter(line => line.includes('event=seek.commit'))).toEqual([
+      '[Player] Seek event=seek.commit via=timer kind=dvr from=60 to=30 behind=30',
+      `[Player] Seek event=seek.commit via=pointer kind=dvr from=30 to=${60 - PAD} behind=${PAD}`,
+    ]);
+    info.mockRestore();
+  });
+
+  it('looks up no preview for a stale hover while the DVR window is gone', () => {
+    press('left', 1); // pins the DVR preview source
+    player.cancelScrub();
+    const preview = player['preview'] as unknown as { thumbnailAt(t: number | null): unknown };
+    const lookup = vi.spyOn(preview, 'thumbnailAt');
+    (live as { duration: number }).duration = 120; // mid-reload: no window yet
+    (player as unknown as { hoverFraction: number | null }).hoverFraction = 0.5;
+    player['refreshProgress']();
+    expect(lookup.mock.calls.filter(([t]) => t !== null)).toEqual([]);
+  });
+
+  it('builds the preview source once the DVR window is back after a reload', () => {
+    const preview = player['preview'] as unknown as { start(source: unknown): void };
+    const start = vi.spyOn(preview, 'start');
+    // Reloaded: the window has not filled in and the pipeline reports a
+    // finite duration, while the pointer still rests on the bar.
+    (live as { duration: number }).duration = 120;
+    (player as unknown as { hoverFraction: number | null }).hoverFraction = 0.5;
+    player['refreshProgress']();
+    (live as { duration: number }).duration = Infinity;
+    (player as unknown as { hoverFraction: number | null }).hoverFraction = null;
+    press('left', 1);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0][0]).toMatchObject({ live: true });
+  });
+
+  it('Right at the live edge stays put instead of stepping back to end - pad', () => {
+    player.handleAction('right');
+    expect(container.querySelector('.osd-scrub')).toBeNull();
+    commitSeek();
+    expect(live.currentTime).toBe(60);
   });
 
   it('rewind jumps to the oldest point, fast_forward to live', () => {
@@ -1634,6 +2802,29 @@ describe('Player VOD mode', () => {
     expect(player.getPlaybackRateState()).toEqual({ available: true, rate: 1.5 });
   });
 
+  it('refreshes the player menu when the audio tracks change', () => {
+    const onStateChanged = vi.fn();
+    player = new Player(container, vi.fn(), undefined, undefined, undefined, onStateChanged);
+    player.init(fakeVideo(3600));
+    player.playVod(req());
+    onStateChanged.mockClear();
+    const pipeline = (player as unknown as {
+      pipeline: { callbacks: { onAudioTracksUpdated(): void } };
+    }).pipeline;
+
+    pipeline.callbacks.onAudioTracksUpdated();
+
+    expect(onStateChanged).toHaveBeenCalled();
+  });
+
+  it('does not offer playback speed while the Luna pipeline plays', () => {
+    player.init(fakeVideo(3600));
+    player.playVod(req());
+    const pipeline = (player as unknown as { pipeline: { isLunaActive(): boolean } }).pipeline;
+    vi.spyOn(pipeline, 'isLunaActive').mockReturnValue(true);
+    expect(player.getPlaybackRateState().available).toBe(false);
+  });
+
   it('logs why a playback speed change failed', async () => {
     const video = fakeVideo(3600);
     Object.defineProperty(video, 'playbackRate', { get: () => 1, set: () => {} });
@@ -1724,7 +2915,8 @@ describe('Player VOD mode', () => {
     video.dispatchEvent(new Event('loadedmetadata'));
     video.currentTime = 1200;
     player.handleAction('back');
-    expect(StorageService.setResume).toHaveBeenCalledWith(expect.objectContaining({ itemId: '10', position: 1200, duration: 3600, ext: 'mp4' }));
+    expect(StorageService.setResume).toHaveBeenCalledWith(
+      expect.objectContaining({ itemId: '10', position: 1200, duration: 3600, ext: 'mp4' }), { keepStart: false });
     expect(r.onBack).toHaveBeenCalled();
     expect(player.isVod()).toBe(false); // stop() cleared VOD state
   });
@@ -1748,7 +2940,7 @@ describe('Player VOD mode', () => {
       itemId: 'e1',
       episodeQueue: [next],
       watchlistOwner: { kind: 'series', itemId: 's1' },
-    }));
+    }), { keepStart: false });
   });
 
   it('clears resume and Watchlist state when a movie ends', () => {
@@ -1760,6 +2952,7 @@ describe('Player VOD mode', () => {
     video.dispatchEvent(new Event('ended'));
     expect(StorageService.clearResume).toHaveBeenCalledWith('x1', 'vod', '10');
     expect(StorageService.removeWatchlist).toHaveBeenCalledWith('x1', 'vod', '10');
+    expect(StorageService.setCatalogMark).toHaveBeenCalledWith('x1', 'vod', '10', { watched: true });
     expect(r.onBack).toHaveBeenCalled();
   });
 
@@ -1781,32 +2974,6 @@ describe('Player VOD mode', () => {
     (player as unknown as { osd: { hide(): void } }).osd.hide();
     expect(player.vodRightOpensMenu()).toBe(false);
     player.stop();
-  });
-
-  it('queues the next episode in Continue Watching when an episode ends', () => {
-    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
-    HTMLMediaElement.prototype.pause = vi.fn();
-    HTMLMediaElement.prototype.load = vi.fn();
-    const video = document.createElement('video');
-    Object.defineProperty(video, 'duration', { value: 1800, configurable: true });
-    container.appendChild(video);
-    player.init(video);
-    const owner = { kind: 'series' as const, itemId: 's1' };
-    const next = {
-      url: 'http://host:8080/series/u/p/e2.mkv', title: 'Series — S1E2',
-      poster: '', accountId: 'x1', itemId: 'e2', kind: 'episode' as const, subtitles: [],
-      watchlistOwner: owner,
-    };
-    const later = { ...next, itemId: 'e3', url: 'http://host:8080/series/u/p/e3.mkv' };
-    player.playVod(req({ itemId: 'e1', kind: 'episode', episodeQueue: [next, later], watchlistOwner: owner }));
-    vi.mocked(StorageService.setResume).mockClear();
-
-    video.dispatchEvent(new Event('ended'));
-
-    expect(StorageService.setResume).toHaveBeenCalledWith(expect.objectContaining({
-      itemId: 'e2', kind: 'episode', position: 0, ext: 'mkv', nextUp: true,
-      watchlistOwner: owner, episodeQueue: [later],
-    }));
   });
 
   it('counts down and starts the next movie from a Watchlist queue', async () => {
@@ -1945,6 +3112,282 @@ describe('Player VOD mode', () => {
     expect(player.isVod()).toBe(true);
   });
 
+  it('moves a series\' place to its next episode when one ends', () => {
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'duration', { value: 1800, configurable: true });
+    container.appendChild(video);
+    player.init(video);
+    const owner = { kind: 'series' as const, itemId: 's1' };
+    const next = {
+      url: 'http://host:8080/series/u/p/e3.mkv', title: 'Series One — S1E3',
+      poster: '', accountId: 'x1', itemId: 'e3', kind: 'episode' as const, subtitles: [],
+      searchMeta: { season: 1, episode: 3, imdbId: '123', tmdbId: '456' }, watchlistOwner: owner,
+    };
+    const later = { ...next, itemId: 'e4', title: 'Series One — S1E4' };
+    vi.mocked(StorageService.getResumeList).mockReturnValueOnce([
+      { accountId: 'x1', kind: 'episode', itemId: 'e1', name: '', poster: '', ext: 'mp4',
+        position: 600, duration: 1800, updatedAt: 1, watchlistOwner: owner },
+      { accountId: 'x1', kind: 'episode', itemId: 'e9', name: '', poster: '', ext: 'mp4',
+        position: 600, duration: 1800, updatedAt: 1, watchlistOwner: { kind: 'series', itemId: 's2' } },
+    ]);
+    vi.mocked(StorageService.clearResume).mockClear();
+    vi.mocked(StorageService.setResume).mockClear();
+    player.playVod(req({ itemId: 'e2', kind: 'episode', episodeQueue: [next, later], watchlistOwner: owner }));
+    video.dispatchEvent(new Event('ended'));
+
+    expect(vi.mocked(StorageService.clearResume).mock.calls).toEqual([
+      ['x1', 'episode', 'e1'], ['x1', 'episode', 'e2'],
+    ]);
+    expect(StorageService.setCatalogMark).toHaveBeenCalledWith('x1', 'episode', 'e2', { watched: true });
+    expect(StorageService.setResume).toHaveBeenCalledWith(expect.objectContaining({
+      itemId: 'e3', position: 0, ext: 'mkv', season: 1, episode: 3,
+      imdbId: '123', tmdbId: '456',
+      episodeQueue: [later], watchlistOwner: owner,
+    }), { keepStart: true });
+    // Leaving during the countdown keeps that place rather than clearing it.
+    vi.mocked(StorageService.setResume).mockClear();
+    player.handleAction('back');
+    expect(StorageService.setResume).not.toHaveBeenCalled();
+  });
+
+  it('keeps later episodes\' progress when an earlier one ends', () => {
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.pause = vi.fn();
+    HTMLMediaElement.prototype.load = vi.fn();
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'duration', { value: 1800, configurable: true });
+    container.appendChild(video);
+    player.init(video);
+    const owner = { kind: 'series' as const, itemId: 's1' };
+    const point = (itemId: string, episode: number, position: number) => ({
+      accountId: 'x1', kind: 'episode' as const, itemId, name: '', poster: '', ext: 'mp4',
+      position, duration: 1800, updatedAt: 1, watchlistOwner: owner, season: 1, episode,
+    });
+    const next = {
+      url: 'http://host:8080/series/u/p/e5.mp4', title: 'Series One — S1E5',
+      poster: '', accountId: 'x1', itemId: 'e5', kind: 'episode' as const, subtitles: [],
+      searchMeta: { season: 1, episode: 5 }, watchlistOwner: owner,
+    };
+    vi.mocked(StorageService.getResumeList).mockReturnValueOnce([
+      point('e3', 3, 300), point('e5', 5, 1200), point('e6', 6, 600),
+    ]);
+    vi.mocked(StorageService.clearResume).mockClear();
+    vi.mocked(StorageService.setResume).mockClear();
+    player.playVod(req({
+      itemId: 'e4', kind: 'episode', episodeQueue: [next], watchlistOwner: owner,
+      searchMeta: { season: 1, episode: 4 },
+    }));
+    video.dispatchEvent(new Event('ended'));
+
+    expect(vi.mocked(StorageService.clearResume).mock.calls).toEqual([
+      ['x1', 'episode', 'e3'], ['x1', 'episode', 'e4'],
+    ]);
+    expect(StorageService.setResume).toHaveBeenCalledWith(
+      expect.objectContaining({ itemId: 'e5', position: 1200, duration: 1800 }), { keepStart: true });
+  });
+
+  it('moves a series\' place on when Back leaves an episode in its credits', () => {
+    const video = fakeVideo(1800);
+    player.init(video);
+    const owner = { kind: 'series' as const, itemId: 's1' };
+    const next = {
+      url: 'http://host:8080/series/u/p/e2.mp4', title: 'Series One — S1E2',
+      poster: '', accountId: 'x1', itemId: 'e2', kind: 'episode' as const, subtitles: [],
+      watchlistOwner: owner,
+    };
+    vi.mocked(StorageService.clearResume).mockClear();
+    vi.mocked(StorageService.setResume).mockClear();
+    player.playVod(req({ itemId: 'e1', kind: 'episode', episodeQueue: [next], watchlistOwner: owner }));
+    video.dispatchEvent(new Event('loadedmetadata'));
+    video.currentTime = 1780;
+    vi.mocked(StorageService.setCatalogMark).mockClear();
+    player.handleAction('back');
+    expect(StorageService.clearResume).toHaveBeenCalledWith('x1', 'episode', 'e1');
+    expect(StorageService.setCatalogMark).toHaveBeenCalledWith('x1', 'episode', 'e1', { watched: true });
+    expect(StorageService.setResume).toHaveBeenCalledTimes(1);
+    expect(StorageService.setResume).toHaveBeenCalledWith(
+      expect.objectContaining({ itemId: 'e2', position: 0 }), { keepStart: true });
+  });
+
+  it('finishes a series when Back leaves its final episode in the credits', () => {
+    const video = fakeVideo(1800);
+    player.init(video);
+    const owner = { kind: 'series' as const, itemId: 's1' };
+    vi.mocked(StorageService.getResumeList).mockReturnValueOnce([
+      { accountId: 'x1', kind: 'episode', itemId: 'e9', name: '', poster: '', ext: 'mp4',
+        position: 600, duration: 1800, updatedAt: 1, watchlistOwner: owner },
+    ]);
+    vi.mocked(StorageService.clearResume).mockClear();
+    vi.mocked(StorageService.removeWatchlist).mockClear();
+    player.playVod(req({ itemId: 'e9', kind: 'episode', episodeQueue: [], watchlistOwner: owner }));
+    video.dispatchEvent(new Event('loadedmetadata'));
+    video.currentTime = 1790;
+    player.handleAction('back');
+    expect(vi.mocked(StorageService.clearResume).mock.calls).toEqual([['x1', 'episode', 'e9']]);
+    expect(StorageService.removeWatchlist).toHaveBeenCalledWith('x1', 'series', 's1');
+  });
+
+  it('keeps a resumed episode\'s place when it is left near its start', () => {
+    const video = fakeVideo(1800);
+    player.init(video);
+    player.playVod(req({ itemId: 'e1', kind: 'episode', holdsSeriesPlace: true }));
+    video.currentTime = 5;
+    player.handleAction('back');
+    expect(StorageService.setResume).toHaveBeenLastCalledWith(
+      expect.objectContaining({ itemId: 'e1', position: 5 }), { keepStart: true });
+  });
+
+  describe('episode skips', () => {
+    const owner = { kind: 'series' as const, itemId: 's1' };
+    const ep = (n: number) => ({
+      url: `http://host:8080/series/u/p/e${n}.mp4`, title: `Series One — S1E${n}`, poster: '',
+      accountId: 'x1', itemId: `e${n}`, kind: 'episode' as const, subtitles: [],
+      categoryId: 'c1', parentalItemId: 's1', watchlistOwner: owner,
+    });
+    const playing = () => (player as unknown as { vod: {
+      itemId: string; resumeSecs: number; holdsSeriesPlace?: boolean;
+      episodeQueue?: { itemId: string }[]; previousEpisodes?: { itemId: string }[];
+    } | null }).vod;
+    const ids = (items?: { itemId: string }[]) => (items ?? []).map((item) => item.itemId);
+
+    beforeEach(() => {
+      HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+      HTMLMediaElement.prototype.pause = vi.fn();
+      HTMLMediaElement.prototype.load = vi.fn();
+      const video = document.createElement('video');
+      Object.defineProperty(video, 'duration', { value: 1800, configurable: true });
+      container.appendChild(video);
+      player.init(video);
+      vi.mocked(StorageService.setResume).mockClear();
+    });
+
+    it('steps CH+ and CH- through the series, keeping each episode\'s point', () => {
+      player.playVod(req({ ...ep(2), resumeSecs: 0, previousEpisodes: [ep(1)], episodeQueue: [ep(3), ep(4)] }));
+      vi.mocked(StorageService.getResume).mockImplementation((_a, _k, id) => id === 'e3'
+        ? { accountId: 'x1', kind: 'episode', itemId: 'e3', name: '', poster: '', ext: 'mp4',
+            position: 300, duration: 1800, updatedAt: 1 }
+        : null);
+      document.querySelector<HTMLVideoElement>('video')!.currentTime = 600;
+
+      player.handleAction('channel_up');
+      expect(StorageService.setResume).toHaveBeenCalledWith(
+        expect.objectContaining({ itemId: 'e2', position: 600 }), { keepStart: false });
+      expect(playing()).toMatchObject({ itemId: 'e3', resumeSecs: 300, holdsSeriesPlace: true });
+      expect(ids(playing()?.previousEpisodes)).toEqual(['e1', 'e2']);
+      expect(ids(playing()?.episodeQueue)).toEqual(['e4']);
+
+      player.handleAction('channel_down');
+      expect(playing()).toMatchObject({ itemId: 'e2', resumeSecs: 0 });
+      expect(ids(playing()?.previousEpisodes)).toEqual(['e1']);
+      expect(ids(playing()?.episodeQueue)).toEqual(['e3', 'e4']);
+      vi.mocked(StorageService.getResume).mockReturnValue(null);
+    });
+
+    it('opens one stream for a run of presses, once they settle', async () => {
+      vi.useFakeTimers();
+      try {
+        player.playVod(req({ ...ep(1), resumeSecs: 0, episodeQueue: [ep(2), ep(3), ep(4)] }));
+        vi.mocked(probeMedia).mockClear();
+        player.handleAction('channel_up');
+        player.handleAction('channel_up');
+        expect(playing()?.itemId).toBe('e3');
+        expect(container.querySelector('.osd-channel-name')?.textContent).toContain('S1E3');
+        expect(probeMedia).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.EPISODE_SKIP_SETTLE_MS);
+        expect(vi.mocked(probeMedia).mock.calls.map((call) => call[1])).toEqual(['x1|media_probe|episode|e3']);
+        expect(ids(playing()?.previousEpisodes)).toEqual(['e1', 'e2']);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ignores the wheel', () => {
+      player.playVod(req({ ...ep(2), resumeSecs: 0, previousEpisodes: [ep(1)], episodeQueue: [ep(3)] }));
+      const wheel = vi.spyOn(KeyHandler, 'isWheelAction').mockReturnValue(true);
+      player.handleAction('channel_up');
+      expect(playing()?.itemId).toBe('e2');
+      expect(StorageService.setResume).not.toHaveBeenCalled();
+      wheel.mockRestore();
+      player.handleAction('channel_up');
+      expect(playing()?.itemId).toBe('e3');
+    });
+
+    it('leaves an episode still starting without its startup timeout closing the player', async () => {
+      const r = req({ ...ep(1), resumeSecs: 0, episodeQueue: [ep(2)] });
+      player.playVod(r);
+      document.querySelector<HTMLVideoElement>('video')!.dispatchEvent(new Event('loadstart'));
+      vi.mocked(showToast).mockClear();
+      vi.mocked(probeMedia).mockClear();
+      await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.STARTUP_TIMEOUT - 100);
+      player.handleAction('channel_up');
+      await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.EPISODE_SKIP_SETTLE_MS);
+      expect(showToast).not.toHaveBeenCalled();
+      expect(r.onBack).not.toHaveBeenCalled();
+      expect(playing()?.itemId).toBe('e2');
+      expect(vi.mocked(probeMedia).mock.calls.map((call) => call[1])).toEqual(['x1|media_probe|episode|e2']);
+    });
+
+    it('drops the episode left\'s stream info, subtitles and menu while a skip is pending', async () => {
+      vi.mocked(probeMedia).mockResolvedValue({ videoCodec: 'hvc1', audioCodec: 'ec-3', width: 3840, height: 2160, fps: 24, hdr: '' });
+      player.playVod(req({ ...ep(1), resumeSecs: 0, episodeQueue: [ep(2)] }));
+      await flush();
+      const info = () => container.querySelector('.osd-stream-info')?.textContent ?? '';
+      expect(info()).toContain('HEVC');
+      const tracks = (player as unknown as { tracks: { stop(): void } }).tracks;
+      const stopTracks = vi.spyOn(tracks, 'stop');
+      player.handleAction('channel_up');
+      expect(info()).not.toContain('HEVC');
+      expect(stopTracks).toHaveBeenCalled();
+      expect(player.vodRightOpensMenu()).toBe(false);
+    });
+
+    it('starts a skip pending when the app hides only once it is back', async () => {
+      player.playVod(req({ ...ep(1), resumeSecs: 0, episodeQueue: [ep(2)] }));
+      vi.mocked(probeMedia).mockClear();
+      player.handleAction('channel_up');
+      player.suspend();
+      await vi.advanceTimersByTimeAsync(CONFIG.PLAYER.EPISODE_SKIP_SETTLE_MS);
+      expect(probeMedia).not.toHaveBeenCalled();
+      player.resume();
+      expect(playing()?.itemId).toBe('e2');
+      expect(vi.mocked(probeMedia).mock.calls.map((call) => call[1])).toEqual(['x1|media_probe|episode|e2']);
+    });
+
+    it('steps back from the credits without finishing the series', () => {
+      vi.mocked(StorageService.removeWatchlist).mockClear();
+      player.playVod(req({ ...ep(3), resumeSecs: 0, previousEpisodes: [ep(1), ep(2)], episodeQueue: [] }));
+      document.querySelector<HTMLVideoElement>('video')!.currentTime = 1790;
+      player.handleAction('channel_down');
+      expect(playing()?.itemId).toBe('e2');
+      expect(StorageService.removeWatchlist).not.toHaveBeenCalled();
+      expect(StorageService.setResume).toHaveBeenCalledTimes(1);
+      expect(StorageService.setResume).toHaveBeenCalledWith(
+        expect.objectContaining({ itemId: 'e3', position: 1790 }), { keepStart: false });
+    });
+
+    it('stays put at the series\' ends, on a movie, and during the up-next countdown', () => {
+      player.playVod(req({ ...ep(1), resumeSecs: 0, episodeQueue: [] }));
+      player.handleAction('channel_down');
+      player.handleAction('channel_up');
+      expect(playing()?.itemId).toBe('e1');
+
+      player.playVod(req({ previousEpisodes: [ep(1)], episodeQueue: [ep(2)] }));
+      player.handleAction('channel_up');
+      expect(playing()?.itemId).toBe('10');
+
+      player.playVod(req({ ...ep(1), resumeSecs: 0, episodeQueue: [ep(2), ep(3)] }));
+      document.querySelector<HTMLVideoElement>('video')!.dispatchEvent(new Event('ended'));
+      expect(playing()?.itemId).toBe('e2');
+      expect(ids(playing()?.previousEpisodes)).toEqual(['e1']);
+      player.handleAction('channel_up');
+      expect(playing()?.itemId).toBe('e2');
+      expect(container.textContent).toContain('Starts in 10 seconds');
+    });
+  });
+
   it('removes a series from Watchlist only after its final episode', () => {
     const video = fakeVideo(1800);
     player.init(video);
@@ -2068,6 +3511,56 @@ describe('Player VOD mode', () => {
 
     expect(showToast).toHaveBeenCalledWith('Unable to play this video.');
     expect(r.onBack).toHaveBeenCalled();
+  });
+
+  it('logs the Luna stream URL, not the placeholder, when a Luna start fails', () => {
+    const video = fakeVideo(3600);
+    Object.assign(video, { readyState: 0, networkState: 2 });
+    Object.defineProperty(video, 'currentSrc', {
+      configurable: true, get: () => `http://app/${CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER}`,
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    player.init(video);
+    const pipeline = (player as unknown as { pipeline: { lunaStreamUrl(): string } }).pipeline;
+    vi.spyOn(pipeline, 'lunaStreamUrl').mockReturnValue('http://host/live/u/p/1.m3u8');
+    player.playVod(req());
+    video.dispatchEvent(new Event('loadstart'));
+
+    vi.advanceTimersByTime(CONFIG.PLAYER.STARTUP_TIMEOUT);
+
+    const line = error.mock.calls.map(args => args.join(' '))
+      .find(text => text.includes('event=playback.startup.failed'));
+    expect(line).toContain(diagnosticStreamUrl('http://host/live/u/p/1.m3u8'));
+    expect(line).not.toContain(CONFIG.PLAYER.LUNA_MEDIA_PLACEHOLDER);
+  });
+
+  it('does not read the element\'s reload after a Luna fallback as a refused source', () => {
+    const video = fakeVideo(3600);
+    Object.assign(video, { readyState: 0, networkState: 2 });
+    player.init(video);
+    player.playVod(req());
+    video.dispatchEvent(new Event('loadstart'));
+    vi.advanceTimersByTime(CONFIG.PLAYER.LUNA_MEDIA_DEADLINE_MS - 200);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(showToast).mockClear();
+
+    // The fallback reloads the element, which reads NETWORK_NO_SOURCE until
+    // resource selection runs in a later task.
+    const pipeline = player as unknown as {
+      pipeline: { callbacks: { onPlaybackPathChange(): void } };
+    };
+    pipeline.pipeline.callbacks.onPlaybackPathChange();
+    Object.assign(video, { networkState: 3 });
+    setTimeout(() => {
+      Object.assign(video, { networkState: 2 });
+      video.dispatchEvent(new Event('loadstart'));
+    }, 300);
+    vi.advanceTimersByTime(CONFIG.PLAYER.STARTUP_POLL_MS * 2);
+
+    expect(error.mock.calls.map(args => args.join(' ')).join('\n'))
+      .not.toContain('event=playback.startup.failed');
+    expect(showToast).not.toHaveBeenCalled();
+    expect(player.isVod()).toBe(true);
   });
 
   it('stops watching once the stream starts', () => {
@@ -2231,6 +3724,15 @@ describe('stream routing', () => {
     expect(diagnosticStreamUrl(
       'http://host/catchup/ch1.m3u8?start=10&end=20&auth=secret',
     )).toBe('http://host/catchup/ch1.m3u8?start=10&end=20&auth=***');
+  });
+
+  it('redacts the whole local proxy token and treats the upstream URL as a direct one', () => {
+    const token = 'ab'.repeat(16);
+    expect(diagnosticStreamUrl(
+      `http://127.0.0.1:8080/p/${token}/http/host/live/u1/p1/1.ts?token=x&start=10`,
+    )).toBe('http://127.0.0.1:8080/p/***/http/host/live/***/***/1.ts?token=***&start=10');
+    expect(diagnosticStreamUrl(`http://127.0.0.1:8080/p/${token}/https/host:8443/a.m3u8`))
+      .toBe('http://127.0.0.1:8080/p/***/https/host:8443/a.m3u8');
   });
 
   it('maps detected content types to native MIME values', () => {
@@ -2699,9 +4201,12 @@ describe('Player channel_up/channel_down view scope', () => {
 });
 
 describe('Player previous channel recall', () => {
-  const CH_A = { id: 'a', name: 'Alpha', logo: '', group: '', url: 'http://host/a', extras: null, playlistIds: [], catchupDays: 0 };
-  const CH_B = { id: 'b', name: 'Bravo', logo: '', group: '', url: 'http://host/b', extras: null, playlistIds: [], catchupDays: 0 };
-  const CH_C = { id: 'c', name: 'Charlie', logo: '', group: '', url: 'http://host/c', extras: null, playlistIds: [], catchupDays: 0 };
+  const CH_A = { id: 'a', name: 'Alpha', logo: '', group: '', url: 'http://host/a', extras: null, playlistIds: [],
+    catchup: 'xtream', catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/a.ts', catchupDays: 7 };
+  const CH_B = { id: 'b', name: 'Bravo', logo: '', group: '', url: 'http://host/b', extras: null, playlistIds: [],
+    catchup: 'xtream', catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/b.ts', catchupDays: 7 };
+  const CH_C = { id: 'c', name: 'Charlie', logo: '', group: '', url: 'http://host/c', extras: null, playlistIds: [],
+    catchup: 'xtream', catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/c.ts', catchupDays: 7 };
   const LIST = [CH_A, CH_B, CH_C];
 
   beforeEach(() => {
@@ -2773,7 +4278,7 @@ describe('Player previous channel recall', () => {
   it('from a catch-up replay returns to the last live channel', () => {
     player.play(0);
     player.play(1);
-    player.play(2, { start: 1000, end: 2000 } as never);
+    player.play(2, { ...CATCHUP });
 
     player.handleAction('number', { number: 0 });
     expect(player.getCurrentChannel()).toBe(CH_B);
@@ -2782,7 +4287,7 @@ describe('Player previous channel recall', () => {
 
   it('from a catch-up of the live channel returns to that channel live', () => {
     player.play(0);
-    player.play(0, { start: 1000, end: 2000 } as never);
+    player.play(0, { ...CATCHUP });
 
     expect(player.recallPreviousChannel()).toBe(true);
     expect(player.getCurrentChannel()).toBe(CH_A);
@@ -2805,7 +4310,7 @@ describe('Player previous channel recall', () => {
 
   it('does not count a catch-up replay as the channel to return to', () => {
     player.play(0);
-    player.play(1, { start: 1000, end: 2000 } as never);
+    player.play(1, { ...CATCHUP });
     player.play(2);
 
     player.handleAction('number', { number: 0 });

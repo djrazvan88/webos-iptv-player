@@ -5,6 +5,21 @@ import { iso6392BTo1 } from 'iso-639-2/2b-to-1';
 import { iso6392TTo1 } from 'iso-639-2/2t-to-1';
 import { t } from '../i18n';
 
+/** Subtitle languages offered by name: the preferred-language setting and the
+ *  player's translation targets. Endonyms render on the TV's fonts. */
+export const SUBTITLE_LANGUAGES: ReadonlyArray<{ code: string; label: string }> = [
+  { code: 'en', label: 'English' },
+  { code: 'zh-CN', label: '简体中文' },
+  { code: 'zh-TW', label: '繁體中文' },
+  { code: 'es', label: 'Español' },
+  { code: 'fr', label: 'Français' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'pt', label: 'Português' },
+  { code: 'ru', label: 'Русский' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+];
+
 // The hls.js subtitle-track fields we read, structural to avoid an hls.js type dep.
 export interface HlsSubtitleTrackLike {
   name?: string;
@@ -22,6 +37,13 @@ export function languageName(lang: string): string {
   const code = lang.toLowerCase().split('-')[0];
   const two = code.length === 3 ? (iso6392BTo1[code] || iso6392TTo1[code]) : code;
   return (two && ISO6391.getNativeName(two)) || lang;
+}
+
+/** A comparable language code: 3-letter codes fold to 2 (deu/ger → de); '' and und match nothing named. */
+export function languageKey(lang: string): string {
+  const code = lang.trim().toLowerCase().split('-')[0];
+  if (!code || code === 'und') return '';
+  return (code.length === 3 ? (iso6392BTo1[code] || iso6392TTo1[code]) : '') || code;
 }
 
 /** Display label for a subtitle: its name, then the language (as an endonym when known),

@@ -1,8 +1,5 @@
-import { test, expect, type Page } from './helpers';
+import { test, expect, type Page, liveLoaded, NOW, pinClock } from './helpers';
 
-test.use({ timezoneId: 'UTC' });
-
-const NOW = new Date('2024-03-09T12:00:00Z');
 const M3U = [
   '#EXTM3U',
   '#EXTINF:-1 tvg-id="ch1" group-title="News",Channel 1',
@@ -26,13 +23,13 @@ function stableChannelKey(url: string): string {
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (code) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true })),
+    (code) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true })); },
     keyCode,
   );
 }
 
 async function setup(page: Page, hasArchive = true): Promise<void> {
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
   await page.route('**/get.php*', route =>
     route.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: M3U }));
   await page.route('**/xmltv.php*', route =>
@@ -79,7 +76,7 @@ async function setup(page: Page, hasArchive = true): Promise<void> {
 test('plays an archived Xtream program through the provider timeshift endpoint', async ({ page }) => {
   await setup(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const archiveRequest = page.waitForRequest(request =>
     request.url().includes('action=get_simple_data_table'));
@@ -101,7 +98,7 @@ test('plays an archived Xtream program through the provider timeshift endpoint',
 test('blocks an Xtream program whose archive recording is unavailable', async ({ page }) => {
   await setup(page, false);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const archiveResponse = page.waitForResponse(response =>
     response.url().includes('action=get_simple_data_table'));
@@ -142,7 +139,7 @@ test('resumes Xtream Catch-up directly from Recently Watched', async ({ page }) 
     now: NOW.getTime(),
   });
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await page.locator('[data-group="builtin:recently-watched"]').click();
   await expect(page.locator('.recent-catchup')).toContainText('Earlier Show');
 

@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type { ChannelCycleMode, ManualEpgSource, PlaylistEntry, TzMode, XtreamLiveCategorySnapshot } from '../types';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
+import type { Channel, ChannelCycleMode, GuideLayout, ManualEpgSource, PlaylistEntry, TzMode, XtreamLiveCategorySnapshot } from '../types';
 import type { AnimationMode } from '../services/motion-service';
+import type { VideoQuality } from '../utils/video-quality';
 import type { XtreamAccountInfo, XtreamLiveCategory } from '../services/xtream-client';
+import type { ChannelHealthService, ChannelHealthSummary } from '../services/channel-health';
+import type { ServiceInfo } from '../services/setup-client';
+import type { CustomTheme } from '../config/custom-theme';
+import type { LlmCapabilities, LlmConfig } from '../services/llm/types';
 
 const {
   state,
@@ -15,8 +20,11 @@ const {
   xtreamMock,
   healthMock,
   motionMock,
+  llmMock,
 } = vi.hoisted(() => {
   const state = {
+    // Message overrides, so a test can feed markup through a translation.
+    messages: {} as Record<string, string>,
     playlists: [] as {
       id?: string;
       name: string;
@@ -35,11 +43,14 @@ const {
     livePreview: false,
     animationMode: 'reduced' as AnimationMode,
     theme: 'midnight' as string,
+    customThemes: [] as CustomTheme[],
     overlayStyle: 'dark' as string,
     textSize: '100' as string,
     tzMode: 'device' as TzMode,
     channelCycleMode: 'global' as ChannelCycleMode,
     liveReconnectAttempts: 3,
+    headerPlayback: 'luna' as 'off' | 'luna' | 'proxy',
+    videoQuality: 'auto' as VideoQuality,
     numberEntryOsdTimeoutMs: 1200,
     playerOsdTimeoutMs: 5000,
     screenSaverMinutes: 0,
@@ -57,9 +68,18 @@ const {
       opensubtitles: { apiKey: '', username: '', password: '', token: '', tokenTs: 0 },
       assrt: { apiKey: '' },
     },
+    llm: null as unknown as LlmConfig,
   };
   return {
     state,
+    llmMock: {
+      usageToday: vi.fn(() => ({
+        day: '2026-01-01',
+        features: { f1: { requests: 3, inputTokens: 1200, outputTokens: 34 } } as Record<string, { requests: number; inputTokens: number; outputTokens: number }>,
+      })),
+      testConnection: vi.fn<(config: LlmConfig) => Promise<{ models: string[]; capabilities: unknown; contextTokens?: number }>>(),
+      listModels: vi.fn<(config: LlmConfig) => Promise<string[]>>(),
+    },
     cacheMock: {
       clearAllCachedData: vi.fn(async () => {}),
       getCacheUsage: vi.fn(async () => ({
@@ -71,13 +91,18 @@ const {
           subtitle: { bytes: 41 * 1024 * 1024, entries: 2 },
           health: { bytes: 0, entries: 0 },
           search: { bytes: 3 * 1024 * 1024, entries: 2 },
+          ai: { bytes: 0, entries: 0 },
         },
         budgetBytes: 1024 * 1024 * 1024 as number | null,
         originUsageBytes: null,
         quotaBytes: null,
       })),
     },
-    themeMock: { previewTheme: vi.fn(), applyTheme: vi.fn(), initTheme: vi.fn(), applyTextSize: vi.fn()     },
+    themeMock: {
+      previewTheme: vi.fn(), applyTheme: vi.fn(), initTheme: vi.fn(), applyTextSize: vi.fn(),
+      installCustomThemes: vi.fn(), setDraftTheme: vi.fn(), readPresetVars: vi.fn(() => ({})),
+      DRAFT_THEME_ID: 'custom-draft',
+    },
     motionMock: {
       applyAnimationMode: vi.fn(),
     },
@@ -91,11 +116,16 @@ const {
       getLivePreview: vi.fn(() => state.livePreview),
       getAnimationMode: vi.fn(() => state.animationMode),
       getTheme: vi.fn(() => state.theme),
+      getCustomThemes: vi.fn(() => state.customThemes.map(theme => ({ ...theme }))),
+      setCustomThemes: vi.fn((themes: CustomTheme[]) => { state.customThemes = themes; return true; }),
       getOverlayStyle: vi.fn(() => state.overlayStyle),
       getTextSize: vi.fn(() => state.textSize),
       getTzMode: vi.fn(() => state.tzMode),
+      getGuideLayout: vi.fn((): GuideLayout => 'schedule'),
       getChannelCycleMode: vi.fn(() => state.channelCycleMode),
       getLiveReconnectAttempts: vi.fn(() => state.liveReconnectAttempts),
+      getHeaderPlayback: vi.fn(() => state.headerPlayback),
+      getVideoQuality: vi.fn(() => state.videoQuality),
       getNumberEntryOsdTimeoutMs: vi.fn(() => state.numberEntryOsdTimeoutMs),
       getPlayerOsdTimeoutMs: vi.fn(() => state.playerOsdTimeoutMs),
       getScreenSaverMinutes: vi.fn(() => state.screenSaverMinutes),
@@ -110,7 +140,9 @@ const {
       getEpgOffsets: vi.fn(() => ({ ...state.epgOffsets })),
       getLocalePreference: vi.fn(() => state.locale),
       getOnlineSubtitleConfig: vi.fn(() => state.onlineSubtitles),
-      getSelectedXtreamAccountId: vi.fn(() => null),
+      getLlmConfig: vi.fn(() => state.llm),
+      setLlmConfig: vi.fn((config: LlmConfig) => { state.llm = config; return true; }),
+      getSelectedXtreamAccountId: vi.fn((): string | null => null),
       getLiveCategorySnapshot: vi.fn(() => null),
       setLiveCategorySnapshot: vi.fn(),
       getShowHiddenChannels: vi.fn(() => state.showHidden),
@@ -118,7 +150,7 @@ const {
       getChannelCustomization: vi.fn(() => null),
       setChannelCustomization: vi.fn(),
       clearChannelCustomization: vi.fn(),
-      setPlaylists: vi.fn(),
+      setPlaylists: vi.fn<(playlists: PlaylistEntry[]) => boolean>(() => true),
       setManualEpgSources: vi.fn((sources: ManualEpgSource[]) => {
         state.manualEpgSources = sources.map(source => ({
           ...source,
@@ -133,7 +165,10 @@ const {
       setOverlayStyle: vi.fn((s: string) => { state.overlayStyle = s; }),
       setTextSize: vi.fn((s: string) => { state.textSize = s; }),
       setTzMode: vi.fn(),
+      setGuideLayout: vi.fn(),
       setChannelCycleMode: vi.fn((m: ChannelCycleMode) => { state.channelCycleMode = m; }),
+      setHeaderPlayback: vi.fn((mode: 'off' | 'luna' | 'proxy') => { state.headerPlayback = mode; }),
+      setVideoQuality: vi.fn((quality: VideoQuality) => { state.videoQuality = quality; }),
       setLiveReconnectAttempts: vi.fn((attempts: number) => {
         state.liveReconnectAttempts = attempts;
       }),
@@ -160,7 +195,7 @@ const {
       }),
       migrateCatchupEpgOffsets: vi.fn(),
       setLocalePreference: vi.fn(),
-      setOnlineSubtitleConfig: vi.fn((cfg: any) => { state.onlineSubtitles = cfg; }),
+      setOnlineSubtitleConfig: vi.fn((cfg: typeof state.onlineSubtitles) => { state.onlineSubtitles = cfg; return true; }),
       remove: vi.fn(),
       clearRecentlyWatched: vi.fn(),
       clearWatchlist: vi.fn(),
@@ -172,7 +207,7 @@ const {
     setupMock: {
       // Default to "service unreachable" so render's async refreshSetupInfo is a
       // no-op for existing tests. Tests can override via mockResolvedValueOnce.
-      getInfo: vi.fn(async () => null),
+      getInfo: vi.fn(async (): Promise<ServiceInfo | null> => null),
     },
     uploadMock: {
       remove: vi.fn(async () => true),
@@ -192,7 +227,10 @@ const {
         suspect: 0,
         unavailable: 0,
       })),
-      checkAll: vi.fn(async () => ({
+      checkAll: vi.fn(async (
+        _channels: Channel[],
+        _options?: Parameters<typeof ChannelHealthService.checkAll>[1],
+      ): Promise<ChannelHealthSummary> => ({
         total: 0,
         unknown: 0,
         healthy: 0,
@@ -214,6 +252,7 @@ vi.mock('../services/storage-service', () => ({
   StorageService: storageMock,
 }));
 vi.mock('../services/theme-service', () => themeMock);
+vi.mock('../services/llm/llm-service', () => ({ LlmService: llmMock }));
 vi.mock('../services/motion-service', () => ({
   ANIMATION_MODES: ['essential', 'reduced', 'full'],
   applyAnimationMode: motionMock.applyAnimationMode,
@@ -235,40 +274,55 @@ vi.mock('../services/upload-client', () => ({
 }));
 vi.mock('../services/reminder-service', () => ({
   ReminderService: {
-    backfillSourceIds: vi.fn(),
     migrateEpgOffsets: vi.fn(),
     listManageable: vi.fn(() => []),
   },
 }));
 vi.mock('../services/setup-client', () => ({ SetupClient: setupMock }));
 vi.mock('../services/channel-health', () => ({ ChannelHealthService: healthMock }));
+vi.mock('../i18n', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../i18n')>();
+  return {
+    ...actual,
+    t: (key: Parameters<typeof actual.t>[0], params?: Parameters<typeof actual.t>[1]) =>
+      state.messages[key] ?? actual.t(key, params),
+  };
+});
 
 import { Settings, liveCategoriesButtonContent } from './settings';
 import { setLocale } from '../i18n';
 import { PlaylistService } from '../services/playlist-service';
 import { EpgService } from '../services/epg-service';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { channelKey } from '../utils/channel';
 import { morph } from '../utils/morph';
+import { hide, show } from '../utils/dom';
 import { Focus } from '../navigation/focus-scope';
 import { CONFIG } from '../config';
 import { ParentalControlService } from '../services/parental-control';
+import { capabilitySignature, defaultLlmConfig } from '../services/llm/config';
+import { LlmError } from '../services/llm/client';
+import { ProgramGenres } from '../services/program-genres';
 
 let container: HTMLElement;
-let onSave: ReturnType<typeof vi.fn>;
-let onChannelsChanged: ReturnType<typeof vi.fn>;
+let onSave: Mock<ConstructorParameters<typeof Settings>[1]>;
+let onChannelsChanged: Mock<NonNullable<ConstructorParameters<typeof Settings>[2]>>;
 let settings: Settings;
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
+  state.messages = {};
   state.playlists = [];
   state.manualEpgSources = [];
   state.autoPlay = false;
   state.livePreview = false;
   state.animationMode = 'reduced';
   state.theme = 'midnight';
+  state.customThemes = [];
   state.overlayStyle = 'dark';
   state.textSize = '100';
   state.liveReconnectAttempts = 3;
+  state.headerPlayback = 'luna';
+  state.videoQuality = 'auto';
   state.numberEntryOsdTimeoutMs = 1200;
   state.playerOsdTimeoutMs = 5000;
   state.playlistRefreshHours = 6;
@@ -285,12 +339,13 @@ beforeEach(() => {
     opensubtitles: { apiKey: '', username: '', password: '', token: '', tokenTs: 0 },
     assrt: { apiKey: '' },
   };
+  state.llm = { ...defaultLlmConfig(), baseUrl: 'http://ai.test/v1', model: 'm1' };
   vi.clearAllMocks();
   document.body.innerHTML = '';
   container = document.createElement('div');
   document.body.appendChild(container);
-  onSave = vi.fn();
-  onChannelsChanged = vi.fn();
+  onSave = vi.fn<ConstructorParameters<typeof Settings>[1]>();
+  onChannelsChanged = vi.fn<NonNullable<ConstructorParameters<typeof Settings>[2]>>();
   settings = new Settings(container, onSave, onChannelsChanged);
   Focus.setBase(() => settings.focusScope);
 });
@@ -314,6 +369,7 @@ describe('Settings.render', () => {
       'Appearance',
       'Playback',
       'Online Subtitles',
+      'AI Features',
       'Advanced',
       'Data Management',
     ]);
@@ -381,9 +437,9 @@ describe('Settings.render', () => {
       signal?: AbortSignal;
       waitWhilePaused?: () => Promise<void>;
     } = {};
-    let finish: (() => void) | null = null;
+    let finish = (): void => {};
     healthMock.checkAll.mockImplementationOnce(async (_channels, value) => {
-      options = value;
+      options = value ?? {};
       await new Promise<void>(resolve => { finish = resolve; });
       return {
         total: 1,
@@ -409,7 +465,7 @@ describe('Settings.render', () => {
     click('#cancel-channel-health');
     await cancelled;
     expect(options.signal?.aborted).toBe(true);
-    finish?.();
+    finish();
     await vi.waitFor(() => expect(container.querySelector('#check-channel-health')).not.toBeNull());
   });
 
@@ -544,7 +600,7 @@ describe('Settings.render', () => {
     const advanced = container.querySelector('#settings-advanced')!;
     expect(advanced.querySelector('.settings-section-title')?.textContent).toBe('Advanced');
     const items = advanced.querySelectorAll('.settings-advanced-row');
-    expect(items).toHaveLength(6);
+    expect(items).toHaveLength(7);
     expect(Array.from(advanced.querySelectorAll('.settings-advanced-group'))
       .map(group => group.textContent?.trim())
       .filter(Boolean))
@@ -569,6 +625,12 @@ describe('Settings.render', () => {
     )).map(option => option.dataset.dropdownValue))
       .toEqual(['0', '1', '2', '3', '4', '5']);
     expect(items[2].querySelector('.settings-item-title')?.textContent)
+      .toBe('HTTP headers');
+    expect(Array.from(container.querySelectorAll<HTMLElement>(
+      '#header-playback .toggle-option',
+    )).map(option => option.textContent))
+      .toEqual(['Off', 'Media service', 'Local proxy']);
+    expect(items[3].querySelector('.settings-item-title')?.textContent)
       .toBe('Number Entry OSD timeout');
     expect(container.querySelector('#number-entry-osd-timeout')?.getAttribute('data-value'))
       .toBe('1200');
@@ -576,7 +638,7 @@ describe('Settings.render', () => {
       '#number-entry-osd-timeout [data-dropdown-value]',
     )).map(option => option.textContent))
       .toEqual(['1.2 seconds', '1.8 seconds', '2.5 seconds', '3 seconds', '3.5 seconds']);
-    expect(items[3].querySelector('.settings-item-title')?.textContent)
+    expect(items[4].querySelector('.settings-item-title')?.textContent)
       .toBe('Player OSD auto-hide delay');
     expect(container.querySelector('#player-osd-timeout')?.getAttribute('data-value'))
       .toBe('5000');
@@ -611,7 +673,7 @@ describe('Settings.render', () => {
     settings.render();
 
     expect(container.querySelectorAll('#settings-advanced .settings-advanced-row'))
-      .toHaveLength(7);
+      .toHaveLength(8);
     expect(container.querySelector('#xtream-catalog-refresh-interval')
       ?.getAttribute('data-value')).toBe('6');
     expect(Array.from(container.querySelectorAll<HTMLElement>(
@@ -659,7 +721,7 @@ describe('Settings.render', () => {
     expect(storageMock.setScreenSaverMinutes).toHaveBeenCalledWith(10);
   });
 
-  // Left moves within a row by measuring peers, and a collapsed control has no
+  // Left moves within a line by measuring peers, and a collapsed control has no
   // vertical overlap with its row, so the overlap guard alone rejects it. With
   // the leading swatch collapsed the second one has no peer to its left, so
   // left leaves the row for the category sidebar.
@@ -686,6 +748,129 @@ describe('Settings.render', () => {
 
     expect(swatches[0].classList.contains('focused')).toBe(false);
     expect(container.querySelector('.settings-nav-item.focused')).not.toBeNull();
+  });
+
+  type Rect = [number, number, number, number];
+  // Lays Settings out on lines (the categories | Language; Refresh All Data,
+  // Clear Cache; Cancel, Save) with Reset off to the right, and presses a key.
+  const onLines = (
+    run: (press: (from: string, action: 'left' | 'right' | 'up' | 'down') => string) => void,
+    layout: Record<string, Rect> = {},
+  ) => {
+    settings.render();
+    const $el = (selector: string) => container.querySelector<HTMLElement>(selector)!;
+    const rects = new Map<Element, Rect>(
+      Array.from(container.querySelectorAll('.settings-nav-item'), (item, i): [Element, Rect] => [item, [0, 100 + 70 * i, 300, 60]]),
+    );
+    const lines: Record<string, Rect> = {
+      '#app-language .dropdown-trigger': [400, 100, 300, 60],
+      '#refresh-data': [400, 200, 200, 60],
+      '#clear-cache': [720, 200, 200, 60],
+      '#cancel-settings': [1300, 900, 200, 60],
+      '#save-settings': [1520, 900, 200, 60],
+      '#reset-app': [1800, 800, 100, 60],
+      ...layout,
+    };
+    for (const selector of Object.keys(lines)) rects.set($el(selector), lines[selector]);
+    const original = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function stub(this: Element): DOMRect {
+      const [left, top, width, height] = rects.get(this) ?? [0, 0, 0, 0];
+      return { left, top, width, height, right: left + width, bottom: top + height } as DOMRect;
+    };
+    try {
+      run((from, action) => {
+        $el(from).dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+        settings.handleAction(action);
+        const to = container.querySelector<HTMLElement>('[data-focusable].focused');
+        if (to?.classList.contains('settings-nav-item')) return 'category';
+        return to?.closest('[id]')?.id ?? '';
+      });
+    } finally {
+      Element.prototype.getBoundingClientRect = original;
+    }
+  };
+
+  // A control on the next line, or in the actions bar, lies right of the end
+  // of a line too: Right must not take it.
+  it('keeps Right on the line and stops at its end', () => {
+    onLines((press) => {
+      expect(press('#app-language .dropdown-trigger', 'right')).toBe('app-language');
+      expect(press('#refresh-data', 'right')).toBe('clear-cache');
+      expect(press('#clear-cache', 'right')).toBe('clear-cache');
+      expect(press('#cancel-settings', 'right')).toBe('save-settings');
+      expect(press('#save-settings', 'right')).toBe('save-settings');
+    });
+  });
+
+  it('keeps Left on the line, and leaves its start for the category', () => {
+    onLines((press) => {
+      expect(press('#clear-cache', 'left')).toBe('refresh-data');
+      expect(press('#refresh-data', 'left')).toBe('category');
+      expect(press('#save-settings', 'left')).toBe('cancel-settings');
+      expect(press('#cancel-settings', 'left')).toBe('category');
+    });
+  });
+
+  // The pane's scroll position picks the highlighted category, which a
+  // control the pointer left focus on may lie below.
+  it('leaves a line for the category of the control, not the one highlighted', () => {
+    onLines((press) => {
+      expect(container.querySelector<HTMLElement>('.settings-nav-item.active')!.dataset.settingsTarget).toBe('general');
+      expect(press('#refresh-data', 'left')).toBe('category');
+      expect(container.querySelector<HTMLElement>('.settings-nav-item.focused')!.dataset.settingsTarget).toBe('data');
+    });
+  });
+
+  // A wide control far up the column of Cancel must not beat the line just
+  // above it.
+  it('takes Up from the actions bar to the nearest line above', () => {
+    onLines((press) => {
+      expect(press('#cancel-settings', 'up')).toBe('clear-cache');
+    }, {
+      '#app-language .dropdown-trigger': [1200, 500, 600, 60],
+      '#refresh-data': [400, 800, 200, 60],
+      '#clear-cache': [620, 800, 200, 60],
+      '#reset-app': [1800, 300, 100, 60],
+    });
+  });
+
+  it('walks Down the pane line by line, and from its last line to Cancel', () => {
+    onLines((press) => {
+      expect(press('#app-language .dropdown-trigger', 'down')).toBe('refresh-data');
+      expect(press('#clear-cache', 'down')).toBe('reset-app');
+      expect(press('#reset-app', 'down')).toBe('cancel-settings');
+    }, { '#reset-app': [720, 700, 200, 60] });
+  });
+
+  // Clear Cache shares the last line, straight above Cancel: geometry alone
+  // would take Up there.
+  it('takes Up from Cancel back to the pane control Down left', () => {
+    onLines((press) => {
+      expect(press('#reset-app', 'down')).toBe('cancel-settings');
+      settings.handleAction('up');
+      expect(container.querySelector('[data-focusable].focused')?.id).toBe('reset-app');
+    }, { '#reset-app': [720, 700, 200, 60], '#clear-cache': [1300, 700, 200, 60] });
+  });
+
+  // Mirrors Left from Cancel: the last category has nothing below it in its
+  // column, and the pane line beside or below it is not where Down goes.
+  it('takes Down from the last category to Cancel and Up back, and Down from any other to the next', () => {
+    onLines((press) => {
+      const focusedCategory = () => container.querySelector<HTMLElement>('.settings-nav-item.focused')!.dataset.settingsTarget;
+      const items = Array.from(container.querySelectorAll<HTMLElement>('.settings-nav-item'));
+      for (let i = 0; i < items.length - 1; i++) {
+        expect(press(`.settings-nav-item[data-settings-target="${items[i].dataset.settingsTarget}"]`, 'down')).toBe('category');
+        expect(focusedCategory()).toBe(items[i + 1].dataset.settingsTarget);
+      }
+      expect(press(`.settings-nav-item[data-settings-target="${items[items.length - 1].dataset.settingsTarget}"]`, 'down'))
+        .toBe('cancel-settings');
+      // Up undoes that Down rather than landing in some category's pane.
+      settings.handleAction('up');
+      expect(focusedCategory()).toBe(items[items.length - 1].dataset.settingsTarget);
+    }, {
+      '#refresh-data': [400, 590, 200, 60],
+      '#clear-cache': [620, 660, 200, 60],
+    });
   });
 
   it('shows and restores the empty hint for manual EPG sources', () => {
@@ -829,6 +1014,8 @@ describe('Settings.render', () => {
     expect(container.querySelector(
       `[data-manual-epg-source] [data-playlist-id="${addedId}"]`,
     )?.textContent?.trim()).toBe('Bravo');
+    // The refresh fills the options row; it never nests a second one inside.
+    expect(container.querySelector('.manual-epg-scope-options .manual-epg-scope-options')).toBeNull();
 
     const originalPlaylist = container.querySelector<HTMLElement>(
       '#playlist-entries .settings-row[data-id="p1"]',
@@ -866,7 +1053,7 @@ describe('Settings.render', () => {
     expect(inputs[1].classList).toContain('focused');
   });
 
-  it('does not assign a source to an ambiguous legacy channel key', () => {
+  it('maps each channel to its EPG source by channel key', () => {
     const first = {
       id: 'ch1',
       name: 'Alpha',
@@ -895,9 +1082,10 @@ describe('Settings.render', () => {
     click('#save-settings');
 
     const sourceMap = storageMock.migrateCatchupEpgOffsets.mock.calls[0][2];
-    expect(sourceMap[channelKey(first)]).toBe('http://host/a.xml');
-    expect(sourceMap[channelKey(second)]).toBe('http://host/b.xml');
-    expect(sourceMap).not.toHaveProperty(legacyChannelKey(first));
+    expect(sourceMap).toEqual({
+      [channelKey(first)]: 'http://host/a.xml',
+      [channelKey(second)]: 'http://host/b.xml',
+    });
     sourceUrl.mockRestore();
   });
 
@@ -972,8 +1160,9 @@ describe('Settings.render', () => {
       ?.getAttribute('transform')).toBe('rotate(-90 60 60)');
     const breakdown = container.querySelector('.cache-usage-breakdown')!;
     expect(breakdown.previousElementSibling?.classList.contains('cache-usage-total')).toBe(true);
-    expect(breakdown.children).toHaveLength(6);
-    expect(breakdown.lastElementChild?.textContent).toBe('Search Index 3.00 MiB');
+    expect(breakdown.children).toHaveLength(7);
+    expect(breakdown.lastElementChild?.previousElementSibling?.textContent).toBe('Search Index 3.00 MiB');
+    expect(breakdown.lastElementChild?.textContent).toBe('AI Results 0 B');
     expect(breakdown.textContent).toContain('286 MiB');
     expect(breakdown.textContent).toContain('92.0 MiB');
     expect(breakdown.textContent).toContain('Channel Health');
@@ -996,7 +1185,7 @@ describe('Settings theme picker', () => {
   beforeEach(() => settings.render());
 
   it('renders a swatch per registered theme with the saved theme active', () => {
-    expect(container.querySelectorAll('.theme-swatch')).toHaveLength(20);
+    expect(container.querySelectorAll('.theme-swatch[data-theme-id]')).toHaveLength(22);
     expect(container.querySelector('.theme-swatch.active')!.getAttribute('data-theme-id')).toBe('midnight');
   });
 
@@ -1046,6 +1235,183 @@ describe('Settings theme picker', () => {
     expect(storageMock.setTheme).not.toHaveBeenCalled();
     click('#save-settings');
     expect(storageMock.setTheme).toHaveBeenCalledWith('vintage-amber');
+  });
+
+  const customTheme = (n: number, base = 'ember'): CustomTheme => ({
+    id: `custom-t${n}`,
+    name: `Theme ${n}`,
+    base,
+    seeds: {
+      mode: 'dark', accent: '#336699', background: '#101010', elevation: 1, highContrast: false,
+      focus: 'accent', glow: 1, radius: 8, font: 'default', weight: 'regular', overlayOpacity: 75, overlayBlur: true,
+      past: '#5fc99a', live: '#5fc99a', future: '#8c9cf0',
+    },
+    vars: { '--accent': '#336699' },
+  });
+  const bodyClick = (selector: string) => document.querySelector<HTMLElement>(selector)!
+    .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+  it('lists custom themes after the presets, then a New theme tile', () => {
+    state.customThemes = [customTheme(1)];
+    settings.render();
+    const keys = Array.from(container.querySelectorAll<HTMLElement>('.theme-swatch')).map(el => el.dataset.key);
+    expect(keys.slice(-2)).toEqual(['theme:custom-t1', 'theme:new']);
+    expect(container.querySelector('[data-theme-id="custom-t1"]')!.getAttribute('data-theme')).toBe('custom-t1');
+    expect(container.querySelector('[data-theme-action="customize"]')!.hasAttribute('disabled')).toBe(false);
+  });
+
+  it('keeps Customize visible but disabled with the limit explained once three themes exist', () => {
+    state.customThemes = [customTheme(1), customTheme(2), customTheme(3)];
+    settings.render();
+    expect(container.querySelector('[data-theme-new]')).toBeNull();
+    const customize = container.querySelector<HTMLButtonElement>('[data-theme-action="customize"]')!;
+    expect(customize.disabled).toBe(true);
+    expect(customize.hasAttribute('data-focusable')).toBe(false);
+    expect(container.querySelector('[data-theme-picker] .settings-item-hint')!.textContent)
+      .toBe('You can keep up to 3 custom themes. Delete one to make another.');
+  });
+
+  it('offers Edit and Delete for a selected custom theme', () => {
+    state.customThemes = [customTheme(1)];
+    settings.render();
+    click('.theme-swatch[data-theme-id="custom-t1"]');
+    expect(themeMock.previewTheme).toHaveBeenLastCalledWith('custom-t1');
+    const actions = Array.from(container.querySelectorAll<HTMLElement>('[data-theme-action]')).map(el => el.dataset.themeAction);
+    expect(actions).toEqual(['edit', 'delete']);
+  });
+
+  it('saves a customized preset as a new theme and selects it pending Save Changes', () => {
+    click('.theme-swatch[data-theme-id="arctic"]');
+    click('[data-theme-action="customize"]');
+    expect(themeMock.readPresetVars).toHaveBeenCalledWith('arctic');
+    expect(document.querySelector<HTMLInputElement>('[data-theme-name]')!.value).toBe('My theme 1');
+    bodyClick('#te-radius [data-value="16"]');
+    expect(themeMock.setDraftTheme).toHaveBeenLastCalledWith(expect.objectContaining({ '--radius': '16px' }));
+    bodyClick('[data-theme-save]');
+    expect(state.customThemes).toHaveLength(1);
+    const [saved] = state.customThemes;
+    expect(saved).toMatchObject({ name: 'My theme 1', base: 'arctic', seeds: { radius: 16 } });
+    expect(saved.vars['--radius']).toBe('16px');
+    expect(themeMock.installCustomThemes).toHaveBeenCalled();
+    expect(themeMock.previewTheme).toHaveBeenLastCalledWith(saved.id);
+    expect(container.querySelector('.theme-swatch.active')!.getAttribute('data-theme-id')).toBe(saved.id);
+    expect(storageMock.setTheme).not.toHaveBeenCalled();
+    expect(document.querySelector('.theme-editor')!.classList.contains('hidden')).toBe(true);
+  });
+
+  it('asks before discarding an edited theme', () => {
+    state.customThemes = [customTheme(1)];
+    settings.render();
+    click('.theme-swatch[data-theme-id="custom-t1"]');
+    click('[data-theme-action="edit"]');
+    bodyClick('#te-glow [data-value="2"]');
+    Focus.owner()!.handle('back');
+    expect(document.querySelector('.confirmation-title')?.textContent).toBe('Discard changes?');
+    bodyClick('.confirmation-btn.danger');
+    expect(document.querySelector('.theme-editor')!.classList.contains('hidden')).toBe(true);
+    expect(state.customThemes[0].seeds.glow).toBe(1);
+  });
+
+  const typeInto = (selector: string, text: string) => {
+    const input = document.querySelector<HTMLInputElement>(selector)!;
+    input.focus();
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return input;
+  };
+  const press = (input: HTMLElement, key: string) =>
+    input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+
+  it('shows the next default name after a typed name was saved', () => {
+    click('[data-theme-action="customize"]');
+    press(typeInto('[data-theme-name]', 'Alpha'), 'Enter');
+    bodyClick('[data-theme-save]');
+    expect(state.customThemes[0].name).toBe('Alpha');
+    click('[data-theme-new]');
+    expect(document.querySelector<HTMLInputElement>('[data-theme-name]')!.value).toBe('My theme 1');
+    bodyClick('[data-theme-save]');
+    expect(state.customThemes[1].name).toBe('My theme 1');
+  });
+
+  it('reverts a typed color code on Back and shows each picked color in the field', () => {
+    click('[data-theme-action="customize"]');
+    bodyClick('[data-color-seed="accent"]');
+    const before = document.querySelector<HTMLElement>('[data-color-seed="accent"] .theme-editor-hex')!.textContent;
+    press(typeInto('[data-theme-hex]', '00ff00'), 'Escape');
+    expect(document.querySelector<HTMLElement>('[data-color-seed="accent"] .theme-editor-hex')!.textContent).toBe(before);
+    expect(document.querySelector<HTMLInputElement>('[data-theme-hex]')!.value).toBe(before);
+
+    press(typeInto('[data-theme-hex]', '00ff00'), 'Enter');
+    expect(document.querySelector<HTMLElement>('[data-color-seed="accent"] .theme-editor-hex')!.textContent).toBe('#00FF00');
+    const cell = document.querySelector<HTMLElement>('.theme-picker-cell')!;
+    bodyClick('.theme-picker-cell');
+    expect(document.querySelector<HTMLInputElement>('[data-theme-hex]')!.value).toBe(cell.dataset.color!.toUpperCase());
+  });
+
+  it('keeps the editor open and the selection unchanged when the theme cannot be stored', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    storageMock.setCustomThemes.mockReturnValueOnce(false);
+    click('[data-theme-action="customize"]');
+    bodyClick('[data-theme-save]');
+    expect(toastMock.showToast).toHaveBeenCalledWith('The theme could not be saved because storage is full.');
+    expect(toastMock.showToast).not.toHaveBeenCalledWith('Theme saved');
+    expect(themeMock.installCustomThemes).not.toHaveBeenCalled();
+    expect(container.querySelector('.theme-swatch.active')!.getAttribute('data-theme-id')).toBe('midnight');
+    expect(document.querySelector('.theme-editor')!.classList.contains('hidden')).toBe(false);
+    expect(warn.mock.calls.some(call => call.includes('event=theme.custom.save_failed'))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it('previews the overlay blur choice', () => {
+    click('[data-theme-action="customize"]');
+    expect(document.querySelector('.theme-editor-glass')!.classList.contains('no-blur')).toBe(false);
+    bodyClick('#te-overlayBlur [data-value="false"]');
+    expect(document.querySelector('.theme-editor-glass')!.classList.contains('no-blur')).toBe(true);
+  });
+
+  it('asks before a new base replaces edited choices, and keeps them on Cancel', () => {
+    click('[data-theme-action="customize"]');
+    bodyClick('#te-radius [data-value="16"]');
+    bodyClick('#te-base [data-dropdown-trigger]');
+    bodyClick('#te-base [data-dropdown-value="ember"]');
+    expect(document.querySelector('.confirmation-title')?.textContent).toBe('Discard changes?');
+    bodyClick('.confirmation-btn:not(.danger)');
+    expect(document.querySelector<HTMLElement>('#te-base')!.dataset.value).toBe('midnight');
+    expect(document.querySelector('#te-radius .toggle-option.active')!.getAttribute('data-value')).toBe('16');
+
+    bodyClick('#te-base [data-dropdown-trigger]');
+    bodyClick('#te-base [data-dropdown-value="ember"]');
+    bodyClick('.confirmation-btn.danger');
+    expect(themeMock.readPresetVars).toHaveBeenLastCalledWith('ember');
+    expect(document.querySelector('#te-radius .toggle-option.active')!.getAttribute('data-value')).toBe('8');
+  });
+
+  it('keeps an edited theme\'s own name when its name is cleared', () => {
+    state.customThemes = [customTheme(1)];
+    settings.render();
+    click('.theme-swatch[data-theme-id="custom-t1"]');
+    click('[data-theme-action="edit"]');
+    press(typeInto('[data-theme-name]', '  '), 'Enter');
+    bodyClick('[data-theme-save]');
+    expect(state.customThemes[0].name).toBe('Theme 1');
+  });
+
+  it('does nothing to the draft preview while the editor was never opened', () => {
+    settings.dismissPrompt();
+    expect(themeMock.setDraftTheme).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the base preset when the applied custom theme is deleted', () => {
+    state.customThemes = [customTheme(1, 'ember'), customTheme(2)];
+    state.theme = 'custom-t1';
+    settings.render();
+    click('[data-theme-action="delete"]');
+    expect(document.querySelector('.confirmation-title')?.textContent).toBe('Delete "Theme 1"?');
+    bodyClick('.confirmation-btn.danger');
+    expect(state.customThemes.map(theme => theme.id)).toEqual(['custom-t2']);
+    expect(storageMock.setTheme).toHaveBeenCalledWith('ember');
+    expect(themeMock.previewTheme).toHaveBeenLastCalledWith('ember');
+    expect(container.querySelector('.theme-swatch.active')!.getAttribute('data-theme-id')).toBe('ember');
   });
 
   it('reflects the saved overlay style on the toggle', () => {
@@ -1225,6 +1591,43 @@ describe('Settings editing', () => {
     expect(activeVal()).toBe('on');
   });
 
+  it('stops AI program genres before it clears the cache, so a finishing batch writes nothing back', async () => {
+    const cancel = vi.spyOn(ProgramGenres, 'cancel');
+    click('#clear-cache');
+    settings.handleAction('left');
+    settings.handleAction('select');
+    await vi.waitFor(() => expect(cacheMock.clearAllCachedData).toHaveBeenCalled());
+    expect(cancel).toHaveBeenCalled();
+    expect(cancel.mock.invocationCallOrder[0])
+      .toBeLessThan(cacheMock.clearAllCachedData.mock.invocationCallOrder[0]);
+    cancel.mockRestore();
+  });
+
+  it('asks before turning on AI program genres, counting in the prompt', async () => {
+    let finish: (value: { programs: number; requests: number }) => void = () => undefined;
+    const estimate = vi.spyOn(ProgramGenres, 'estimate')
+      .mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const active = () => container.querySelector('#ai-program-genres .toggle-option.active')!.getAttribute('data-value');
+    click('#ai-program-genres [data-value="on"]');
+    expect(document.querySelector('.confirmation-title')?.textContent).toBe('AI program genres');
+    expect(document.querySelector('.confirmation-message')?.textContent).toBe('Checking…');
+    const confirm = document.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')!;
+    expect(confirm.disabled).toBe(true);
+    settings.handleAction('left');
+    settings.handleAction('select');
+    expect(active()).toBe('off');
+
+    click('#ai-program-genres [data-value="on"]');
+    finish({ programs: 1234, requests: 3 });
+    await vi.waitFor(() => expect(document.querySelector('.confirmation-message')?.textContent)
+      .toBe('Programs without a genre in the next 24\u00a0hours:\u00a01,234\nAbout 3\u00a0requests will be sent to your AI server.'));
+    expect(document.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')!.disabled).toBe(false);
+    settings.handleAction('left');
+    settings.handleAction('select');
+    expect(active()).toBe('on');
+    estimate.mockRestore();
+  });
+
   it('explains the cache scope and requires confirmation before clearing', async () => {
     click('#clear-cache');
     expect(document.querySelector('.confirmation-title')?.textContent).toBe('Clear cache?');
@@ -1259,9 +1662,9 @@ describe('Settings editing', () => {
       catchupDays: 0,
     }];
     let signal: AbortSignal | undefined;
-    let finish: (() => void) | null = null;
+    let finish = (): void => {};
     healthMock.checkAll.mockImplementationOnce(async (_channels, options) => {
-      signal = options.signal;
+      signal = options?.signal;
       await new Promise<void>(resolve => { finish = resolve; });
       return {
         total: 1,
@@ -1281,7 +1684,7 @@ describe('Settings editing', () => {
 
     await vi.waitFor(() => expect(signal?.aborted).toBe(true));
     expect(cacheMock.clearAllCachedData).not.toHaveBeenCalled();
-    finish?.();
+    finish();
     await vi.waitFor(() => expect(cacheMock.clearAllCachedData).toHaveBeenCalled());
   });
 
@@ -1608,6 +2011,15 @@ describe('Settings.save', () => {
     expect(onSave).toHaveBeenCalledWith('apply'); // no re-fetch
   });
 
+  it('saves the guide layout as a display-only change', () => {
+    state.playlists = [{ id: 'p1', name: 'P', url: 'http://p' }];
+    settings.render();
+    click('#guide-layout [data-value="timeline"]');
+    click('#save-settings');
+    expect(storageMock.setGuideLayout).toHaveBeenCalledWith('timeline');
+    expect(onSave).toHaveBeenCalledWith('apply');
+  });
+
   it('persists the selected app language as a display-only change', () => {
     state.playlists = [{ id: 'p1', name: 'P', url: 'http://p' }];
     settings.render();
@@ -1627,6 +2039,41 @@ describe('Settings.save', () => {
 
     expect(storageMock.setLiveReconnectAttempts).toHaveBeenCalledWith(5);
     expect(onSave).toHaveBeenCalledWith('apply');
+  });
+
+  it('saves the Video quality under Playback', () => {
+    state.playlists = [];
+    settings.render();
+    const dropdown = container.querySelector('#settings-playback #video-quality');
+    expect(dropdown).not.toBeNull();
+
+    click('#video-quality [data-dropdown-trigger]');
+    click('#video-quality [data-dropdown-value="max1080"]');
+    click('#save-settings');
+
+    expect(storageMock.setVideoQuality).toHaveBeenCalledWith('max1080');
+    expect(onSave).toHaveBeenCalledWith('apply');
+  });
+
+  it('saves the HTTP headers mode, Local proxy included', () => {
+    state.playlists = [];
+    settings.render();
+    const option = (value: string) => container.querySelector<HTMLButtonElement>(`#header-playback [data-value="${value}"]`)!;
+    expect(option('luna').classList.contains('active')).toBe(true);
+    expect(option('proxy').disabled).toBe(false);
+    expect(option('proxy').hasAttribute('data-focusable')).toBe(true);
+
+    click('#header-playback [data-value="off"]');
+    click('#save-settings');
+
+    expect(storageMock.setHeaderPlayback).toHaveBeenCalledWith('off');
+    expect(onSave).toHaveBeenCalledWith('apply');
+
+    click('#header-playback [data-value="proxy"]');
+    click('#save-settings');
+
+    expect(storageMock.setHeaderPlayback).toHaveBeenLastCalledWith('proxy');
+    expect(state.headerPlayback).toBe('proxy');
   });
 
   it('saves playlist and guide refresh intervals without forcing a data reload', () => {
@@ -1712,6 +2159,568 @@ describe('Settings.save', () => {
     (container.querySelector('#assrt-key') as HTMLInputElement).value = 'AZ';
     click('#save-settings');
     expect(storageMock.getOnlineSubtitleConfig().assrt.apiKey).toBe('AZ');
+  });
+
+  it('saves the AI endpoint and limits, and forgets detected capabilities for a new model', () => {
+    state.llm = {
+      ...defaultLlmConfig(),
+      capabilities: { signature: 'x', structured: 'json_schema', effort: '', thinkingFields: false, maxCompletionTokens: false, maxOutputTokens: 0, checkedAt: 1 },
+    };
+    settings.render();
+    click('#ai-enabled [data-value="on"]');
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    field('ai-base-url').value = ' http://host:8080/v1 ';
+    field('ai-api-key').value = 'k1';
+    field('ai-model').value = 'm1';
+    field('ai-extra-headers').value = 'api-key: k2';
+    click('#ai-context-size [data-dropdown-value="8192"]');
+    click('#ai-daily-requests [data-dropdown-value="500"]');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: true,
+      baseUrl: 'http://host:8080/v1',
+      apiKey: 'k1',
+      model: 'm1',
+      extraHeaders: 'api-key: k2',
+      contextTokens: 8192,
+      dailyRequestCap: 500,
+      dailyTokenCap: 0,
+      capabilities: null,
+    }));
+  });
+
+  it('shows today\'s AI usage', () => {
+    settings.render();
+    expect(container.querySelector('#ai-usage')?.textContent).toBe('Today: Requests 3 · Tokens 1,234');
+  });
+
+  it('tests the AI connection with the unsaved form values', async () => {
+    llmMock.testConnection.mockResolvedValue({ models: ['m0', 'm1'], capabilities: {} });
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = 'http://host:8080/v1';
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = 'm1';
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 2 models'));
+    expect(llmMock.testConnection).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: 'http://host:8080/v1', model: 'm1' }));
+    expect(container.querySelector('#ai-status')?.classList.contains('ok')).toBe(true);
+    expect(storageMock.setLlmConfig).not.toHaveBeenCalled();
+  });
+
+  it('fits Context size to what the server reports, keeping a smaller choice', async () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1' };
+    settings.render();
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const test = async (contextTokens: number, expected: string): Promise<void> => {
+      llmMock.testConnection.mockResolvedValueOnce({ models: ['m1'], capabilities: {}, contextTokens });
+      const calls = llmMock.testConnection.mock.calls.length;
+      click('#ai-test-connection');
+      await vi.waitFor(() => expect(llmMock.testConnection).toHaveBeenCalledTimes(calls + 1));
+      await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+      expect(size()).toBe(expected);
+    };
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = 'm1';
+    // A LAN server that reported nothing starts at the LAN default.
+    expect(size()).toBe('8192');
+
+    await test(262144, '128000');
+    await test(8192, '8192');
+    // A size Test connection set may rise again for a larger server.
+    await test(40960, '32000');
+    // Below every preset, the smallest one is closest.
+    await test(1024, '2048');
+
+    // A size the user picks stays when a server reports more.
+    container.querySelector<HTMLElement>('#ai-context-size [data-dropdown-value="4096"]')!.click();
+    expect(size()).toBe('4096');
+    await test(40960, '4096');
+
+    // The detected size is saved, so a later session may raise it too.
+    await test(2048, '2048');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({
+      contextTokens: 2048,
+      detectedContextTokens: 2048,
+    }));
+  });
+
+  it('shows 8192 as the default Context size for a LAN server and 16000 online, until one is picked', () => {
+    settings.render();
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const address = (url: string): void => {
+      const input = container.querySelector<HTMLInputElement>('#ai-base-url')!;
+      input.value = url;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    expect(size()).toBe('16000');
+    address('192.168.1.10:8080/v1');
+    expect(size()).toBe('8192');
+    address('https://api.host.test/v1');
+    expect(size()).toBe('16000');
+    address('http://127.0.0.1:8080/v1');
+    expect(size()).toBe('8192');
+    // Saved as the default, so it keeps following the server.
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ contextTokens: 0 }));
+
+    // A size picked in the form stays whatever the address.
+    container.querySelector<HTMLElement>('#ai-context-size [data-dropdown-value="16000"]')!.click();
+    address('http://192.168.1.11:8080/v1');
+    expect(size()).toBe('16000');
+  });
+
+  it('shows the LAN default for a saved LAN server that reported no context', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1' };
+    settings.render();
+    expect(container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value).toBe('8192');
+  });
+
+  it('drops a Context size learned from one server when the address moves to another', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1', model: 'm1', contextTokens: 32000, detectedContextTokens: 32000 };
+    settings.render();
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const address = (url: string): void => {
+      const input = container.querySelector<HTMLInputElement>('#ai-base-url')!;
+      input.value = url;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    expect(size()).toBe('32000');
+    address('https://api.host.test/v1');
+    expect(size()).toBe('16000');
+    address('192.168.1.10:8080/v1');
+    expect(size()).toBe('32000');
+    address('http://192.168.1.11:8080/v1');
+    expect(size()).toBe('8192');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ contextTokens: 0, detectedContextTokens: 0 }));
+  });
+
+  it('does not keep a size Test connection read once the address or model changes', async () => {
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const type = (id: string, value: string): void => {
+      const input = container.querySelector<HTMLInputElement>(id)!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const test = async (): Promise<void> => {
+      llmMock.testConnection.mockResolvedValueOnce({ models: ['m1'], capabilities: {}, contextTokens: 32768 });
+      click('#ai-test-connection');
+      await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+      expect(size()).toBe('32000');
+    };
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'https://api.host.test/v1', model: 'm1' };
+    settings.render();
+    await test();
+    type('#ai-base-url', 'http://192.168.1.20:8080/v1');
+    expect(size()).toBe('8192');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ contextTokens: 0, detectedContextTokens: 0 }));
+
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'https://api.host.test/v1', model: 'm1' };
+    settings.render();
+    await test();
+    type('#ai-model', 'm2');
+    expect(size()).toBe('16000');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'm2', contextTokens: 0, detectedContextTokens: 0 }));
+  });
+
+  it('shows and saves the default for another model on the server a size was learned from, and the learned size again for its model', () => {
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const model = (value: string): void => {
+      const input = container.querySelector<HTMLInputElement>('#ai-model')!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1', model: 'm1', contextTokens: 32000, detectedContextTokens: 32000 };
+    settings.render();
+    expect(size()).toBe('32000');
+    model('m2');
+    expect(size()).toBe('8192');
+    model('m1');
+    expect(size()).toBe('32000');
+    model('m2');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'm2', contextTokens: 0, detectedContextTokens: 0 }));
+
+  });
+
+  it('drops a test\'s size for another model to the default, not to a size learned for the first model', async () => {
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1', model: 'm1', contextTokens: 32000, detectedContextTokens: 32000 };
+    settings.render();
+    llmMock.testConnection.mockResolvedValueOnce({ models: ['m1'], capabilities: {}, contextTokens: 16384 });
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+    expect(size()).toBe('16000');
+    const input = container.querySelector<HTMLInputElement>('#ai-model')!;
+    input.value = 'm2';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(size()).toBe('8192');
+  });
+
+  it('keeps a picked size for another model on the server', () => {
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    const model = (value: string): void => {
+      const input = container.querySelector<HTMLInputElement>('#ai-model')!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1', model: 'm1', contextTokens: 4096, detectedContextTokens: 32000 };
+    settings.render();
+    model('m2');
+    expect(size()).toBe('4096');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'm2', contextTokens: 4096 }));
+  });
+
+  it('keeps 16000 picked for a LAN server, shown and saved, whatever the address', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://192.168.1.10:8080/v1', contextTokens: 16000 };
+    settings.render();
+    const size = (): string | undefined => container.querySelector<HTMLElement>('#ai-context-size')?.dataset.value;
+    expect(size()).toBe('16000');
+    const input = container.querySelector<HTMLInputElement>('#ai-base-url')!;
+    input.value = 'http://192.168.1.11:8080/v1';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(size()).toBe('16000');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ contextTokens: 16000 }));
+  });
+
+  it('names the AI connection failure', async () => {
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = 'm1';
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('auth', 'HTTP 401', 401));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Invalid API key'));
+    expect(container.querySelector('#ai-status')?.classList.contains('err')).toBe(true);
+
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('config', 'HTTP 404', 404, 0, 'address'));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent)
+      .toBe('Check the server URL. It usually ends in /v1.'));
+
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('config', 'HTTP 404', 404));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Model not found'));
+
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('config', 'HTTP 400', 400, 0, 'model'));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Model not found'));
+
+    // A working key the account may not use for this model is not "Invalid API key".
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('config', 'HTTP 403', 403, 0, 'permission'));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Server error (403)'));
+
+    llmMock.testConnection.mockRejectedValueOnce(new LlmError('rate', 'HTTP 429', 429));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent)
+      .toBe('Rate limit or quota reached. Try again later.'));
+
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = 'http://host:8080/v1';
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = '';
+    llmMock.listModels.mockResolvedValueOnce([]);
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent)
+      .toBe('Enter the server URL and model first.'));
+  });
+
+  it('reports a working model as connected even when the server lists it under another name', async () => {
+    llmMock.testConnection.mockResolvedValue({ models: ['m1:latest'], capabilities: {} });
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = 'm1';
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+  });
+
+  it('fills in the model when a server with an empty model serves exactly one', async () => {
+    llmMock.listModels.mockResolvedValueOnce(['m1']);
+    llmMock.testConnection.mockResolvedValueOnce({ models: ['m1'], capabilities: {} });
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = 'http://host:8080/v1';
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = '';
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+    expect(container.querySelector<HTMLInputElement>('#ai-model')!.value).toBe('m1');
+    expect(llmMock.testConnection).toHaveBeenCalledWith(expect.objectContaining({ model: 'm1' }));
+  });
+
+  it('still asks for a model when the server serves several, or none can be listed', async () => {
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = 'http://host:8080/v1';
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = '';
+    llmMock.listModels.mockResolvedValueOnce(['m1', 'm2']);
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Enter the server URL and model first.'));
+    expect(container.querySelector<HTMLInputElement>('#ai-model')!.value).toBe('');
+    expect(llmMock.testConnection).not.toHaveBeenCalled();
+
+    llmMock.listModels.mockRejectedValueOnce(new LlmError('network', 'Request failed'));
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Can’t reach the server'));
+  });
+
+  it('runs one connection test at a time', async () => {
+    let finish!: () => void;
+    llmMock.testConnection.mockImplementation(() => new Promise((resolve) => {
+      finish = () => resolve({ models: [], capabilities: {} });
+    }));
+    settings.render();
+    click('#ai-test-connection');
+    click('#ai-test-connection');
+    expect(llmMock.testConnection).toHaveBeenCalledTimes(1);
+    const button = container.querySelector('#ai-test-connection')!;
+    expect(button.classList.contains('is-busy')).toBe(true);
+    expect(button.hasAttribute('data-focusable')).toBe(true);
+    finish();
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected'));
+    expect(button.classList.contains('is-busy')).toBe(false);
+  });
+
+  it('keeps the D-pad on Test connection while it checks and after', async () => {
+    let finish: (value: { models: string[]; capabilities: object }) => void = () => undefined;
+    llmMock.testConnection.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = 'm1';
+    const focused = () => container.querySelector<HTMLElement>('[data-focusable].focused')?.id;
+    container.querySelector('#ai-test-connection')!.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    settings.handleAction('select');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Checking…'));
+    expect(focused()).toBe('ai-test-connection');
+    // OK while it checks starts no second test.
+    settings.handleAction('select');
+    expect(llmMock.testConnection).toHaveBeenCalledTimes(1);
+    finish({ models: ['m1'], capabilities: {} });
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected · 1 model'));
+    expect(focused()).toBe('ai-test-connection');
+  });
+
+  it('adds a missing http:// and saves what the connection test detected', async () => {
+    const signature = capabilitySignature({ ...defaultLlmConfig(), baseUrl: 'http://192.168.1.5:11434/v1', model: 'm1' });
+    const tested: LlmCapabilities = { signature, structured: 'json_object', effort: '', thinkingFields: true, maxCompletionTokens: false, maxOutputTokens: 0, checkedAt: 2 };
+    llmMock.testConnection.mockResolvedValue({ models: [], capabilities: tested });
+    state.llm = {
+      ...defaultLlmConfig(),
+      baseUrl: 'http://192.168.1.5:11434/v1',
+      model: 'm1',
+      capabilities: { ...tested, structured: 'prompt', checkedAt: 1 },
+    };
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = '192.168.1.5:11434/v1';
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected'));
+    expect(llmMock.testConnection).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: 'http://192.168.1.5:11434/v1' }));
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({
+      baseUrl: 'http://192.168.1.5:11434/v1',
+      capabilities: tested,
+    }));
+
+    // A later save must not bring the old test back over what requests learned since.
+    const learned = { ...tested, maxCompletionTokens: true, checkedAt: 3 };
+    state.llm = { ...state.llm, capabilities: learned };
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({ capabilities: learned }));
+  });
+
+  it('clears a saved key from the form when the address moves to another server, and restores it on return', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1', model: 'm1', apiKey: 'k1', extraHeaders: 'api-key: k2' };
+    settings.render();
+    const url = container.querySelector<HTMLInputElement>('#ai-base-url')!;
+    const key = container.querySelector<HTMLInputElement>('#ai-api-key')!;
+    const headers = container.querySelector<HTMLInputElement>('#ai-extra-headers')!;
+    const type = (value: string) => {
+      url.value = value;
+      url.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    type('http://host:8080/v1/');
+    expect(key.value).toBe('k1');
+    type('other.lan:8080/v1');
+    expect([key.value, headers.value]).toEqual(['', '']);
+    type('host:8080/v1');
+    expect([key.value, headers.value]).toEqual(['k1', 'api-key: k2']);
+    type('other.lan:8080/v1');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({ apiKey: '', extraHeaders: '' }));
+  });
+
+  it('keeps the saved key from a new server even when the headers were edited first', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'https://api.host.test/v1', model: 'm1', apiKey: 'k1', extraHeaders: '' };
+    settings.render();
+    const url = container.querySelector<HTMLInputElement>('#ai-base-url')!;
+    const headers = container.querySelector<HTMLInputElement>('#ai-extra-headers')!;
+    headers.value = 'X-Org: o1';
+    url.value = 'http://192.168.1.5:8080/v1';
+    url.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(container.querySelector<HTMLInputElement>('#ai-api-key')!.value).toBe('');
+    expect(headers.value).toBe('X-Org: o1');
+  });
+
+  it('shows phone-saved AI and subtitle values without discarding edits made on the TV', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1', model: 'm1', apiKey: 'k1' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    field('subdl-key').value = 'typed-on-tv';
+    click('#ai-enabled [data-value="on"]');
+
+    state.llm = { ...state.llm, model: 'm2', apiKey: 'k2' };
+    state.onlineSubtitles = { ...state.onlineSubtitles, preferredLanguage: 'zh-CN', subdl: { apiKey: 'from-phone' } };
+    settings.applyExternalChanges({ subtitles: true, ai: true });
+
+    expect(field('ai-model').value).toBe('m2');
+    expect(field('ai-api-key').value).toBe('k2');
+    expect(field('subdl-key').value).toBe('typed-on-tv');
+    expect(container.querySelector<HTMLElement>('#os-pref-lang')!.dataset.value).toBe('zh-CN');
+    expect(container.querySelector('#ai-enabled .toggle-option.active')?.getAttribute('data-value')).toBe('on');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({ model: 'm2', apiKey: 'k2', enabled: true }));
+  });
+
+  it('keeps a cleared key restorable across a phone change on the same server', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1', model: 'm1', apiKey: 'k1' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    const typeUrl = (value: string) => {
+      field('ai-base-url').value = value;
+      field('ai-base-url').dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    typeUrl('http://other.lan:8080/v1');
+    expect(field('ai-api-key').value).toBe('');
+    // The phone changes only the model, on the same server.
+    state.llm = { ...state.llm, model: 'm2' };
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    typeUrl('http://host:8080/v1');
+    expect(field('ai-api-key').value).toBe('k1');
+  });
+
+  it('drops a key typed on the TV when the phone moves the endpoint to another server', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1', model: 'm1', apiKey: 'k1' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    field('ai-api-key').value = 'typed-on-tv';
+    state.llm = { ...state.llm, baseUrl: 'http://other.lan:8080/v1', apiKey: '' };
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    expect(field('ai-base-url').value).toBe('http://other.lan:8080/v1');
+    expect(field('ai-api-key').value).toBe('');
+  });
+
+  it('keeps a phone key out of a form whose address was typed for another server', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host-a:8080/v1', model: 'm1', apiKey: 'kA' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    const typeUrl = (value: string) => {
+      field('ai-base-url').value = value;
+      field('ai-base-url').dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    typeUrl('http://host-b:8080/v1');
+    // The phone moves the endpoint to C with a new key.
+    state.llm = { ...state.llm, baseUrl: 'http://host-c:8080/v1', apiKey: 'kC', extraHeaders: 'api-key: hC' };
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    expect(field('ai-base-url').value).toBe('http://host-b:8080/v1');
+    expect([field('ai-api-key').value, field('ai-extra-headers').value]).toEqual(['', '']);
+    // Typing the phone's server brings its key back; leaving it clears it again.
+    typeUrl('host-c:8080/v1');
+    expect([field('ai-api-key').value, field('ai-extra-headers').value]).toEqual(['kC', 'api-key: hC']);
+    typeUrl('http://host-b:8080/v1');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenLastCalledWith(expect.objectContaining({
+      baseUrl: 'http://host-b:8080/v1', apiKey: '', extraHeaders: '',
+    }));
+  });
+
+  it('keeps a key the phone adds for the saved server out of an address typed for another', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host-a:8080/v1', model: 'm1', apiKey: '' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    field('ai-base-url').value = 'http://host-b:8080/v1';
+    field('ai-base-url').dispatchEvent(new Event('input', { bubbles: true }));
+    state.llm = { ...state.llm, apiKey: 'kA2' };
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    expect(field('ai-api-key').value).toBe('');
+  });
+
+  it('keeps a key typed beside an address also typed here when the phone saves that same server', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host-a:8080/v1', model: 'm1', apiKey: 'kA' };
+    settings.render();
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    field('ai-base-url').value = 'http://host-c:8080/v1';
+    field('ai-base-url').dispatchEvent(new Event('input', { bubbles: true }));
+    field('ai-api-key').value = 'kC';
+    state.llm = { ...state.llm, baseUrl: 'http://host-c:8080/v1', apiKey: '' };
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    expect(field('ai-api-key').value).toBe('kC');
+  });
+
+  it('keeps an open subtitle-language menu open with focus in it when the phone changes the language', () => {
+    settings.render();
+    const dd = container.querySelector<HTMLElement>('#os-pref-lang')!;
+    click('#os-pref-lang [data-dropdown-trigger]');
+    expect(dd.classList.contains('open')).toBe(true);
+    state.onlineSubtitles = { ...state.onlineSubtitles, preferredLanguage: 'zh-CN' };
+    settings.applyExternalChanges({ subtitles: true, ai: false });
+    expect(dd.classList.contains('open')).toBe(true);
+    expect(dd.dataset.value).toBe('zh-CN');
+    expect(dd.querySelector('.dropdown-option.active')?.getAttribute('data-dropdown-value')).toBe('zh-CN');
+  });
+
+  it('keeps the AI connection result when the phone changes only subtitles', async () => {
+    llmMock.testConnection.mockResolvedValueOnce({ models: [], capabilities: {} });
+    settings.render();
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected'));
+    settings.applyExternalChanges({ subtitles: true, ai: false });
+    expect(container.querySelector('#ai-status')?.textContent).toBe('Connected');
+    settings.applyExternalChanges({ subtitles: false, ai: true });
+    expect(container.querySelector('#ai-status')?.textContent).toBe('');
+  });
+
+  it('puts the extra headers before Test connection, so a test uses them', () => {
+    settings.render();
+    const headers = container.querySelector('#ai-extra-headers')!;
+    const test = container.querySelector('#ai-test-connection')!;
+    expect(headers.compareDocumentPosition(test) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('ignores a connection test that outlives the form it ran on', async () => {
+    let finish!: () => void;
+    const tested = { signature: 'x', structured: 'json_object' as const, effort: '', thinkingFields: false, maxCompletionTokens: false, maxOutputTokens: 0, checkedAt: 2 };
+    llmMock.testConnection.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ models: [], capabilities: tested });
+    }));
+    state.llm = { ...state.llm, capabilities: null };
+    settings.render();
+    click('#ai-test-connection');
+    settings.render();
+    const button = container.querySelector('#ai-test-connection')!;
+    expect(button.hasAttribute('disabled')).toBe(false);
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(container.querySelector('#ai-status')?.textContent).toBe('');
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({ capabilities: null }));
+  });
+
+  it('forgets a finished connection test when the form is rendered again', async () => {
+    const config = { ...defaultLlmConfig(), baseUrl: 'http://ai.test/v1', model: 'm1' };
+    const tested = { signature: `${config.baseUrl}|${config.model}`, structured: 'json_object' as const, effort: '', thinkingFields: false, maxCompletionTokens: false, maxOutputTokens: 0, checkedAt: 2 };
+    llmMock.testConnection.mockResolvedValueOnce({ models: [], capabilities: tested });
+    state.llm = config;
+    settings.render();
+    click('#ai-test-connection');
+    await vi.waitFor(() => expect(container.querySelector('#ai-status')?.textContent).toBe('Connected'));
+    settings.render();
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({ capabilities: null }));
+  });
+
+  it('saves a cleared server URL and model as not configured', () => {
+    state.llm = { ...defaultLlmConfig(), baseUrl: 'http://host:8080/v1', model: 'm1' };
+    settings.render();
+    container.querySelector<HTMLInputElement>('#ai-base-url')!.value = '';
+    container.querySelector<HTMLInputElement>('#ai-model')!.value = '';
+    click('#save-settings');
+    expect(storageMock.setLlmConfig).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: '', model: '' }));
   });
 });
 
@@ -2693,11 +3702,15 @@ describe('Settings Xtream Live categories', () => {
     picker()!.querySelector<HTMLElement>('[data-category-id="c2"]')!
       .dispatchEvent(new MouseEvent('click', { bubbles: true }));
     Focus.owner()!.handle('yellow');
+    storageMock.setLiveCategorySnapshot.mockClear();
     container.querySelector<HTMLInputElement>('#xtream-entries .xtream-username')!.value = 'u2';
 
     click('#save-settings');
 
     expect(savedXtream()[0].xtream?.liveCategories).toBeUndefined();
+    expect(storageMock.setLiveCategorySnapshot).not.toHaveBeenCalledWith('x1', expect.objectContaining({
+      knownIds: ['c1', 'c2', 'c3'], announcedIds: [],
+    }));
   });
 
   it('keeps the reviewed snapshot when the account is re-pointed before the picker opens', async () => {
@@ -2754,5 +3767,113 @@ describe('Settings Xtream Live categories', () => {
     expect(storageMock.setLiveCategorySnapshot).not.toHaveBeenCalled();
     click('#save-settings');
     expect(savedXtream()[0].xtream?.liveCategories).toEqual({ mode: 'include', ids: ['c1'] });
+  });
+});
+
+describe('Settings re-render', () => {
+  const XSS = '<img src=x onerror=alert(1)>';
+  const hover = (el: Element) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+  const reopen = () => {
+    container.classList.add('view');
+    hide(container);
+    settings.render();
+    show(container);
+  };
+
+  beforeEach(() => {
+    state.playlists = [
+      { id: 'p1', name: 'Alpha', url: 'http://host/a', source: 'url' },
+      { id: 'x1', name: 'Bravo', url: 'http://host/b', source: 'xtream', xtream: { username: 'u', password: 'p' } },
+    ];
+    state.manualEpgSources = [{ url: 'http://host/g.xml', playlistIds: [] }];
+  });
+
+  it('keeps every control node, so focus and listeners survive', () => {
+    settings.render();
+    const selectors = [
+      '#save-settings', '.playlist-url', '.xtream-password', '.manual-epg-url',
+      '.theme-swatch', '.settings-nav-item', '#app-language .dropdown-trigger',
+      '#auto-play .toggle-option', '#playlist-entries .source-toggle', '.settings-scroll',
+    ];
+    const before = selectors.map(s => container.querySelector(s));
+    expect(before.every(Boolean)).toBe(true);
+
+    settings.render();
+    expect(selectors.map(s => container.querySelector(s))).toEqual(before);
+    selectors.forEach((s, i) => expect(container.querySelector(s), s).toBe(before[i]));
+  });
+
+  // A render reopens Settings: even the field being typed in shows what is stored.
+  it('drops the text being typed when it renders', () => {
+    settings.render();
+    const url = container.querySelector<HTMLInputElement>('.playlist-url')!;
+    hover(url);
+    settings.handleAction('select');
+    expect(document.activeElement).toBe(url);
+    url.value = 'http://host/typing';
+
+    settings.render();
+    expect(container.querySelector('.playlist-url')).toBe(url);
+    expect(url.value).toBe('http://host/a');
+  });
+
+  it('shows the stored values again when reopened, dropping unsaved edits', () => {
+    settings.render();
+    const name = container.querySelector<HTMLInputElement>('.playlist-name')!;
+    name.value = 'Edited';
+    click('#auto-play [data-value="on"]');
+    click('#add-playlist');
+    click('#add-xtream');
+    expect(container.querySelectorAll('#playlist-entries [data-source-entry]')).toHaveLength(2);
+
+    reopen();
+    expect(container.querySelector('.playlist-name')).toBe(name);
+    expect(name.value).toBe('Alpha');
+    expect(container.querySelector('#auto-play .toggle-option.active')?.getAttribute('data-value'))
+      .toBe('off');
+    expect(container.querySelectorAll('#playlist-entries [data-source-entry]')).toHaveLength(1);
+    expect(container.querySelectorAll('#xtream-entries .xtream-card')).toHaveLength(1);
+  });
+
+  it('follows a stored value that changed since the field was edited', () => {
+    settings.render();
+    const name = container.querySelector<HTMLInputElement>('.playlist-name')!;
+    name.value = 'Edited';
+    reopen();
+    state.playlists = [{ ...state.playlists[0], name: 'Charlie' }, state.playlists[1]];
+    reopen();
+    expect(name.value).toBe('Charlie');
+  });
+
+  it('renders markup in source names and URLs as text everywhere', () => {
+    state.playlists = [
+      { id: 'p1', name: XSS, url: `http://host/a?${XSS}`, source: 'url' },
+      { id: 'x1', name: XSS, url: `http://host/b?${XSS}`, source: 'xtream', xtream: { username: XSS, password: XSS } },
+    ];
+    state.manualEpgSources = [{ url: `http://host/g.xml?${XSS}`, playlistIds: ['p1'] }];
+    settings.render();
+    settings.render();
+    click('#add-epg-source');
+    click('#add-xtream');
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector<HTMLInputElement>('.playlist-name')!.value).toBe(XSS);
+    expect(container.querySelector<HTMLInputElement>('.xtream-name')!.value).toBe(XSS);
+    expect(container.querySelector<HTMLInputElement>('.manual-epg-url')!.value)
+      .toBe(`http://host/g.xml?${XSS}`);
+    const scopes = Array.from(container.querySelectorAll('.manual-epg-source'))
+      .map(row => row.querySelector('[data-playlist-id="p1"]')!.textContent!.trim());
+    expect(scopes).toEqual([XSS, XSS]);
+  });
+
+  it('builds an added playlist row and its header as text, not markup', () => {
+    state.playlists = [];
+    state.messages = { 'settings.name': XSS, 'settings.playlistDefault': XSS };
+    settings.render();
+    click('#add-playlist');
+
+    expect(container.querySelector('#playlist-entries img')).toBeNull();
+    expect(container.querySelector('.playlist-header-row label')!.textContent).toBe(XSS);
+    expect(container.querySelector<HTMLInputElement>('.playlist-name')!.value).toBe(XSS);
   });
 });

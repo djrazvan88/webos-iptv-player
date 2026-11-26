@@ -1,6 +1,6 @@
 /* Search results: a query box over Channels / Programs / Movies / Series.
    The poster rails reuse the shared catalog tile/poster visuals; these are the
-   search-only bits (the query box and the M3U vertical channel list). */
+   search-only bits (the query box, the program list, and the virtual rails). */
 .search-view {
   width: 1920px;
   height: 100%;
@@ -10,12 +10,11 @@
 }
 /* Rails bleed to both screen edges, posters resting on the left keyline;
    other results keep the view's margins. */
-.search-view:not(.search-lists) .catalog-rail-track {
+.search-view .catalog-rail-track {
   margin-left: -80px;
   margin-right: -80px;
   padding-left: 80px;
 }
-.search-view:not(.search-lists) .catalog-rail-track::-webkit-scrollbar-track { margin-left: 80px; }
 .search-bar { margin-bottom: 32px; }
 .search-input {
   width: 100%;
@@ -25,12 +24,34 @@
   color: var(--text-primary);
   background: var(--catalog-surface);
   border: 3px solid var(--catalog-control);
-  border-radius: 12px;
+  border-radius: calc(var(--radius) * 1.5);
   outline: none;
 }
-.search-input.focused { border-color: var(--accent, #3ea6ff); }
+.search-input.focused { border-color: var(--focus-ring); }
 .search-results { display: block; }
 .search-empty { margin-top: 40px; }
+/* Movies and series are still loading under the channel and program results. */
+.search-loading-more { margin-top: 12px; }
+/* Names what else was searched in a band below the results, outside the
+   scroller, which gives the band its bottom padding: it shows wherever focus
+   is and covers no result. */
+.search-view.search-view-hinted {
+  height: calc(100% - 64px * var(--font-scale));
+  padding-bottom: 0;
+}
+/* Sized like the app's bottom legend bars (.edit-hints.catalog-manage-hints),
+   growing with the text size. */
+.catalog-hint.search-expanded {
+  position: absolute;
+  left: 80px;
+  right: 80px;
+  bottom: 0;
+  height: calc(64px * var(--font-scale));
+  line-height: calc(64px * var(--font-scale));
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 
 .search-virtual-section { margin-bottom: 28px; }
 
@@ -43,35 +64,6 @@
   overflow-anchor: none;
 }
 
-/* M3U-only results are one or two vertical lists that own the whole view, so
-   they share its height and bottom padding instead of stopping at the cap
-   above: a lone Channels list fills the screen, and with Programs alongside
-   it the two shrink in proportion to their contents. */
-.search-view.search-lists { padding-bottom: 0; }
-.search-lists .search-results {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-}
-.search-lists .search-virtual-section {
-  display: flex;
-  flex-direction: column;
-  flex: 0 1 auto;
-  min-height: 0;
-}
-.search-lists .search-virtual-section:last-child { margin-bottom: 0; }
-.search-lists .search-virtual-scroll {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: none;
-}
-.search-lists-mixed .search-channels {
-  flex-shrink: 0;
-  max-height: 462px;
-}
-.search-lists-mixed .search-channels .search-virtual-scroll {
-  max-height: 420px;
-}
 .search-virtual-list-spacer,
 .search-virtual-rail-spacer {
   position: relative;
@@ -84,12 +76,13 @@
 }
 /* Rail cells are absolutely positioned, so the spacer carries the row height:
    poster tile (330 + 10 margin + 31 name line) by default, and the shorter
-   landscape channel tile (124 logo) for the channel rail. */
+   landscape channel tile (124 logo) for the channel rail. The name line
+   (22px at line-height 1.4) grows with the text size. */
 .search-virtual-rail-spacer {
   flex: 0 0 auto;
-  height: 371px;
+  height: calc(340px + 31px * var(--font-scale));
 }
-.search-channel-rail .search-virtual-rail-spacer { height: 165px; }
+.search-channel-rail .search-virtual-rail-spacer { height: calc(134px + 31px * var(--font-scale)); }
 .search-virtual-rail-cell {
   position: absolute;
   top: 0;
@@ -101,62 +94,25 @@
 .search-channel-tile .catalog-poster-wrap { height: 124px; }
 .search-channel-tile .catalog-poster { object-fit: contain; }
 
-/* M3U-only Search: a vertical list of channel rows (Xtream uses the poster
-   rails above). */
-.search-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.search-channels { margin-bottom: 28px; }
-.search-channel-row {
-  display: flex;
-  align-items: center;
-  gap: 24px;
-  padding: 12px 20px;
-  border: 2px solid transparent;
-  border-radius: 8px;
-  cursor: pointer;
-}
-.search-channel-row.focused {
-  background: var(--bg-tertiary);
-  border-color: var(--focus-ring);
-}
-.search-row-logo {
-  width: 84px;
-  height: 52px;
-  object-fit: contain;
-  flex: none;
-  background: rgba(255, 255, 255, 0.06);
-  border-radius: 4px;
-}
-.search-row-logo-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 26px;
-  font-weight: 700;
-  color: var(--text-secondary);
-}
-.search-row-name {
-  font-size: 30px;
-  color: var(--text-primary);
-}
-
 .search-programs { margin: 0 0 28px; }
 .search-program-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+/* Fixed height: the list is virtualized, so programRowStride() in search.ts
+   must stay this height plus the 8px row gap. The 69px is the time column's
+   two lines or the title and subtitle lines, which grow with the text size;
+   the 32px is the padding, border, and subtitle margin, which don't. */
 .search-program-row {
   display: flex;
   align-items: center;
   gap: 24px;
-  min-height: 72px;
+  box-sizing: border-box;
+  height: calc(32px + 69px * var(--font-scale));
   padding: 12px 20px;
   border: 2px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--catalog-surface);
   cursor: pointer;
 }
@@ -165,7 +121,7 @@
   background: var(--bg-tertiary);
 }
 .search-program-time {
-  width: 150px;
+  width: calc(150px * var(--font-scale));
   flex: none;
   font-size: 21px;
   line-height: 1.35;
@@ -190,17 +146,26 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The AI mark before a translated title grows with the title, as a label's mark does. */
+.search-program-title .ai-icon.is-title-mark {
+  font-size: 1em;
+  vertical-align: -0.15em;
+}
+/* The AI mark before an AI genre sits as close as the separator's spaces. */
+.search-program-channel .ai-icon {
+  margin-right: 0.25em;
+}
 .search-program-action {
   flex: none;
   padding: 8px 14px;
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   font-size: 20px;
   color: var(--text-primary);
   background: var(--catalog-control);
 }
 .search-program-row.state-live .search-program-action {
   color: #fff;
-  background: var(--accent);
+  background: var(--accent-dim);
 }
 
 /* Recent searches: a translucent panel hung from the tab bar's empty search
@@ -227,7 +192,7 @@
   background: rgb(var(--catalog-hero-scrim-rgb) / 0.82);
   backdrop-filter: blur(24px);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: calc(var(--radius) * 1.5);
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
 }
 /* Fades in once the search box has slid open (a display toggle restarts it). */
@@ -308,4 +273,49 @@
   box-shadow:
     0 0 0 3px rgb(var(--danger-rgb) / 0.24),
     0 0 20px rgb(var(--danger-rgb) / 0.35);
+}
+
+/* AI search: a compact action at the right of the results' first line, which
+   it shares with the first section heading, or with the AI summary or the
+   failure note when one shows; it takes no row of its own. */
+.search-ask { position: relative; }
+/* Centered on the first heading's line (.catalog-rail-title: 30px type, 42px
+   line), whatever the text size. */
+.search-ask-anchor {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  max-width: 45%;
+  height: calc(42px * var(--font-scale));
+}
+.btn.search-ask-action { min-width: 0; max-width: 100%; }
+/* Drawn like the same icon in the Settings sidebar and the rails' Manage pencil;
+   the AI summary starts with it too, as the button's label does. */
+.search-ask-summary .catalog-action-icon {
+  margin-right: 12px;
+  color: var(--text-primary);
+  vertical-align: -3px;
+}
+.search-ask-action .catalog-action-icon svg,
+.search-ask-summary .catalog-action-icon svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+.search-ask-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-ask-line {
+  max-width: 52%;
+  min-height: calc(40px * var(--font-scale));
+  margin: 0 0 24px;
+  font-size: 26px;
+  color: var(--text-secondary);
 }

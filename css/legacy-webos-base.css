@@ -23,8 +23,8 @@ html.q-scroll-end-padding .epg-date-list::after { content: ''; flex: 0 0 1px; wi
 html.q-scroll-end-padding .catalog-rail-track::after { content: ''; flex: 0 0 1px; width: 1px; height: 1px; margin-left: -9px; margin-right: -12px; }
 html.q-scroll-end-padding .playlist-tabs.epg-playlist-tabs::after { content: ''; flex: 0 0 1px; width: 1px; height: 1px; margin-left: 9px; margin-right: -12px; }
 html.q-scroll-end-padding .playlist-tabs.parental-tabs::after { content: none; }
+html.q-scroll-end-padding #view-series [data-rail-key="continue"] .catalog-rail-track::after { content: ''; flex: 0 0 1px; width: 1px; height: 1px; margin-left: -21px; margin-right: -12px; }
 html.q-no-flex-gap .live-badge > * + * { margin-left: 6px; }
-html.q-no-flex-gap .loading-container > * + * { margin-top: 24px; }
 html.q-no-flex-gap .reminder-buttons > * + *, html.q-no-flex-gap .catchup-resume-buttons > * + *, html.q-no-flex-gap .confirmation-buttons > * + *, html.q-no-flex-gap .sleep-buttons > * + * { margin-left: 24px; }
 html.q-no-flex-gap .playlist-tabs > * + * { margin-left: 4px; }
 html.q-no-flex-gap .group-item > * + * { margin-left: 12px; }
@@ -32,7 +32,8 @@ html.q-no-flex-gap .channel-list-scroll.recent-list > * + * { margin-top: 4px; }
 html.q-no-flex-gap .channel-item > * + * { margin-left: 16px; }
 html.q-no-flex-gap .edit-hints > * + * { margin-left: 24px; }
 html.q-no-flex-gap .edit-hint > * + * { margin-left: 8px; }
-html.q-no-flex-gap .preview-list-context > * + * { margin-left: 24px; }
+html.q-no-flex-gap .preview-list-context { margin-bottom: -6px; }
+html.q-no-flex-gap .preview-list-context > * { margin-bottom: 6px; margin-right: 24px; }
 html.q-no-flex-gap .edit-action[data-edit-action="yellow"] > * + * { margin-left: 0; }
 html.q-no-flex-gap .epg-mapping-search-wrap > * + * { margin-left: 12px; }
 html.q-no-flex-gap .epg-mapping-option > * + * { margin-top: 3px; }
@@ -53,7 +54,9 @@ html.q-no-flex-gap .osd-programme-time > * + * { margin-left: 16px; }
 html.q-no-flex-gap .osd-progress-row > * + * { margin-left: 12px; }
 html.q-no-flex-gap .osd-dvr-live > * + * { margin-left: 8px; }
 html.q-no-flex-gap .osd-next > * + * { margin-left: 12px; }
-html.q-no-flex-gap .osd-next-episode-actions > * + * { margin-left: 16px; }
+html.q-no-flex-gap .osd-next-episode > * + * { margin-left: 24px; }
+html.q-no-flex-gap .osd-next-episode-actions > * + * { margin-left: 12px; }
+html.q-no-flex-gap .osd-next-episode-actions button > * + * { margin-left: 8px; }
 html.q-no-flex-gap .player-sidebar .sidebar-group-width-probe > * + * { margin-left: 10px; }
 html.q-no-flex-gap .player-sidebar .sidebar-channel-title > * + * { margin-left: 12px; }
 html.q-no-flex-gap .player-sidebar .sidebar-group-item > * + * { margin-left: 10px; }
@@ -77,6 +80,10 @@ html.q-no-flex-gap .epg-date-list > * + * { margin-left: 8px; }
 html.q-no-flex-gap .epg-programme-item > * + * { margin-left: 20px; }
 html.q-no-flex-gap .epg-prog-dur > * + * { margin-left: 4px; }
 html.q-no-flex-gap .epg-prog-title > * + * { margin-left: 10px; }
+html.q-no-flex-gap .epg-tl-range > * + * { margin-left: 10px; }
+html.q-no-flex-gap .epg-tl-title > * + * { margin-left: 12px; }
+html.q-no-flex-gap .epg-tl-hint > * + * { margin-left: 16px; }
+html.q-no-flex-gap .epg-now-pill > * + * { margin-left: 8px; }
 html.q-no-flex-gap .settings-nav-list > * + * { margin-top: 6px; }
 html.q-no-flex-gap .settings-nav-item > * + * { margin-left: 14px; }
 html.q-no-flex-gap .settings-nav-help > * + * { margin-top: 8px; }
@@ -88,7 +95,8 @@ html.q-no-flex-gap .epg-offset-stepper > * + * { margin-left: 10px; }
 html.q-no-flex-gap .manual-epg-sources > * + * { margin-top: 12px; }
 html.q-no-flex-gap .manual-epg-source-head > * + * { margin-left: 10px; }
 html.q-no-flex-gap .manual-epg-scope > * + * { margin-left: 12px; }
-html.q-no-flex-gap .manual-epg-scope-options > * + * { margin-left: 8px; }
+html.q-no-flex-gap .manual-epg-scope-options { margin-bottom: -8px; }
+html.q-no-flex-gap .manual-epg-scope-options > * { margin-bottom: 8px; margin-right: 8px; }
 html.q-no-flex-gap .settings-field > * + * { margin-top: 6px; }
 html.q-no-flex-gap .dropdown-trigger > * + * { margin-left: 12px; }
 html.q-no-flex-gap .settings-actions > * + * { margin-left: 16px; }
@@ -96,19 +104,22 @@ html.q-no-flex-gap .setup-box-info > * + * { margin-top: 16px; }
 html.q-no-flex-gap .device-setup-card > * + * { margin-left: 24px; margin-top: 0; }
 html.q-no-flex-gap #playlist-entries .settings-row > * + * { margin-left: 12px; }
 html.q-no-flex-gap .channel-health-actions > * + * { margin-left: 12px; }
-html.q-no-flex-gap .channel-health-summary > * + * { margin-left: 24px; }
+html.q-no-flex-gap .channel-health-summary { margin-bottom: -10px; }
+html.q-no-flex-gap .channel-health-summary > * { margin-bottom: 10px; margin-right: 24px; }
 html.q-no-flex-gap .channel-health-progress > * + * { margin-left: 16px; }
 html.q-no-flex-gap .settings-maintenance > * + * { margin-left: 16px; }
 html.q-no-flex-gap .cache-usage-value > * + * { margin-top: 4px; }
 html.q-no-flex-gap .cache-usage-breakdown > * + * { margin-top: 8px; }
 html.q-no-flex-gap .cache-usage-breakdown span > * + * { margin-left: 16px; }
 html.q-no-flex-gap .source-toggle > * + * { margin-left: 10px; }
-html.q-no-flex-gap .xtream-fields > * + * { margin-left: 16px; }
+html.q-no-flex-gap .xtream-fields { margin-bottom: -16px; }
+html.q-no-flex-gap .xtream-fields > * { margin-bottom: 16px; margin-right: 16px; }
 html.q-no-flex-gap .xtream-card-foot > * + * { margin-left: 16px; }
 html.q-no-flex-gap .tsp-tabs > * + * { margin-left: 14px; }
 html.q-no-flex-gap .tsp-tiles > * + * { margin-left: 8px; }
 html.q-no-flex-gap .tsp-rows > * + * { margin-top: 6px; }
 html.q-no-flex-gap .tsp-dots > * + * { margin-left: 8px; }
+html.q-no-flex-gap .theme-actions > * + * { margin-left: 16px; }
 html.q-no-flex-gap .reminder-manager-back > * + *, html.q-no-flex-gap .reminder-manager-clear > * + *, html.q-no-flex-gap .reminder-manager-remove > * + * { margin-left: 10px; }
 html.q-no-flex-gap .reminder-manager-list > * + * { margin-top: 28px; }
 @supports not (display: grid) {
@@ -121,32 +132,41 @@ html.q-no-flex-gap .reminder-day-cards > * + * { margin-top: 12px; }
 html.q-no-flex-gap .reminder-manager-time > * + * { margin-left: 10px; }
 html.q-no-flex-gap .reminder-manager-empty > * + * { margin-top: 12px; }
 html.q-no-flex-gap .tab-bar-inner > * + * { margin-left: 32px; }
-html.q-no-flex-gap .search-list > * + * { margin-top: 8px; }
-html.q-no-flex-gap .search-channel-row > * + * { margin-left: 24px; }
 html.q-no-flex-gap .search-program-list > * + * { margin-top: 8px; }
 html.q-no-flex-gap .search-program-row > * + * { margin-left: 24px; }
 html.q-no-flex-gap .catalog-rail-track > * + * { margin-left: 20px; }
-html.q-no-flex-gap .catalog-sort > * + * { margin-left: 16px; }
+html.q-no-flex-gap .catalog-sort { margin-bottom: 8px; }
+html.q-no-flex-gap .catalog-sort > * { margin-bottom: 16px; margin-right: 16px; }
 html.q-no-flex-gap .catalog-sort .catalog-sort-direction > * + * { margin-left: 10px; }
-html.q-no-flex-gap .movies-detail > * + * { margin-left: 56px; }
-html.q-no-flex-gap .detail-actions > * + * { margin-left: 12px; }
+html.q-no-flex-gap #view-series [data-rail-key="continue"] .catalog-rail-track > * + * { margin-left: 32px; }
+html.q-no-flex-gap .detail-actions { margin-bottom: -12px; }
+html.q-no-flex-gap .detail-actions > * { margin-bottom: 12px; margin-right: 12px; }
 html.q-no-flex-gap .detail-btn > * + * { margin-left: 10px; }
-html.q-no-flex-gap .series-detail-head > * + * { margin-left: 56px; }
-html.q-no-flex-gap .series-seasons > * + * { margin-left: 16px; }
+html.q-no-flex-gap .series-seasons { margin-bottom: -16px; }
+html.q-no-flex-gap .series-seasons > * { margin-bottom: 16px; margin-right: 16px; }
+html.q-no-flex-gap .series-episode-cell > * + * { margin-left: 16px; }
 html.q-no-flex-gap .episode-row > * + * { margin-left: 20px; }
 html.q-no-flex-gap .episode-title > * + * { margin-left: 16px; }
 html.q-no-flex-gap .catalog-rail-head > * + * { margin-left: 24px; }
 html.q-no-flex-gap .catalog-collection-actions > * + * { margin-left: 16px; }
 html.q-no-flex-gap .btn.catalog-collection-button > * + * { margin-left: 12px; }
+html.q-no-flex-gap .catalog-filter-group > * + * { margin-left: 16px; }
 html.q-no-flex-gap .account-menu-item > * + * { margin-left: 16px; }
 html.q-no-flex-gap .parental-header > * + * { margin-left: 32px; }
 html.q-no-flex-gap .parental-heading > * + * { margin-left: 32px; }
 html.q-no-flex-gap .parental-row > * + * { margin-left: 12px; }
 html.q-no-flex-gap .parental-pin-actions > * + * { margin-left: 16px; }
+html.q-no-flex-gap .parental-ai-row .parental-ai-stop > * + * { margin-left: 8px; }
+html.q-no-flex-gap .suggestion-review-head > * + * { margin-left: 20px; }
+html.q-no-flex-gap .suggestion-review-row > * + * { margin-left: 16px; }
+html.q-no-flex-gap .suggestion-review-tags > * + * { margin-left: 8px; }
 html.q-no-flex-gap .live-category-header > * + * { margin-left: 32px; }
 html.q-no-flex-gap .live-category-row > * + * { margin-left: 12px; }
+html.q-no-flex-gap .theme-editor-epg > * + * { margin-left: 8px; }
+html.q-no-flex-gap .theme-editor-glass > * + * { margin-left: 16px; }
 html.q-no-flex-gap .playlist-tabs::after { margin-left: 7px; }
 html.q-no-flex-gap .player-sidebar .sidebar-tabs::after { margin-left: 7px; }
 html.q-no-flex-gap .epg-date-list::after { margin-left: 15px; }
 html.q-no-flex-gap .catalog-rail-track::after { margin-left: 11px; }
 html.q-no-flex-gap .playlist-tabs.epg-playlist-tabs::after { margin-left: 11px; }
+html.q-no-flex-gap #view-series [data-rail-key="continue"] .catalog-rail-track::after { margin-left: 11px; }

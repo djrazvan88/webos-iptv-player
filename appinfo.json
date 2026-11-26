@@ -1,6 +1,6 @@
 {
   "id": "com.lennylxx.iptv",
-  "version": "1.19.8",
+  "version": "1.20.0",
   "vendor": "lennylxx",
   "type": "web",
   "main": "index.html",
@@ -11,5 +11,10 @@
   "iconColor": "#241e52",
   "resolution": "1920x1080",
   "disableBackHistoryAPI": true,
-  "transparent": false
+  "transparent": false,
+  "requiredACG": [
+    "activity.operation",
+    "drm.operation",
+    "drm.query"
+  ]
 }

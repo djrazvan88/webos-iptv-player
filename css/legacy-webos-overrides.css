@@ -36,6 +36,16 @@ html.q-no-flex-gap .tab-bar-inner > .tab-bar-account { margin-left: 52px; }
 html.q-no-flex-gap .epg-prog-title > .epg-bell-glyph { margin-left: 18px; }
 html.q-no-flex-gap .settings-field > .settings-item-hint { margin-top: 14px; }
 html.q-no-flex-gap .live-preview-favorite { margin-right: 20px; }
+html.q-no-flex-gap .detail-actions > .detail-btn:last-of-type { margin-right: 24px; }
+html.q-no-flex-gap .preview-list-context > .preview-list-translate { margin-right: 14px; margin-bottom: -2px; }
+
+/* Absolutely placed along the button's foot, the progress bar takes no gap. */
+html.q-no-flex-gap .detail-btn > .detail-btn-progress { margin-left: 0; }
+
+/* A round-action row grows to fill its line; its trailing gap margin would
+   wrap it sooner than the modern engine does, so take it back. */
+html.q-no-flex-gap .detail-actions > .detail-icon-row,
+html.q-no-flex-gap .series-seasons > .detail-icon-row { margin-right: 0; }
 
 /*
  * The quirk class makes each generated margin more specific than the
@@ -43,6 +53,8 @@ html.q-no-flex-gap .live-preview-favorite { margin-right: 20px; }
  * Restate those so the push still wins.
  */
 html.q-no-flex-gap .epg-page-info,
+html.q-no-flex-gap .epg-tl-hint,
+html.q-no-flex-gap .osd-translate,
 html.q-no-flex-gap .catalog-collection-actions > .catalog-collection-clear,
 html.q-no-flex-gap .live-category-account,
 html.q-no-flex-gap .live-category-row strong,
@@ -54,22 +66,26 @@ html.q-no-flex-gap .player-menu .menu-item-value,
 html.q-no-flex-gap .tab-bar-search { margin-left: auto; }
 
 /*
+ * The push above replaces the row's generated 14px gap, and the menu's
+ * growing label then runs up to the value (a 14px wider label box). The
+ * value's own 12px padding takes the gap back.
+ */
+html.q-no-flex-gap .player-menu .menu-item-value { padding-left: 26px; }
+
+/*
+ * The Xtream fields grow to fill each line, so the trailing margin the
+ * generated wrap fallback leaves on the last one would stop the line short
+ * and could wrap it early. The card's 20px padding takes the row's box
+ * overhang, so here the margin can be taken back without overflow.
+ */
+html.q-no-flex-gap .xtream-fields { margin-right: -16px; }
+
+/*
  * The All categories rail shares .catalog-rail-track but is a block, not a
  * flex row: its generated scroll-end spacer would become an inline line box
  * and overflow the rail's fixed height.
  */
 html.q-scroll-end-padding .catalog-category-rail::after { content: none; }
-
-/*
- * The loading view is on screen before app.js measures the quirks, so its
- * generated gap margin cannot land on the first paint. `inset` arrived after
- * flex gap and before webOS 22, so on every webOS TV it proxies exactly the
- * engines without flex gap. Once measured, the quirk class takes over, so
- * desktop Chromium 84-86 (flex gap, no `inset`) doubles it for a frame at most.
- */
-@supports not (inset: 0) {
-  html:not(.quirks-measured) .loading-container > * + * { margin-top: 24px; }
-}
 
 @supports not (backdrop-filter: blur(1px)) {
   .player-sidebar { background: rgb(20, 20, 35); }
@@ -177,6 +193,6 @@ html.q-scroll-end-padding .catalog-category-rail::after { content: none; }
      predates :focus-within (60), and unguarded it would stack a second
      glow ring. */
   .epg-mapping-search:focus {
-    box-shadow: 0 0 0 3px var(--accent-glow);
+    box-shadow: 0 0 0 3px var(--focus-glow);
   }
 }

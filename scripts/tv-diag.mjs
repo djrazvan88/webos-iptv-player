@@ -12,10 +12,13 @@ import {
 } from './cdp-client.mjs';
 import {
   enableCdpLogs,
+  isLegacyCdpEngine,
   normalizeCdpLogEvent,
   subscribeCdpLogs,
 } from './cdp-logs.mjs';
 import { formatOptions, parseArgs } from './cli-args.mjs';
+import { palmbusCommand } from './tv-handle.mjs';
+import { SERVICE_LOG_PATH } from './tv-logs.mjs';
 
 const DEFAULT_APP_ID = 'com.lennylxx.iptv';
 const DEFAULT_PORT = 9998;
@@ -110,6 +113,8 @@ ${formatOptions(DIAGNOSTIC_SPEC)}
 combined. Reports stay local and are never uploaded.`;
 
 const PREVIEW_BYTES = 2048;
+const SERVICE_LOG_LINES = 500;
+const NO_SERVICE_LOG = '__IPTV_NO_SERVICE_LOG__';
 const PLAYLIST_PROBE_TIMEOUT_MS = 5000;
 const SINGLE_CONNECTION_SKIP_REASON = 'xtream-max-connections-at-most-one';
 const SAFE_QUERY_VALUES = new Set([
@@ -249,7 +254,13 @@ export class DiagnosticRedactor {
   text(value) {
     if (this.full) return String(value);
     let text = String(value);
-    for (const secret of this.secrets) text = text.split(secret).join(valueSummary(secret));
+    // A secret counts only as a whole token, so a short path segment cannot
+    // eat letters out of ordinary words.
+    for (const secret of this.secrets) {
+      const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      text = text.replace(new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'g'),
+        () => valueSummary(secret));
+    }
     text = text.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (url) => this.url(url));
     for (const [host, replacement] of this.hosts) {
       text = text.split(host).join(replacement);
@@ -372,6 +383,7 @@ export function assembleDiagnosticReport({
   probe,
   native,
   nativeMetrics = null,
+  serviceLog = null,
   logs,
   networkEvents,
 }) {
@@ -439,7 +451,7 @@ export function assembleDiagnosticReport({
     } : null,
   } : null;
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     capturedAt,
     redacted: !full,
     capture,
@@ -453,6 +465,10 @@ export function assembleDiagnosticReport({
     input: extractInputTimeline(safeLogs),
     xtream: extractXtreamTimeline(safeLogs),
     logs: safeLogs,
+    serviceLog: serviceLog ? {
+      lines: serviceLog.lines.map((line) => redactor.text(line)),
+      error: redactor.text(serviceLog.error),
+    } : null,
     network: normalizeNetworkRecords(networkEvents, redactor),
   };
 }
@@ -606,6 +622,21 @@ export function formatDiagnosticSummary(report) {
     `Warnings: ${String((report.logs ?? []).filter((entry) => entry.level === 'warning').length)}`,
   );
   lines.push(`Errors: ${String((report.logs ?? []).filter((entry) => entry.level === 'error').length)}`);
+  if (report.serviceLog?.error) {
+    lines.push(`Service log: unavailable (${report.serviceLog.error.split(/\r?\n/)[0]})`);
+  } else if (report.serviceLog) {
+    const serviceLines = report.serviceLog.lines;
+    const countLevel = (level) => serviceLines.filter((line) => line.split(' ')[1] === level).length;
+    // The file outlives app sessions, so show which time the lines cover.
+    const span = serviceLines.length
+      ? `, ${serviceLines[0].split(' ')[0]} to ${serviceLines[serviceLines.length - 1].split(' ')[0]}`
+      : '';
+    lines.push(
+      `Service log: ${String(serviceLines.length)} lines${span}`
+      + ` | warnings=${String(countLevel('warn'))}`
+      + ` errors=${String(countLevel('error'))}`,
+    );
+  }
   return lines.join('\n');
 }
 
@@ -782,10 +813,8 @@ export const activeProbeExpression = `(${function activeProbe(
       app: { id: app.id || '', version: app.version || '' },
       state: {
         view: visible ? visible.id : '',
-        loading: (() => {
-          const loading = document.querySelector('#view-loading');
-          return loading ? !loading.classList.contains('hidden') : false;
-        })(),
+        // A playlist load shows its progress along the tab bar.
+        loading: !!document.querySelector('.tab-bar-progress.active'),
         // Rendered rows only — the channel list is virtualized, so the loaded
         // catalog size comes from the playlist.load.completed event instead.
         channelsRendered: document.querySelectorAll('.channel-item').length,
@@ -848,10 +877,7 @@ export const snapshotProbeExpression = `(${function snapshotProbe() {
     app: {},
     state: {
       view: visible ? visible.id : '',
-      loading: (() => {
-        const loading = document.querySelector('#view-loading');
-        return loading ? !loading.classList.contains('hidden') : false;
-      })(),
+      loading: !!document.querySelector('.tab-bar-progress.active'),
       channelsRendered: document.querySelectorAll('.channel-item').length,
       media: video ? {
         src: video.currentSrc || video.src || '',
@@ -890,26 +916,9 @@ export { inspectorWebSocketUrl, startAresInspector };
 
 const shellQuote = (value) => `'${String(value).replace(/'/g, `'\"'\"'`)}'`;
 
-const memoryManagerProbeScript = `
-var Module=require("module"),originalLoad=Module._load;
-function noop(){}
-function logger(){return{log:noop,info:noop,warning:noop,error:noop};}
-var pmloglib={log:noop,info:noop,warning:noop,error:noop,Console:logger,Context:logger};
-Module._load=function(request,parent,isMain){
-  if(request==="pmloglib")return pmloglib;
-  return originalLoad.apply(this,arguments);
-};
-function createHandle(pb){
-  var major=Number(String(process.versions.node||"0").split(".")[0]);
-  if(major>=20){
-    try{return new pb.Handle("");}
-    catch(singleArgumentError){return new pb.Handle("",true);}
-  }
-  return new pb.Handle("",true);
-}
+const memoryManagerProbeBody = `
 var phase=process.argv[1]||"unknown";
-var pb=require("palmbus"),handle=createHandle(pb);
-handle.call("luna://com.webos.memorymanager/getCurrentMemState","{}")
+LUNA_HANDLE.call("luna://com.webos.memorymanager/getCurrentMemState","{}")
 .on("response",function(message){
   var result;
   try{result=JSON.parse(message.payload());}catch(error){result={};}
@@ -920,7 +929,7 @@ handle.call("luna://com.webos.memorymanager/getCurrentMemState","{}")
   process.exit(0);
 });
 setTimeout(function(){process.exit(1);},3000);
-`.trim();
+`;
 
 const nativeMetricCommand = (durationMs, appId) => {
   const durationSeconds = Math.max(1, Math.round(durationMs / 1000));
@@ -940,7 +949,7 @@ const nativeMetricCommand = (durationMs, appId) => {
     'esac',
     '}',
     'sample_memory_manager() {',
-    `NODE_PATH=/usr/lib/node_modules:/usr/lib/nodejs node -e ${shellQuote(memoryManagerProbeScript)} "$1" 2>/dev/null`,
+    `${palmbusCommand(memoryManagerProbeBody, ['"$1"'])} 2>/dev/null`,
     'status=$?',
     'if [ "$status" -ne 0 ]; then printf "@mm|%s||||0\\n" "$1"; fi',
     '}',
@@ -1433,6 +1442,32 @@ export function runNativeProbe(url, { execFile = execFileSync } = {}) {
   }
 }
 
+export function readServiceLog({ execFile = execFileSync } = {}) {
+  const command = [
+    SERVICE_LOG_PATH,
+    'if [ -e "$log" ] || [ -e "$log.1" ]; then'
+      + ` cat "$log.1" "$log" 2>/dev/null | tail -n ${String(SERVICE_LOG_LINES)};`
+      + ` else echo ${NO_SERVICE_LOG}; fi`,
+    'exit 0',
+  ].join('; ');
+  try {
+    const output = execFile(
+      path.join('scripts', 'tv.sh'),
+      ['run', command],
+      { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    const lines = output.replace(/^\s*Enter passphrase for key '[^']+':\s*/i, '')
+      .split(/\r?\n/).filter((line) => line.trim());
+    if (lines.indexOf(NO_SERVICE_LOG) >= 0) {
+      return { lines: [], error: 'no service log on the TV; has the service started?' };
+    }
+    return { lines, error: '' };
+  } catch (error) {
+    const detail = error?.stderr || error?.stdout || toErrorMessage(error);
+    return { lines: [], error: String(detail).trim() || toErrorMessage(error) };
+  }
+}
+
 export function runNativePlaylistProbe(playlist, options = {}) {
   if (playlist?.__skipNativeProbe) {
     return {
@@ -1466,15 +1501,56 @@ async function pollForTarget(options, dependencies) {
   throw lastError ?? new Error('Timed out waiting for app inspector');
 }
 
+const evaluationError = (result) => (result.exceptionDetails
+  ? new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text)
+  : null);
+
+const LEGACY_EVALUATION_TIMEOUT_MS = 60000;
+const LEGACY_EVALUATION_POLL_MS = 100;
+let legacyEvaluations = 0;
+
+// Chromium 53 can't parse the probes' ES2017+ syntax and returns a pending
+// Promise for awaitPromise, so the probe is lowered to its engine, parks its
+// result on window, and is polled.
+export async function evaluateOnLegacyEngine(client, expression, wait = delay) {
+  const slot = `__iptvDiag${String(++legacyEvaluations)}`;
+  const wrapped = `window.${slot} = { done: false };
+Promise.resolve(${expression}).then(
+  (value) => { window.${slot} = { done: true, value }; },
+  (error) => { window.${slot} = { done: true, error: String((error && error.stack) || error) }; },
+);`;
+  // Loaded on demand: esbuild can't start under the jsdom test environment.
+  const { transformSync } = await import('esbuild');
+  const started = await client.call('Runtime.evaluate', {
+    expression: transformSync(wrapped, { loader: 'js', target: 'chrome53' }).code,
+  });
+  const startError = evaluationError(started);
+  if (startError) throw startError;
+  const deadline = Date.now() + LEGACY_EVALUATION_TIMEOUT_MS;
+  for (;;) {
+    const polled = await client.call('Runtime.evaluate', {
+      expression: `(function () { var r = window.${slot}; if (r && r.done) delete window.${slot}; return r; })()`,
+      returnByValue: true,
+    });
+    const state = polled.result?.value;
+    if (state?.done) {
+      if (state.error) throw new Error(state.error);
+      return state.value;
+    }
+    if (Date.now() >= deadline) throw new Error('Timed out waiting for a page probe');
+    await wait(LEGACY_EVALUATION_POLL_MS);
+  }
+}
+
 const evaluate = async (client, expression) => {
+  if (isLegacyCdpEngine(client)) return evaluateOnLegacyEngine(client, expression);
   const result = await client.call('Runtime.evaluate', {
     expression,
     awaitPromise: true,
     returnByValue: true,
   });
-  if (result.exceptionDetails) {
-    throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
-  }
+  const error = evaluationError(result);
+  if (error) throw error;
   return result.result?.value;
 };
 
@@ -1486,8 +1562,9 @@ async function waitForSettle(client, timeoutMs, delayFn) {
       settled = await evaluate(
         client,
         `(() => {
-          var loading = document.querySelector('#view-loading');
-          return Boolean(loading && loading.classList.contains('hidden'));
+          var shown = Array.prototype.some.call(document.querySelectorAll('.view'),
+            function (view) { return !view.classList.contains('hidden'); });
+          return shown && !document.querySelector('.tab-bar-progress.active');
         })()`,
       );
     } catch (error) {
@@ -1603,6 +1680,7 @@ export async function captureDiagnostics(options, overrides = {}) {
       probe: effectiveProbe,
       native,
       nativeMetrics,
+      serviceLog: readServiceLog({ execFile: dependencies.execFile }),
       logs,
       networkEvents,
     });

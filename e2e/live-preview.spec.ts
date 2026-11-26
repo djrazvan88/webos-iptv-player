@@ -1,4 +1,5 @@
 import {
+  liveLoaded,
   test,
   expect,
   enterTab,
@@ -6,6 +7,7 @@ import {
   routeLiveManifest,
   routePlaylist,
   type Page,
+  pinClock,
 } from './helpers';
 import { THEMES, TEXT_SIZES } from '../src/config/themes';
 
@@ -47,13 +49,11 @@ interface MediaProbe {
 }
 type ProbeWindow = Window & { previewProbe: MediaProbe };
 
-test.use({ timezoneId: 'UTC' });
-
 async function setup(
   page: Page,
   options: { enabled?: boolean; stub?: boolean; epg?: boolean | string; now?: string; playlist?: string } = {},
 ): Promise<void> {
-  await page.clock.setFixedTime(new Date(options.now || '2026-09-15T12:00:00Z'));
+  await pinClock(page, new Date(options.now || '2026-09-15T12:00:00Z'));
   await routePlaylist(page, options.playlist ?? CHANNELS);
   await routeLiveManifest(page);
   await page.route('http://host/guide.xml', route => route.fulfill({
@@ -65,7 +65,7 @@ async function setup(
       localStorage.setItem('iptv_playlists', JSON.stringify([
         { id: 'p1', name: 'P1', url: 'http://host/playlist.m3u' },
       ]));
-      localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/guide.xml'));
+      localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/guide.xml', playlistIds: [] }]));
       localStorage.setItem('iptv_tz_mode', JSON.stringify('device'));
       if (enabled !== undefined) localStorage.setItem('iptv_live_preview', JSON.stringify(enabled));
       sessionStorage.setItem('preview-seeded', 'true');
@@ -190,7 +190,7 @@ test('default Off retains full-screen playback and stop-on-Back', async ({ page 
   await page.locator(ROW).first().click();
   await expect(page.locator('#view-player')).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator(PANEL)).toBeHidden();
   expect((await snapshot(page)).pauses).toBeGreaterThan(0);
 });
@@ -344,7 +344,7 @@ test('Back stops the active preview from the list and preview controls', async (
   await expect(page.locator('[data-preview-list-close]')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.locator(PANEL)).toBeHidden();
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator('#view-channels')).not.toHaveClass(/has-live-preview/);
 });
 
@@ -825,7 +825,7 @@ test('EPG shows current program, up to four future rows, and favorite action', a
     overflow: 'ellipsis',
     favoriteBeforeClock: true,
   });
-  await page.clock.setFixedTime(new Date('2026-09-15T12:01:59Z'));
+  await pinClock(page, new Date('2026-09-15T12:01:59Z'));
   await page.locator(FAVORITE).click();
   await expect(page.locator(`${PANEL} .live-preview-clock`)).toHaveText('12:01');
   await page.locator(ROW).nth(1).click();
@@ -853,7 +853,7 @@ test('Stop removes preview and section returns do not restart it', async ({ page
   await selectFirst(page);
   await enterTab(page, 'settings');
   await page.locator('#cancel-settings').click();
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator(PANEL)).toBeHidden();
 });
 
@@ -904,7 +904,7 @@ test('disabling the playing source in Settings leaves no preview or stale contro
   await enterTab(page, 'settings');
   await page.locator('#playlist-entries .source-toggle').click();
   await page.locator('#save-settings').click();
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator(PANEL)).toBeHidden();
   await expect(page.locator(ROW)).toHaveCount(0);
   await expect(page.locator('#view-channels')).not.toHaveClass(/has-live-preview/);

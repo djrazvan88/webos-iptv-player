@@ -4,7 +4,7 @@ import { channelKey } from '../utils/channel';
 import { matchName, parseRemoteOpen, resolveRemoteChannel } from './remote-open';
 
 function ch(id: string, name: string): Channel {
-  return { id, name, logo: '', group: 'g1', url: `http://host/${id}`, extras: null, playlistIds: [], catchupDays: 0 } as Channel;
+  return { id, name, logo: '', group: 'g1', url: `http://host/${id}`, extras: null, playlistIds: [], catchup: '', catchupSource: '', catchupDays: 0 };
 }
 
 describe('parseRemoteOpen', () => {

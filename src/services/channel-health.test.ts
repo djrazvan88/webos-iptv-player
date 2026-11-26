@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { LegacyAbortController } from '../test/legacy-fetch';
+import { faultFetch } from '../test/fault-fetch';
+import type { Fault } from '../test/fault-plan';
+import { CONFIG } from '../config';
 import type { Channel } from '../types';
 
 const { stored, cacheMock } = vi.hoisted(() => {
@@ -44,6 +48,51 @@ beforeEach(async () => {
 });
 
 describe('ChannelHealthService', () => {
+  // webOS 4's abort can't reach a body read, so the probe's own timeout must end it.
+  it('finishes a check whose stream stalls after its headers on webOS 4', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    vi.stubGlobal('fetch', faultFetch(() => ({ headers: { 'content-type': 'video/mp2t' }, body: 'G@\u0000\u0010', stallAfterBytes: 1 })));
+    const item = channel('http://host/a');
+
+    let done = false;
+    void ChannelHealthService.checkAll([item]).then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(CONFIG.CHANNEL_HEALTH.TIMEOUT_MS);
+
+    expect(done).toBe(true);
+    expect(ChannelHealthService.getRecord(item)).toMatchObject({ consecutiveFailures: 1 });
+  });
+
+  it.each<[string, Fault, string]>([
+    ['is missing', { status: 404 }, 'http_404'],
+    ['cannot be reached', { networkError: true }, 'network'],
+    ['is cut off partway', { body: 'G@\u0000\u0010G@\u0000\u0010', resetAfterBytes: 0 }, 'network'],
+    ['sends nothing', { body: '' }, 'empty_response'],
+  ])('records why a stream that %s failed its check', async (_name, fault, error) => {
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    vi.stubGlobal('fetch', faultFetch(() => fault));
+    const item = channel('http://host/a');
+
+    await ChannelHealthService.checkAll([item]);
+
+    expect(ChannelHealthService.getRecord(item)).toMatchObject({ consecutiveFailures: 1, error });
+  });
+
+  it('lets Stop end a check whose stream stalls after its headers on webOS 4', async () => {
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    // The caller's controller is the page's; the probe's own one is the polyfill.
+    const stop = new AbortController();
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    vi.stubGlobal('fetch', faultFetch(() => ({ body: 'G@\u0000\u0010', stallAfterBytes: 1 })));
+
+    const checking = ChannelHealthService.checkAll([channel('http://host/a')], { signal: stop.signal });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    stop.abort();
+
+    await expect(checking).resolves.toBeDefined();
+  });
+
   it('marks a stream healthy after receiving media bytes', async () => {
     vi.stubGlobal('fetch', vi.fn(async () =>
       new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]), {
@@ -59,6 +108,21 @@ describe('ChannelHealthService', () => {
       consecutiveFailures: 0,
     });
     expect(cacheMock.setCachedChannelHealth).toHaveBeenCalledOnce();
+  });
+
+  it('probes a live URL with its current-time variables filled', async () => {
+    vi.setSystemTime(new Date(1_000_000_000));
+    const fetchMock = vi.fn(async () =>
+      new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]), {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t' },
+      }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await ChannelHealthService.checkAll([channel('http://host/a?now={lutc}')]);
+
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe('http://host/a?now=1000000');
+    vi.useRealTimers();
   });
 
   it('follows an HLS manifest to its first media segment', async () => {
@@ -148,7 +212,7 @@ describe('ChannelHealthService', () => {
   });
 
   it('does not persist an active result over a newer playback update', async () => {
-    let finishSecond: (() => void) | null = null;
+    let finishSecond = null as (() => void) | null;
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       if (String(input).indexOf('/b') !== -1) {
         await new Promise<void>(resolve => { finishSecond = resolve; });
@@ -173,7 +237,7 @@ describe('ChannelHealthService', () => {
   });
 
   it('does not apply a probe result over playback updated while probing', async () => {
-    let finishProbe: (() => void) | null = null;
+    let finishProbe = null as (() => void) | null;
     const fetchMock = vi.fn(async () => {
       await new Promise<void>(resolve => { finishProbe = resolve; });
       return new Response(new Uint8Array([1]), { status: 200 });
@@ -223,7 +287,7 @@ describe('ChannelHealthService', () => {
     const fetchMock = vi.fn(async () => new Response(new Uint8Array([1]), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     let waitCount = 0;
-    let resume: (() => void) | null = null;
+    let resume = null as (() => void) | null;
     const waitWhilePaused = vi.fn(() => {
       waitCount++;
       if (waitCount === 1) return Promise.resolve();

@@ -1,4 +1,4 @@
-import type { Action, ChannelCycleMode, EpgSource, ManualEpgSource, NavDirection, PlaylistEntry, TzMode, XtreamLiveCategoryFilter, XtreamLiveCategorySnapshot } from '../types';
+import type { Action, ChannelCycleMode, EpgSource, GuideLayout, ManualEpgSource, NavDirection, PlaylistEntry, TzMode, XtreamLiveCategoryFilter, XtreamLiveCategorySnapshot } from '../types';
 import { $, $$, html, raw, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
@@ -28,28 +28,53 @@ import {
   type ChannelHealthProgress,
 } from '../services/channel-health';
 import { createXtreamClient } from '../services/xtream-client';
+import type { SettingsChanges } from '../services/setup-client';
+import { LlmService } from '../services/llm/llm-service';
+import { LlmError } from '../services/llm/client';
+import { SEARCH_EXPANSION_FEATURE } from '../services/search-expansion';
+import { PROGRAM_GENRES_FEATURE, ProgramGenres } from '../services/program-genres';
+import {
+  capabilitySignature,
+  completeServerUrl,
+  contextLearned,
+  endpointSignature,
+  keepContextFor,
+  DEFAULT_CONTEXT_TOKENS,
+  defaultContextTokens,
+  effectiveContextTokens,
+  normalizeBaseUrl,
+  originOf,
+} from '../services/llm/config';
+import type { LlmCapabilities, LlmConfig } from '../services/llm/types';
 import { newLiveCategoryIds, normalizeLiveCategoryFilter } from '../utils/xtream-category-filter';
 import { LiveCategoryPicker } from './live-category-picker';
 import { normalizeXtreamBaseUrl, normalizeXtreamLiveOutputPreference } from '../utils/xtream-url';
 import { genPlaylistId, isSourceEnabled } from '../utils/playlist';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { channelKey } from '../utils/channel';
 import { formatEpgOffset } from '../utils/epg-offset';
 import { CONFIG } from '../config';
-import { THEMES, OVERLAY_STYLES, TEXT_SIZES, DEFAULT_TEXT_SIZE, type ThemeMeta, type OverlayStyle, type TextSize } from '../config/themes';
-import { previewTheme, applyTextSize } from '../services/theme-service';
+import { THEMES, DEFAULT_THEME, OVERLAY_STYLES, TEXT_SIZES, DEFAULT_TEXT_SIZE, isValidTheme, type OverlayStyle, type TextSize } from '../config/themes';
+import { MAX_CUSTOM_THEMES, type CustomTheme } from '../config/custom-theme';
+import { previewTheme, applyTextSize, installCustomThemes } from '../services/theme-service';
+import { themePreviewMock } from './theme-preview';
+import { ThemeEditor } from './theme-editor';
 import { showToast } from './toast';
 import { ConfirmationPrompt } from './confirmation-prompt';
 import { sourceToggle, toggleGroup } from './toggle-controls';
 import {
   closeDropdown,
   commitDropdownOption,
+  setDropdownValue,
   dropdown,
   toggleDropdown,
 } from './dropdown';
 import qrcode from 'qrcode-generator';
 import { createLogger } from '../utils/logger';
+import { SUBTITLE_LANGUAGES } from '../utils/subtitle-tracks';
 import { ParentalControlService, isResumeConcealed, isWatchlistConcealed } from '../services/parental-control';
 import { parentalPinSupported } from '../services/parental-pin';
+import { VIDEO_QUALITIES, isVideoQuality } from '../utils/video-quality';
+import { videoQualityLabel } from './video-quality-labels';
 import {
   formatNumber,
   localeOptions,
@@ -65,6 +90,7 @@ import {
 } from '../services/motion-service';
 import {
   ADVANCED_ICON,
+  AI_ICON,
   APPEARANCE_ICON,
   CHEVRON_DOWN,
   CHEVRON_UP,
@@ -133,58 +159,28 @@ function uploadLabel(pl: PlaylistEntry): string {
   return pl.name;
 }
 
-/** One theme swatch tile: a mini mock of the app (tab bar, a focused channel
- *  tile, list rows, status dots) plus the theme name. It carries its own
- *  `data-theme` so every `var(--…)` inside resolves to that theme's colors,
- *  independent of the app's active theme. The mock is decorative (aria-hidden);
- *  the button's aria-label names the theme. */
-function themeSwatch(theme: ThemeMeta, activeId: string): Safe {
+/** One theme swatch tile: a mini mock of the app plus the theme name. It
+ *  carries its own `data-theme` so every `var(--…)` inside resolves to that
+ *  theme's colors, independent of the app's active theme. The button's
+ *  aria-label names the theme; a custom theme's name is user text. */
+const PLUS_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>';
+
+function themeSwatch(theme: { id: string; name: string }, activeId: string): Safe {
   return html`
     <button class="theme-swatch ${theme.id === activeId ? 'active' : ''}" data-focusable
+            data-key="theme:${theme.id}"
             data-theme-id="${theme.id}" data-theme="${theme.id}" aria-label="${theme.name} theme">
-      <span class="theme-swatch-preview" aria-hidden="true">
-        <span class="tsp-tabs">
-          <span class="tsp-tab active">${t('nav.live')}</span>
-          <span class="tsp-tab">${t('nav.movies')}</span>
-          <span class="tsp-tab">${t('nav.series')}</span>
-        </span>
-        <span class="tsp-tiles">
-          <span class="tsp-tile focus">ch1</span>
-          <span class="tsp-tile">ch2</span>
-          <span class="tsp-tile">ch3</span>
-        </span>
-        <span class="tsp-rows">
-          <span class="tsp-row">${t('settings.previewChannelOne')}</span>
-          <span class="tsp-row muted">${t('settings.previewChannelTwo')}</span>
-        </span>
-        <span class="tsp-foot">
-          <span class="tsp-epg">${t('settings.previewEpgNow')}</span>
-          <span class="tsp-dots">
-            <span class="tsp-dot dn"></span>
-            <span class="tsp-dot su"></span>
-            <span class="tsp-dot wa"></span>
-          </span>
-        </span>
-      </span>
+      ${themePreviewMock()}
       <span class="theme-swatch-name">${theme.name}</span>
     </button>`;
 }
 
 /** Preferred-subtitle-language options for the online-subtitle search ranking.
- *  '' = no preference. Endonyms render on the TV's fonts (Latin/Cyrillic/CJK/Hangul). */
+ *  '' = no preference. */
 function subtitleLanguages(): { value: string; label: string }[] {
   return [
     { value: '', label: t('settings.any') },
-    { value: 'en', label: 'English' },
-    { value: 'zh-CN', label: '简体中文' },
-    { value: 'zh-TW', label: '繁體中文' },
-    { value: 'es', label: 'Español' },
-    { value: 'fr', label: 'Français' },
-    { value: 'de', label: 'Deutsch' },
-    { value: 'pt', label: 'Português' },
-    { value: 'ru', label: 'Русский' },
-    { value: 'ja', label: '日本語' },
-    { value: 'ko', label: '한국어' },
+    ...SUBTITLE_LANGUAGES.map(({ code, label }) => ({ value: code, label })),
   ];
 }
 
@@ -242,7 +238,7 @@ function timeoutOptions(values: readonly number[]): { value: string; label: stri
 }
 
 type SettingsCategory = 'general' | 'sources' | 'guide' | 'appearance'
-  | 'playback' | 'subtitles' | 'data' | 'advanced';
+  | 'playback' | 'subtitles' | 'ai' | 'data' | 'advanced';
 
 const SETTINGS_CATEGORIES: readonly {
   id: SettingsCategory;
@@ -280,6 +276,11 @@ const SETTINGS_CATEGORIES: readonly {
     icon: raw(CAPTIONS_ICON),
   },
   {
+    id: 'ai',
+    label: 'settings.ai',
+    icon: raw(AI_ICON),
+  },
+  {
     id: 'advanced',
     label: 'settings.advanced',
     icon: raw(ADVANCED_ICON),
@@ -291,10 +292,61 @@ const SETTINGS_CATEGORIES: readonly {
   },
 ];
 
+const AI_CONTEXT_SIZES = [2048, 4096, 8192, 16000, 32000, 128000];
+const AI_REQUEST_LIMITS = [0, 100, 500, 1000, 5000];
+const AI_TOKEN_LIMITS = [0, 100000, 500000, 1000000, 5000000];
+
+// The stored value stays selectable even when it isn't one of the presets.
+function aiCountOptions(values: number[], current: number, zeroIsNoLimit: boolean): { value: string; label: string }[] {
+  const all = values.indexOf(current) >= 0 ? values : values.concat(current).sort((a, b) => a - b);
+  return all.map(value => ({
+    value: String(value),
+    label: zeroIsNoLimit && value === 0 ? t('settings.aiNoLimit') : formatNumber(value),
+  }));
+}
+
+function aiFailureText(error: unknown): string {
+  const reason = error instanceof LlmError ? error.reason : 'network';
+  switch (reason) {
+    case 'auth': return t('settings.aiInvalidKey');
+    case 'quota':
+    case 'rate': return t('settings.aiRateLimited');
+    case 'timeout': return t('settings.aiTimedOut');
+    case 'config':
+      if (error instanceof LlmError && error.hint === 'address') return t('settings.aiCheckServerUrl');
+      // The key works but the account may not use the model: not "Invalid API key".
+      if (error instanceof LlmError && error.hint === 'permission') return t('settings.aiServerError', { status: error.status });
+      return error instanceof LlmError && (error.status === 404 || error.hint === 'model')
+        ? t('settings.aiModelNotFound')
+        : t('settings.aiEnterServer');
+    case 'http':
+    case 'context':
+    case 'blocked': return t('settings.aiServerError', { status: error instanceof LlmError ? error.status : 0 });
+    default: return t('settings.aiUnreachable');
+  }
+}
+
+function programGenresStatus(): Safe {
+  const text = ProgramGenres.statusText();
+  return html`<div class="settings-item-hint" id="ai-program-genres-status"
+                   data-key="ai-program-genres-status"${raw(text ? '' : ' hidden')}>${text}</div>`;
+}
+
+function aiUsageText(): string {
+  const usage = LlmService.usageToday();
+  let requests = 0;
+  let tokens = 0;
+  Object.keys(usage.features).forEach((id) => {
+    requests += usage.features[id].requests;
+    tokens += usage.features[id].inputTokens + usage.features[id].outputTokens;
+  });
+  return t('settings.aiUsageToday', { requests: formatNumber(requests), tokens: formatNumber(tokens) });
+}
+
 function settingsNavItem(category: typeof SETTINGS_CATEGORIES[number], active: boolean): Safe {
   return html`
     <button class="settings-nav-item ${active ? 'active' : ''}" data-focusable
-            data-settings-target="${category.id}">
+            data-key="settings-nav:${category.id}" data-settings-target="${category.id}">
       <span class="settings-nav-icon">${category.icon}</span>
       <span>${t(category.label)}</span>
     </button>
@@ -319,11 +371,57 @@ function uploadRow(pl: PlaylistEntry, enabled = isSourceEnabled(pl)): Safe {
         <div class="settings-field wide">
           <label>${uploadLabel(pl)}</label>
         </div>
-        ${sourceToggle(enabled)}
+        ${sourceToggle(enabled, `upload:${pl.url}:toggle`)}
         <button class="btn btn-danger remove-upload" data-focusable
+                data-key="upload:${pl.url}:remove"
                 data-url="${pl.url}">${t('common.remove')}</button>
       </div>
     `;
+}
+
+function emptyHint(key: string, text: string): Safe {
+  return html`<div class="empty-hint" data-key="${key}">${text}</div>`;
+}
+
+function playlistHeaderRow(): Safe {
+  return html`
+    <div class="settings-row playlist-header-row" data-key="playlist-header">
+      <div class="settings-field"><label>${t('settings.name')}</label></div>
+      <div class="settings-field"><label>${t('settings.url')}</label></div>
+      <div class="playlist-header-spacer"></div>
+    </div>`;
+}
+
+/** One editable M3U playlist row, keyed by the entry's stable id. */
+function playlistRow(pl: Pick<PlaylistEntry, 'id' | 'name' | 'url'>, enabled: boolean): Safe {
+  const key = `playlist:${pl.id || pl.url}`;
+  return html`
+    <div class="settings-row ${enabled ? '' : 'source-disabled'}"
+         data-key="${key}" data-id="${pl.id}" data-source-entry>
+      <div class="settings-field">
+        <input type="text" class="settings-input playlist-name" data-key="${key}:name"
+               aria-label="${t('settings.playlistName')}" placeholder="${t('settings.myPlaylist')}"
+               data-focusable value="${pl.name || ''}">
+      </div>
+      <div class="settings-field">
+        <input type="url" class="settings-input playlist-url" data-key="${key}:url"
+               aria-label="${t('settings.playlistUrl')}" placeholder="https://...m3u"
+               data-focusable value="${pl.url || ''}">
+      </div>
+      ${sourceToggle(enabled, `${key}:toggle`)}
+      <button class="btn btn-danger remove-playlist" data-focusable
+              data-key="${key}:remove">${t('common.remove')}</button>
+    </div>`;
+}
+
+// Builds a detached node from an escaped template through morph(), so an
+// editor row is added without assigning markup to innerHTML.
+function appendRendered(parent: HTMLElement, content: Safe): HTMLElement | null {
+  const holder = document.createElement('div');
+  morph(holder, content);
+  const el = holder.firstElementChild as HTMLElement | null;
+  if (el) parent.appendChild(el);
+  return el;
 }
 
 function withEnabledState(entry: PlaylistEntry, enabled: boolean): PlaylistEntry {
@@ -363,28 +461,29 @@ export function liveCategoriesButtonContent(
 function xtreamCard(pl: Partial<PlaylistEntry>) {
   const liveOutput = normalizeXtreamLiveOutputPreference(pl.xtream?.liveOutput);
   const enabled = pl.enabled !== false;
+  const key = `xtream:${pl.id || ''}`;
   return html`
     <div class="xtream-card ${enabled ? '' : 'source-disabled'}"
-         data-id="${pl.id || ''}" data-source-entry>
+         data-key="${key}" data-id="${pl.id || ''}" data-source-entry>
       <div class="xtream-fields">
         <div class="settings-field">
           <label>${t('settings.label')}</label>
-          <input type="text" class="settings-input xtream-name" data-focusable
+          <input type="text" class="settings-input xtream-name" data-focusable data-key="${key}:name"
                  aria-label="${t('settings.accountLabel')}" placeholder="${t('settings.myProvider')}" value="${pl.name || ''}">
         </div>
         <div class="settings-field wide">
           <label>${t('settings.serverUrl')}</label>
-          <input type="url" class="settings-input xtream-url" data-focusable
+          <input type="url" class="settings-input xtream-url" data-focusable data-key="${key}:url"
                  aria-label="${t('settings.serverUrl')}" placeholder="http://host:port" value="${pl.url || ''}">
         </div>
         <div class="settings-field">
           <label>${t('settings.username')}</label>
-          <input type="text" class="settings-input xtream-username" data-focusable
+          <input type="text" class="settings-input xtream-username" data-focusable data-key="${key}:username"
                  aria-label="${t('settings.username')}" placeholder="username" value="${pl.xtream?.username || ''}">
         </div>
         <div class="settings-field">
           <label>${t('settings.password')}</label>
-          <input type="password" class="settings-input xtream-password" data-focusable
+          <input type="password" class="settings-input xtream-password" data-focusable data-key="${key}:password"
                  aria-label="${t('settings.password')}" placeholder="password" value="${pl.xtream?.password || ''}">
         </div>
         <div class="settings-field xtream-output">
@@ -397,13 +496,16 @@ function xtreamCard(pl: Partial<PlaylistEntry>) {
         </div>
       </div>
       <div class="xtream-card-foot">
-        ${sourceToggle(enabled)}
-        <button class="btn btn-secondary check-xtream" data-focusable>${t('settings.check')}</button>
-        <button class="btn btn-secondary xtream-live-categories" data-focusable>${liveCategoriesButtonContent(
+        ${sourceToggle(enabled, `${key}:toggle`)}
+        <button class="btn btn-secondary check-xtream" data-focusable
+                data-key="${key}:check">${t('settings.check')}</button>
+        <button class="btn btn-secondary xtream-live-categories" data-focusable
+                data-key="${key}:categories">${liveCategoriesButtonContent(
           normalizeLiveCategoryFilter(pl.xtream?.liveCategories),
           pl.id ? StorageService.getLiveCategorySnapshot(pl.id) : null,
         )}</button>
-        <button class="btn btn-danger remove-xtream" data-focusable>${t('common.remove')}</button>
+        <button class="btn btn-danger remove-xtream" data-focusable
+                data-key="${key}:remove">${t('common.remove')}</button>
         <div class="xtream-status"></div>
       </div>
     </div>`;
@@ -423,6 +525,7 @@ function manualEpgSourceRow(
       <div class="manual-epg-source-head">
         <span class="manual-epg-priority">${index + 1}</span>
         <input type="url" class="settings-input manual-epg-url" data-focusable
+               data-key="${key}:url"
                aria-label="${t('settings.xmltvUrl')}" value="${source.url}"
                placeholder="http://host/guide.xml">
         <button class="btn btn-secondary move-epg-earlier" data-key="${key}:earlier"
@@ -451,9 +554,16 @@ function manualEpgScopeOptions(
   playlists: EpgScopePlaylist[],
   rowKey: string,
 ): Safe {
+  return html`<div class="manual-epg-scope-options">${manualEpgScopeButtons(source, playlists, rowKey)}</div>`;
+}
+
+function manualEpgScopeButtons(
+  source: ManualEpgSource,
+  playlists: EpgScopePlaylist[],
+  rowKey: string,
+): Safe {
   const allPlaylists = source.playlistIds.length === 0;
   return html`
-    <div class="manual-epg-scope-options">
       <button class="epg-scope-option ${allPlaylists ? 'active' : ''}"
               data-focusable data-scope-all data-key="${rowKey}:all">
         ${t('settings.allPlaylists')}
@@ -465,8 +575,7 @@ function manualEpgScopeOptions(
                 data-key="${rowKey}:playlist:${playlist.id}">
           ${playlist.name || playlist.url}
         </button>
-      `)}
-    </div>`;
+      `)}`;
 }
 
 /** "expires 2026-08-01" (UTC) or "never expires" for a unix-seconds expiry. */
@@ -487,6 +596,19 @@ export type SaveAction = 'reload' | 'apply' | 'reset' | 'cancel' | 'edit-channel
 export class Settings {
   private container: HTMLElement;
   private onSave: (action: SaveAction) => void | Promise<void>;
+  private aiTesting = false;
+  // Bumped by render(), so a test that outlives the form it ran on is ignored.
+  private aiRender = 0;
+  // The subtitle language render() showed, to tell a phone change from an edit here.
+  private renderedSubtitleLanguage = '';
+  // Capabilities the last Test connection detected, saved with matching values.
+  private aiTested: LlmCapabilities | null = null;
+  // The Context size the last unsaved Test connection set; null when none.
+  private aiDetectedContext: number | null = null;
+  // The server and model (endpointSignature) aiDetectedContext was read from.
+  private aiDetectedFor: string | null = null;
+  // Context size was picked in this form, so a larger size a server reports won't raise it.
+  private aiContextChosen = false;
   private onChannelsChanged: () => void;
   private nav: SpatialNav;
   // The nav only picks elements geometrically; the scope holds the focused
@@ -509,6 +631,7 @@ export class Settings {
   private storedEpgOffsets: Record<string, number> = {};
   private confirmationPrompt = new ConfirmationPrompt('prompt.settings');
   private liveCategoryPicker = new LiveCategoryPicker();
+  private themeEditor = new ThemeEditor();
   // Picker results waiting for Save, per card id; `account` ties each to the
   // server and username it was chosen for.
   private pendingLiveCategories = new Map<string, {
@@ -550,6 +673,12 @@ export class Settings {
     this.onManageReminders = onManageReminders;
     this.onManageParentalControls = onManageParentalControls;
     this.nav = new SpatialNav(container, (el) => this.onNavFocus(el), { follow: false });
+    ProgramGenres.subscribe(() => {
+      const status = $('#ai-program-genres-status', this.container);
+      if (!status) return;
+      status.textContent = ProgramGenres.statusText();
+      status.hidden = !status.textContent;
+    });
     this.focusScope = Focus.register({
       id: 'view.settings',
       root: container,
@@ -567,7 +696,7 @@ export class Settings {
     });
 
     // Mouse/pointer support: clicking a focusable element behaves like remote OK.
-    // Attached once on the persistent container (render() replaces innerHTML).
+    // Attached once on the persistent container, which render() morphs in place.
     // Marked `data-self-activate` so the global click handler skips this subtree
     // (this local handler is the "OK" action).
     this.container.setAttribute('data-self-activate', '');
@@ -586,7 +715,7 @@ export class Settings {
 
     // The global key handler ignores most keys in a text field, so the field
     // owns its ways out. Each sets where the ring lands before the caret goes.
-    // Attached once on the persistent container (render() replaces innerHTML).
+    // Attached once on the persistent container, which render() morphs in place.
     this.container.addEventListener('keydown', (e: KeyboardEvent) => {
       const input = e.target as HTMLInputElement;
       if (input.tagName !== 'INPUT') return;
@@ -624,7 +753,14 @@ export class Settings {
 
     this.container.addEventListener('input', (e: Event) => {
       const input = e.target as HTMLInputElement;
-      if (input.classList.contains('manual-epg-url')) {
+      if (input.id === 'ai-base-url') {
+        this.guardAiSecrets(input.value);
+        this.forgetStaleDetection();
+        this.followDefaultContext();
+      } else if (input.id === 'ai-model') {
+        this.forgetStaleDetection();
+        this.followDefaultContext();
+      } else if (input.classList.contains('manual-epg-url')) {
         this.refreshEpgOffsetEditor(this.manualEpgSourcesFromEditor(), input.value.trim());
       } else if (
         input.classList.contains('playlist-name')
@@ -720,6 +856,13 @@ export class Settings {
   }
 
   render(): void {
+    // A fresh form starts without an earlier, unsaved connection test.
+    this.aiTested = null;
+    this.aiDetectedContext = null;
+    this.aiDetectedFor = null;
+    this.aiContextChosen = false;
+    this.aiTesting = false;
+    this.aiRender++;
     this.pendingLiveCategories.clear();
     const allPlaylists = StorageService.getPlaylists();
     const playlists = allPlaylists.filter(pl => pl.source !== 'upload' && pl.source !== 'xtream');
@@ -736,16 +879,21 @@ export class Settings {
     const autoPlay = StorageService.getAutoPlay();
     const livePreview = StorageService.getLivePreview();
     const channelCycleMode = StorageService.getChannelCycleMode();
+    const videoQuality = StorageService.getVideoQuality();
     const showHidden = StorageService.getShowHiddenChannels();
     const feedTime = StorageService.getTzMode() === 'feed';
+    const guideLayout = StorageService.getGuideLayout();
     const tzOffset = StorageService.getEpgTzOffset();
     const os = StorageService.getOnlineSubtitleConfig();
+    const ai = StorageService.getLlmConfig();
+    this.renderedSubtitleLanguage = os.preferredLanguage;
     const theme = StorageService.getTheme();
     this.selectedTheme = theme;
     const overlayStyle = StorageService.getOverlayStyle();
     const textSize = StorageService.getTextSize();
     const localePreference = StorageService.getLocalePreference();
     const liveReconnectAttempts = StorageService.getLiveReconnectAttempts();
+    const headerPlayback = StorageService.getHeaderPlayback();
     const numberEntryOsdTimeoutMs = StorageService.getNumberEntryOsdTimeoutMs();
     const playerOsdTimeoutMs = StorageService.getPlayerOsdTimeoutMs();
     const screenSaverMinutes = StorageService.getScreenSaverMinutes();
@@ -766,9 +914,11 @@ export class Settings {
       ? 'parental.statusOn'
       : 'parental.statusOff');
 
-    this.container.innerHTML = String(html`
+    // morph() strips the tint markRow() added, so land() must add it again.
+    this.currentRow = null;
+    morph(this.container, html`
       <div class="settings-view">
-        <nav class="settings-sidebar" data-nav-container aria-label="${t('common.settings')}">
+        <nav class="settings-sidebar" data-nav-container data-nav-leave-down="#cancel-settings" aria-label="${t('common.settings')}">
           <h2 class="settings-title">${t('common.settings')}</h2>
           <div class="settings-nav-list">
             ${SETTINGS_CATEGORIES.map((category, index) => settingsNavItem(category, index === 0))}
@@ -786,7 +936,8 @@ export class Settings {
         </nav>
 
         <div class="settings-main">
-          <div class="settings-scroll">
+          <div class="settings-scroll" data-nav-container data-nav-straight
+               data-nav-leave-left=".settings-nav-item.active" data-nav-leave-right="">
             <div class="settings-category" id="settings-general" data-settings-category="general">
               <div class="settings-general-row">
                 <div class="settings-section settings-general-language">
@@ -800,7 +951,7 @@ export class Settings {
                 <div class="settings-section settings-general-device">
                   <h3 class="settings-section-title">${t('settings.deviceSetup')}</h3>
                   <div class="source-box setup-box-info device-setup-card"
-                       id="setup-info">${t('settings.checkingSetup')}</div>
+                       id="setup-info" data-morph-preserve>${t('settings.checkingSetup')}</div>
                 </div>
               </div>
               <div class="settings-section">
@@ -811,7 +962,7 @@ export class Settings {
                   <button class="btn ${ParentalControlService.configured
                     ? 'btn-secondary'
                     : 'btn-primary'}" ${parentalSupported ? raw('data-focusable') : raw('disabled')}
-                    id="manage-parental-controls">
+                    data-key="manage-parental-controls" id="manage-parental-controls">
                     ${t(ParentalControlService.configured ? 'parental.manage' : 'parental.turnOn')}
                   </button>
                   <div class="settings-item-hint">${t(parentalSupported
@@ -827,9 +978,9 @@ export class Settings {
                 <div class="xtream-entries" id="xtream-entries">
                   ${accounts.length
                     ? html`${accounts.map((pl) => xtreamCard(pl))}`
-                    : html`<div class="empty-hint">${t('settings.noXtream')}</div>`}
+                    : emptyHint('xtream-empty', t('settings.noXtream'))}
                 </div>
-                <button class="btn btn-primary" data-focusable id="add-xtream">${t('settings.addXtream')}</button>
+                <button class="btn btn-primary" data-focusable data-key="add-xtream" id="add-xtream">${t('settings.addXtream')}</button>
                 <div class="settings-item-hint">
                   <strong>${t('settings.streamFormat')}:</strong> ${t('settings.streamFormatHint')}
                 </div>
@@ -842,32 +993,10 @@ export class Settings {
                 <h3 class="settings-section-title">${t('settings.playlists')}</h3>
                 <div class="playlist-entries" id="playlist-entries">
                   ${playlists.length
-                    ? html`
-                      <div class="settings-row playlist-header-row">
-                        <div class="settings-field"><label>${t('settings.name')}</label></div>
-                        <div class="settings-field"><label>${t('settings.url')}</label></div>
-                        <div class="playlist-header-spacer"></div>
-                      </div>
-                      ${playlists.map((pl) => html`
-                      <div class="settings-row ${isSourceEnabled(pl) ? '' : 'source-disabled'}"
-                           data-id="${pl.id}" data-source-entry>
-                        <div class="settings-field">
-                          <input type="text" class="settings-input playlist-name"
-                                 aria-label="${t('settings.playlistName')}" placeholder="${t('settings.myPlaylist')}"
-                                 data-focusable value="${pl.name || ''}">
-                        </div>
-                        <div class="settings-field">
-                          <input type="url" class="settings-input playlist-url"
-                                 aria-label="${t('settings.playlistUrl')}" placeholder="https://...m3u"
-                                 data-focusable value="${pl.url || ''}">
-                        </div>
-                        ${sourceToggle(isSourceEnabled(pl))}
-                        <button class="btn btn-danger remove-playlist" data-focusable>${t('common.remove')}</button>
-                      </div>
-                    `)}`
-                    : html`<div class="empty-hint">${t('settings.noPlaylists')}</div>`}
+                    ? html`${playlistHeaderRow()}${playlists.map((pl) => playlistRow(pl, isSourceEnabled(pl)))}`
+                    : emptyHint('playlist-empty', t('settings.noPlaylists'))}
                 </div>
-                <button class="btn btn-primary" data-focusable id="add-playlist">${t('settings.addPlaylist')}</button>
+                <button class="btn btn-primary" data-focusable data-key="add-playlist" id="add-playlist">${t('settings.addPlaylist')}</button>
               </div>
 
               <div class="settings-section">
@@ -876,7 +1005,7 @@ export class Settings {
                   <div class="upload-entries" id="upload-entries">
                     ${uploads.length
                       ? uploads.map((pl) => uploadRow(pl))
-                      : html`<div class="empty-hint">${t('settings.noUploads')}</div>`}
+                      : emptyHint('upload-empty', t('settings.noUploads'))}
                   </div>
                 </div>
               </div>
@@ -886,7 +1015,7 @@ export class Settings {
                 ${this.channelHealthPanel()}
                 <div class="settings-item settings-item--action">
                   <div class="settings-item-title">${t('settings.editChannelList')}</div>
-                  <button class="btn btn-secondary" data-focusable id="edit-channel-list"
+                  <button class="btn btn-secondary" data-focusable data-key="edit-channel-list" id="edit-channel-list"
                           aria-label="${t('settings.editChannelList')}">${t('settings.editChannelList')}</button>
                   <div class="settings-item-hint">${t('settings.editChannelListHint')}</div>
                 </div>
@@ -897,7 +1026,7 @@ export class Settings {
                 </div>
                 <div class="settings-item settings-item--action">
                   <div class="settings-item-title">${t('settings.resetCustomization')}</div>
-                  <button class="btn btn-danger" data-focusable id="reset-customization"
+                  <button class="btn btn-danger" data-focusable data-key="reset-customization" id="reset-customization"
                           aria-label="${t('settings.resetCustomization')}">${t('settings.resetCustomization')}</button>
                   <div class="settings-item-hint">${t('settings.resetCustomizationHint')}</div>
                 </div>
@@ -918,12 +1047,17 @@ export class Settings {
                           index,
                           manualEpgSources.length,
                         ))
-                      : html`<div class="empty-hint">${t('settings.noEpgSources')}</div>`}
+                      : emptyHint('manual-epg-empty', t('settings.noEpgSources'))}
                   </div>
-                  <button class="btn btn-primary" data-focusable id="add-epg-source">
+                  <button class="btn btn-primary" data-focusable data-key="add-epg-source" id="add-epg-source">
                     <span class="btn-add-icon" aria-hidden="true">+</span>${t('settings.addEpgSource')}
                   </button>
                   <div class="settings-item-hint">${t('settings.xmltvUrlsHint')}</div>
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.guideLayout')}</div>
+                  ${toggleGroup('guide-layout', [{ value: 'schedule', label: t('settings.guideLayoutSchedule') }, { value: 'timeline', label: t('settings.guideLayoutTimeline') }], guideLayout)}
+                  <div class="settings-item-hint">${t('settings.guideLayoutHint')}</div>
                 </div>
                 <div class="settings-item">
                   <div class="settings-item-title">${t('settings.timeZone')}</div>
@@ -943,7 +1077,7 @@ export class Settings {
                 </div>
                 <div class="settings-item settings-item--action">
                   <div class="settings-item-title">${t('reminderManager.title')}</div>
-                  <button class="btn btn-secondary" data-focusable id="manage-reminders">
+                  <button class="btn btn-secondary" data-focusable data-key="manage-reminders" id="manage-reminders">
                     ${t('settings.manageReminders', {
                       count: ReminderService.listManageable().length,
                     })}
@@ -957,9 +1091,7 @@ export class Settings {
                 <h3 class="settings-section-title">${t('settings.appearance')}</h3>
                 <div class="settings-item">
                   <div class="settings-item-title">${t('settings.theme')}</div>
-                  <div class="theme-swatch-grid">
-                    ${THEMES.map(t => themeSwatch(t, theme))}
-                  </div>
+                  <div class="theme-picker" data-theme-picker>${this.themePickerContent()}</div>
                 </div>
                 <div class="settings-item">
                   <div class="settings-item-title">${t('settings.overlayGlass')}</div>
@@ -985,6 +1117,15 @@ export class Settings {
             <div class="settings-category" id="settings-playback" data-settings-category="playback">
               <div class="settings-section">
                 <h3 class="settings-section-title">${t('settings.playback')}</h3>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.videoQuality')}</div>
+                  ${dropdown(
+                    'video-quality',
+                    VIDEO_QUALITIES.map(value => ({ value, label: videoQualityLabel(value) })),
+                    videoQuality,
+                  )}
+                  <div class="settings-item-hint">${t('settings.videoQualityHint')}</div>
+                </div>
                 <div class="settings-item">
                   <div class="settings-item-title">${t('settings.autoPlay')}</div>
                   ${toggleGroup('auto-play', [{ value: 'on', label: t('settings.on') }, { value: 'off', label: t('settings.off') }], autoPlay ? 'on' : 'off')}
@@ -1015,14 +1156,14 @@ export class Settings {
                 <div class="settings-row">
                   <div class="settings-field wide">
                     <label><span class="settings-domain">SubDL.com</span> ${t('settings.apiKey')}</label>
-                    <input type="text" class="settings-input" data-focusable id="subdl-key"
+                    <input type="text" class="settings-input" data-focusable data-key="subdl-key" id="subdl-key"
                            value="${os.subdl.apiKey}" placeholder="api_key">
                   </div>
                 </div>
                 <div class="settings-row">
                   <div class="settings-field wide">
                     <label><span class="settings-domain">Assrt.net</span> ${t('settings.assrtToken')}</label>
-                    <input type="text" class="settings-input" data-focusable id="assrt-key"
+                    <input type="text" class="settings-input" data-focusable data-key="assrt-key" id="assrt-key"
                            value="${os.assrt.apiKey}" placeholder="token">
                     <div class="settings-item-hint">${t('settings.assrtDescription')}</div>
                   </div>
@@ -1030,19 +1171,89 @@ export class Settings {
                 <div class="settings-row">
                   <div class="settings-field">
                     <label><span class="settings-domain">OpenSubtitles.com</span> ${t('settings.apiKey')}</label>
-                    <input type="text" class="settings-input" data-focusable id="os-key"
+                    <input type="text" class="settings-input" data-focusable data-key="os-key" id="os-key"
                            value="${os.opensubtitles.apiKey}" placeholder="api_key">
                   </div>
                   <div class="settings-field">
                     <label>${t('settings.username')}</label>
-                    <input type="text" class="settings-input" data-focusable id="os-user"
+                    <input type="text" class="settings-input" data-focusable data-key="os-user" id="os-user"
                            value="${os.opensubtitles.username}" placeholder="username">
                   </div>
                   <div class="settings-field">
                     <label>${t('settings.password')}</label>
-                    <input type="password" class="settings-input" data-focusable id="os-pass"
+                    <input type="password" class="settings-input" data-focusable data-key="os-pass" id="os-pass"
                            value="${os.opensubtitles.password}" placeholder="password">
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-category" id="settings-ai" data-settings-category="ai">
+              <div class="settings-section">
+                <h3 class="settings-section-title">${t('settings.ai')}</h3>
+                <div class="settings-item-hint ai-intro">${t('settings.aiIntro')}</div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiUse')}</div>
+                  ${toggleGroup('ai-enabled', [{ value: 'on', label: t('settings.on') }, { value: 'off', label: t('settings.off') }], ai.enabled ? 'on' : 'off')}
+                  <div class="settings-item-hint">${t('settings.aiPrivacyHint')}</div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-field wide">
+                    <label>${t('settings.serverUrl')}</label>
+                    <input type="url" class="settings-input" data-focusable data-key="ai-base-url" id="ai-base-url"
+                           value="${ai.baseUrl}" placeholder="http://192.168.1.10:8080/v1">
+                    <div class="settings-item-hint">${t('settings.aiServerHint')}</div>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-field">
+                    <label>${t('settings.apiKey')}</label>
+                    <input type="text" class="settings-input" data-focusable data-key="ai-api-key" id="ai-api-key"
+                           value="${ai.apiKey}" placeholder="api_key">
+                  </div>
+                  <div class="settings-field">
+                    <label>${t('settings.aiModel')}</label>
+                    <input type="text" class="settings-input" data-focusable data-key="ai-model" id="ai-model"
+                           value="${ai.model}">
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-field wide">
+                    <label>${t('settings.aiExtraHeaders')}</label>
+                    <input type="text" class="settings-input" data-focusable data-key="ai-extra-headers" id="ai-extra-headers"
+                           value="${ai.extraHeaders}" placeholder="api-key: value">
+                    <div class="settings-item-hint">${t('settings.aiExtraHeadersHint')}</div>
+                  </div>
+                </div>
+                <div class="settings-row ai-test-row">
+                  <button class="btn btn-secondary" data-focusable data-key="ai-test-connection" id="ai-test-connection">${t('settings.aiTestConnection')}</button>
+                  <div class="ai-status" id="ai-status" data-key="ai-status"></div>
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiContextSize')}</div>
+                  ${dropdown('ai-context-size', aiCountOptions(AI_CONTEXT_SIZES, effectiveContextTokens(ai), false), String(effectiveContextTokens(ai)))}
+                  <div class="settings-item-hint">${t('settings.aiContextSizeHint')}</div>
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiDailyRequestLimit')}</div>
+                  ${dropdown('ai-daily-requests', aiCountOptions(AI_REQUEST_LIMITS, ai.dailyRequestCap, true), String(ai.dailyRequestCap))}
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiDailyTokenLimit')}</div>
+                  ${dropdown('ai-daily-tokens', aiCountOptions(AI_TOKEN_LIMITS, ai.dailyTokenCap, true), String(ai.dailyTokenCap))}
+                  <div class="settings-item-hint">${t('settings.aiLimitsHint')}</div>
+                  <div class="settings-item-hint" id="ai-usage">${aiUsageText()}</div>
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiSearchExpansion')}</div>
+                  ${toggleGroup('ai-search-expansion', [{ value: 'on', label: t('settings.on') }, { value: 'off', label: t('settings.off') }], ai.features[SEARCH_EXPANSION_FEATURE] === true ? 'on' : 'off')}
+                  <div class="settings-item-hint">${t('settings.aiSearchExpansionHint')}</div>
+                </div>
+                <div class="settings-item">
+                  <div class="settings-item-title">${t('settings.aiProgramGenres')}</div>
+                  ${toggleGroup('ai-program-genres', [{ value: 'on', label: t('settings.on') }, { value: 'off', label: t('settings.off') }], ai.features[PROGRAM_GENRES_FEATURE] === true ? 'on' : 'off')}
+                  <div class="settings-item-hint">${t('settings.aiProgramGenresHint')}</div>
+                  ${programGenresStatus()}
                 </div>
               </div>
             </div>
@@ -1084,6 +1295,20 @@ export class Settings {
                       })),
                       String(liveReconnectAttempts),
                     )}
+                    </div>
+                  </div>
+                  <div class="settings-advanced-row">
+                    <div class="settings-advanced-group" aria-hidden="true"></div>
+                    <div class="settings-advanced-description">
+                      <div class="settings-item-title">${t('settings.httpHeaders')}</div>
+                      <div class="settings-item-hint">${t('settings.httpHeadersHint')}</div>
+                    </div>
+                    <div class="settings-advanced-control">
+                    ${toggleGroup('header-playback', [
+                      { value: 'off', label: t('common.off') },
+                      { value: 'luna', label: t('settings.httpHeadersMediaService') },
+                      { value: 'proxy', label: t('settings.httpHeadersLocalProxy') },
+                    ], headerPlayback)}
                     </div>
                   </div>
                   <div class="settings-advanced-row">
@@ -1151,7 +1376,7 @@ export class Settings {
                     </div>
                   </div>
                   ${enabledAccounts.length ? html`
-                    <div class="settings-advanced-row">
+                    <div class="settings-advanced-row" data-key="xtream-catalog-refresh-row">
                       <div class="settings-advanced-group" aria-hidden="true"></div>
                       <div class="settings-advanced-description">
                         <div class="settings-item-title">${t('settings.xtreamCatalogRefreshInterval')}</div>
@@ -1189,40 +1414,41 @@ export class Settings {
                 <h3 class="settings-section-title">${t('settings.dataManagement')}</h3>
                 <div class="settings-item settings-item--action">
                   <div class="settings-item-title">${t('channel.recentlyWatched')}</div>
-                  <button class="btn btn-danger" data-focusable id="clear-recently-watched"
+                  <button class="btn btn-danger" data-focusable data-key="clear-recently-watched" id="clear-recently-watched"
                           aria-label="${t('settings.clearRecentlyWatched')}">${t('settings.clearRecentlyWatched')}</button>
                   <div class="settings-item-hint">
                     ${t('settings.clearRecentDescription')}
                   </div>
                 </div>
                 ${this.watchlistAccount ? html`
-                  <div class="settings-item settings-item--action">
+                  <div class="settings-item settings-item--action" data-key="continue-watching-item">
                     <div class="settings-item-title">${t('catalog.continueWatching')}</div>
-                    <button class="btn btn-danger" data-focusable id="clear-continue-watching"
+                    <button class="btn btn-danger" data-focusable data-key="clear-continue-watching" id="clear-continue-watching"
                             aria-label="${t('settings.clearContinueWatching')}">${t('settings.clearContinueWatching')}</button>
                     <div class="settings-item-hint" id="continue-watching-count-hint" aria-live="polite">
                       ${this.collectionDescription('continue')}
                     </div>
                   </div>
-                  <div class="settings-item settings-item--action">
+                  <div class="settings-item settings-item--action" data-key="watchlist-item">
                     <div class="settings-item-title">${t('common.watchlist')}</div>
-                    <button class="btn btn-danger" data-focusable id="clear-watchlist"
+                    <button class="btn btn-danger" data-focusable data-key="clear-watchlist" id="clear-watchlist"
                             aria-label="${t('settings.clearWatchlist')}">${t('settings.clearWatchlist')}</button>
                     <div class="settings-item-hint" id="watchlist-count-hint" aria-live="polite">
                       ${this.collectionDescription('watchlist')}
                     </div>
                   </div>
                 ` : ''}
-                <div class="cache-usage" id="cache-usage" aria-live="polite">
+                <div class="cache-usage" id="cache-usage" data-key="cache-usage"
+                     data-morph-preserve aria-live="polite">
                   <div class="cache-usage-loading">${t('common.loading')}</div>
                 </div>
-                <div class="settings-maintenance">
-                  <button class="btn btn-secondary" data-focusable id="refresh-data">${t('settings.refreshAll')}</button>
-                  <button class="btn btn-danger" data-focusable id="clear-cache">${t('settings.clearCache')}</button>
+                <div class="settings-maintenance" data-key="settings-maintenance">
+                  <button class="btn btn-secondary" data-focusable data-key="refresh-data" id="refresh-data">${t('settings.refreshAll')}</button>
+                  <button class="btn btn-danger" data-focusable data-key="clear-cache" id="clear-cache">${t('settings.clearCache')}</button>
                 </div>
-                <div class="settings-item settings-item--action settings-reset">
+                <div class="settings-item settings-item--action settings-reset" data-key="settings-reset">
                   <div class="settings-item-title">${t('settings.resetApp')}</div>
-                  <button class="btn btn-danger" data-focusable id="reset-app"
+                  <button class="btn btn-danger" data-focusable data-key="reset-app" id="reset-app"
                           aria-label="${t('settings.resetApp')}">${t('settings.resetApp')}</button>
                   <div class="settings-item-hint">${t('settings.resetAppDescription')}</div>
                 </div>
@@ -1234,13 +1460,15 @@ export class Settings {
             </div>
           </div>
 
-          <div class="settings-actions" data-nav-container>
-            <button class="btn btn-secondary btn-large" data-focusable id="cancel-settings">${t('common.cancel')}</button>
-            <button class="btn btn-primary btn-large" data-focusable id="save-settings">${t('settings.saveApply')}</button>
+          <div class="settings-actions" data-nav-container data-nav-straight data-nav-remember
+               data-nav-leave-left=".settings-nav-item.active" data-nav-leave-right="">
+            <button class="btn btn-secondary btn-large" data-focusable data-key="cancel-settings" id="cancel-settings">${t('common.cancel')}</button>
+            <button class="btn btn-primary btn-large" data-focusable data-key="save-settings" id="save-settings">${t('settings.saveApply')}</button>
           </div>
         </div>
       </div>
     `);
+    this.discardEdits();
 
     this.enter();
     void this.refreshSetupInfo();
@@ -1249,6 +1477,15 @@ export class Settings {
     // app.ts → subscribeToServiceEvents) and call refreshUploads() directly.
     void this.refreshUploads();
     void this.loadCacheUsage();
+  }
+
+  // A render reopens Settings, which drops unsaved edits. morph() writes the
+  // stored value to the `value` attribute, which a field the user typed in
+  // no longer follows, so its text is put back by hand.
+  private discardEdits(): void {
+    this.container.querySelectorAll('input').forEach((input) => {
+      if (input.value !== input.defaultValue) input.value = input.defaultValue;
+    });
   }
 
   private epgSources(manualSources: ManualEpgSource[], playlists: PlaylistEntry[]): EpgSource[] {
@@ -1331,22 +1568,26 @@ export class Settings {
           ${selected
             ? html`
               <button class="btn btn-secondary epg-offset-step" data-focusable
+                      data-key="epg-offset:earlier"
                       data-offset-delta="-${CONFIG.EPG.OFFSET_STEP_MINUTES}"
                       aria-label="${t('settings.offsetEarlier')}">-</button>
               <button class="btn btn-secondary epg-offset-value" data-focusable
-                      aria-label="${t('settings.offsetReset')}">
+                      data-key="epg-offset:value" aria-label="${t('settings.offsetReset')}">
                 ${formatEpgOffset(offset)}
               </button>
               <button class="btn btn-secondary epg-offset-step" data-focusable
+                      data-key="epg-offset:later"
                       data-offset-delta="${CONFIG.EPG.OFFSET_STEP_MINUTES}"
                       aria-label="${t('settings.offsetLater')}">+</button>
             `
             : html`
-              <button class="btn btn-secondary epg-offset-step" disabled>-</button>
-              <button class="btn btn-secondary epg-offset-value" disabled>
+              <button class="btn btn-secondary epg-offset-step" data-key="epg-offset:earlier"
+                      disabled>-</button>
+              <button class="btn btn-secondary epg-offset-value" data-key="epg-offset:value" disabled>
                 ${formatEpgOffset(0)}
               </button>
-              <button class="btn btn-secondary epg-offset-step" disabled>+</button>
+              <button class="btn btn-secondary epg-offset-step" data-key="epg-offset:later"
+                      disabled>+</button>
             `}
         </div>
       </div>
@@ -1400,6 +1641,7 @@ export class Settings {
   // after: the pane is re-morphed on every render, so a held element goes stale.
   // Up walks the category column on its own, so Up from the first
   // category leaves for the tab bar rather than the pane beside it.
+  // Down from the last category takes the sidebar's leave rule to Cancel.
   private moveFocus(action: NavDirection): boolean {
     const open = this.container.querySelector<HTMLElement>('.dropdown.open');
     const column = action === 'up'
@@ -1458,9 +1700,10 @@ export class Settings {
         {
           const openDropdown = this.container.querySelector<HTMLElement>('.dropdown.open');
           if (openDropdown) this.closeDropdown(openDropdown);
-          const peer = this.leftPeer(this.nav.focused);
-          if (peer) this.nav.focus(peer);
-          else this.focusActiveCategory();
+          // The pane's scroll position may highlight another category than
+          // the one a pointer-placed control belongs to.
+          this.markCategoryOf(this.nav.focused);
+          if (!this.nav.move(action)) this.focusActiveCategory();
         }
         break;
 
@@ -1480,12 +1723,17 @@ export class Settings {
   }
 
   focusReminderEntry(): void {
+    const entry = this.refreshReminderCount();
+    if (entry) this.nav.focus(entry);
+  }
+
+  refreshReminderCount(): HTMLElement | null {
     const entry = $('#manage-reminders', this.container);
-    if (!entry) return;
+    if (!entry) return null;
     entry.textContent = t('settings.manageReminders', {
       count: ReminderService.listManageable().length,
     });
-    this.nav.focus(entry);
+    return entry;
   }
 
   private activate(el: HTMLElement): void {
@@ -1511,6 +1759,8 @@ export class Settings {
       this.authorizeSourceRemoval(this.sourceId(el), () => this.removeXtreamEntry(el));
     } else if (el.classList.contains('check-xtream')) {
       void this.checkXtreamAccount(el);
+    } else if (el.id === 'ai-test-connection') {
+      void this.testAiConnection();
     } else if (el.classList.contains('xtream-live-categories')) {
       this.openLiveCategories(el);
     } else if (el.classList.contains('source-toggle')) {
@@ -1525,6 +1775,9 @@ export class Settings {
       this.toggleDropdown(el.closest<HTMLElement>('.dropdown'));
     } else if (el.classList.contains('dropdown-option')) {
       this.selectDropdownOption(el);
+    } else if (el.classList.contains('toggle-option') && el.parentElement?.id === 'ai-program-genres'
+      && el.dataset.value === 'on' && !el.classList.contains('active')) {
+      void this.confirmProgramGenres(el);
     } else if (el.classList.contains('toggle-option')) {
       // Single-select toggle group: clear the siblings, activate the chosen option.
       el.parentElement?.querySelectorAll('.toggle-option').forEach(b => b.classList.remove('active'));
@@ -1533,6 +1786,10 @@ export class Settings {
       this.adjustEpgOffset(Number(el.dataset.offsetDelta));
     } else if (el.classList.contains('epg-offset-value')) {
       this.setEpgOffset(0);
+    } else if (el.hasAttribute('data-theme-new')) {
+      this.openThemeEditor(null);
+    } else if (el.dataset.themeAction) {
+      this.themeAction(el.dataset.themeAction);
     } else if (el.classList.contains('theme-swatch')) {
       this.selectThemeSwatch(el);
     } else if (el.id === 'save-settings') {
@@ -1809,6 +2066,7 @@ export class Settings {
         <span>${t('settings.onlineSubtitles')} <strong>${formatBytes(usage.categories.subtitle.bytes)}</strong></span>
         <span>${t('settings.channelHealth')} <strong>${formatBytes(usage.categories.health.bytes)}</strong></span>
         <span>${t('settings.searchIndex')} <strong>${formatBytes(usage.categories.search.bytes)}</strong></span>
+        <span>${t('settings.aiResults')} <strong>${formatBytes(usage.categories.ai.bytes)}</strong></span>
       </div>
     `);
   }
@@ -1820,8 +2078,11 @@ export class Settings {
         this.cancelChannelHealthCheck();
         await activeCheck;
       }
+      // Stopped first, so a batch finishing meanwhile can't write genres back.
+      ProgramGenres.cancel();
       await clearAllCachedData();
       ChannelHealthService.reset();
+      ProgramGenres.reset();
       this.updateChannelHealthPanel();
       this.onChannelsChanged();
       await this.loadCacheUsage();
@@ -1852,12 +2113,13 @@ export class Settings {
   }
 
   get isPromptVisible(): boolean {
-    return this.confirmationPrompt.visible || this.liveCategoryPicker.visible;
+    return this.confirmationPrompt.visible || this.liveCategoryPicker.visible || this.themeEditor.visible;
   }
 
   dismissPrompt(): void {
     this.confirmationPrompt.hide();
     this.liveCategoryPicker.hide();
+    this.themeEditor.hide();
   }
 
   // Live theme preview: focusing (D-pad) or hovering (pointer) a swatch previews
@@ -2027,8 +2289,9 @@ export class Settings {
   }
 
   // A key names the control by its data-key or id, or else by its place
-  // among its kind under the nearest ancestor with an id. Most of Settings
-  // is rebuilt on every open, and the key finds the new node.
+  // among its kind under the nearest ancestor with an id. Settings' own
+  // controls all carry a data-key, which render()'s morph keeps on the same
+  // node; the other forms cover controls a shared template leaves unkeyed.
   private keyOf(el: HTMLElement): string {
     if (el.dataset.key) return `=${el.dataset.key}`;
     if (el.id) return `#${el.id}`;
@@ -2163,30 +2426,6 @@ export class Settings {
     this.categoryScrollFrame = window.requestAnimationFrame(watch);
   }
 
-  private leftPeer(el: HTMLElement | null): HTMLElement | null {
-    if (!el) return null;
-    const group = el.closest<HTMLElement>(
-      '.toggle-group, .theme-swatch-grid, .settings-row, .xtream-fields, .xtream-card-foot, .settings-actions, .epg-offset-controls',
-    );
-    if (!group) return null;
-    const rect = el.getBoundingClientRect();
-    let best: HTMLElement | null = null;
-    let bestScore = Infinity;
-    for (const candidate of group.querySelectorAll<HTMLElement>('[data-focusable]')) {
-      if (candidate === el) continue;
-      const other = candidate.getBoundingClientRect();
-      const overlap = Math.min(rect.bottom, other.bottom) - Math.max(rect.top, other.top);
-      if (other.left >= rect.left - 5 || overlap <= 5) continue;
-      const score = rect.left - other.right
-        + Math.abs((rect.top + rect.bottom) - (other.top + other.bottom));
-      if (score < bestScore) {
-        best = candidate;
-        bestScore = score;
-      }
-    }
-    return best;
-  }
-
   private focusActiveCategory(): void {
     const active = this.container.querySelector<HTMLElement>('.settings-nav-item.active')
       ?? this.container.querySelector<HTMLElement>('.settings-nav-item');
@@ -2241,10 +2480,123 @@ export class Settings {
   private selectThemeSwatch(el: HTMLElement): void {
     const id = el.dataset.themeId;
     if (!id) return;
-    this.container.querySelectorAll('.theme-swatch').forEach(s => s.classList.remove('active'));
-    el.classList.add('active');
     this.selectedTheme = id;
     previewTheme(id);
+    this.renderThemePicker();
+  }
+
+  // The presets, the custom themes, a New theme tile while there is room, and
+  // the actions for the selected theme. A full set keeps Customize visible but
+  // disabled, with the limit spelled out.
+  private themePickerContent(): Safe {
+    const customs = StorageService.getCustomThemes();
+    const selected = this.selectedTheme;
+    const custom = customs.some(theme => theme.id === selected);
+    const full = customs.length >= MAX_CUSTOM_THEMES;
+    return html`
+      <div class="theme-swatch-grid">
+        ${THEMES.map(theme => themeSwatch(theme, selected))}
+        ${customs.map(theme => themeSwatch(theme, selected))}
+        ${full ? '' : html`
+          <button class="theme-swatch theme-swatch-new" data-focusable data-key="theme:new" data-theme-new>
+            <span class="theme-swatch-new-art">
+              ${themePreviewMock()}
+              <span class="theme-swatch-new-icon">${raw(PLUS_ICON)}</span>
+            </span>
+            <span class="theme-swatch-name">${t('theme.new')}</span>
+          </button>`}
+      </div>
+      <div class="theme-actions">
+        ${custom ? html`
+          <button class="btn btn-secondary" data-focusable data-key="theme-action:edit"
+                  data-theme-action="edit">${t('theme.edit')}</button>
+          <button class="btn btn-danger" data-focusable data-key="theme-action:delete"
+                  data-theme-action="delete">${t('common.delete')}</button>`
+        : html`
+          <button class="btn btn-secondary" ${full ? raw('disabled') : raw('data-focusable')}
+                  data-key="theme-action:customize" data-theme-action="customize">${t('theme.customize')}</button>`}
+      </div>
+      ${full && !custom ? html`<div class="settings-item-hint">${tp('theme.limitHint', MAX_CUSTOM_THEMES)}</div>` : ''}`;
+  }
+
+  private renderThemePicker(): void {
+    const host = this.container.querySelector<HTMLElement>('[data-theme-picker]');
+    if (host) morph(host, this.themePickerContent());
+  }
+
+  private focusThemeKey(key: string): void {
+    const el = this.resolveKey(key)
+      ?? this.container.querySelector<HTMLElement>(`[data-key="theme:${this.selectedTheme}"]`);
+    if (el) this.nav.focus(el);
+  }
+
+  private themeAction(action: string): void {
+    const custom = StorageService.getCustomThemes().find(theme => theme.id === this.selectedTheme);
+    if (action === 'customize') this.openThemeEditor(null);
+    else if (action === 'edit' && custom) this.openThemeEditor(custom);
+    else if (action === 'delete' && custom) this.confirmDeleteTheme(custom);
+  }
+
+  private nextThemeName(customs: CustomTheme[]): string {
+    const taken = new Set(customs.map(theme => theme.name));
+    let number = 1;
+    while (taken.has(t('theme.defaultName', { number }))) number++;
+    return t('theme.defaultName', { number });
+  }
+
+  // A new theme starts from the selected preset, or from the selected custom
+  // theme's own base. Saving selects it, pending Save Changes like any swatch.
+  private openThemeEditor(theme: CustomTheme | null): void {
+    const customs = StorageService.getCustomThemes();
+    if (!theme && customs.length >= MAX_CUSTOM_THEMES) return;
+    const selectedCustom = customs.find(custom => custom.id === this.selectedTheme);
+    const base = selectedCustom?.base ?? (isValidTheme(this.selectedTheme) ? this.selectedTheme : DEFAULT_THEME);
+    let returnKey = this.focusScope.focusKey ?? `theme:${this.selectedTheme}`;
+    this.themeEditor.open({
+      theme,
+      base,
+      // An edited theme left unnamed keeps its own name.
+      defaultName: theme ? theme.name : this.nextThemeName(customs),
+      onSave: saved => {
+        const list = StorageService.getCustomThemes();
+        const index = list.findIndex(item => item.id === saved.id);
+        if (index >= 0) list[index] = saved;
+        else list.push(saved);
+        if (!StorageService.setCustomThemes(list)) {
+          log.warn('Custom theme not stored', 'event=theme.custom.save_failed', `count=${String(list.length)}`);
+          showToast(t('theme.saveFailed'));
+          return false;
+        }
+        installCustomThemes();
+        this.selectedTheme = saved.id;
+        previewTheme(saved.id);
+        this.renderThemePicker();
+        returnKey = `theme:${saved.id}`;
+        showToast(t('theme.saved'));
+        return true;
+      },
+      onClose: () => this.focusThemeKey(returnKey),
+    });
+  }
+
+  private confirmDeleteTheme(theme: CustomTheme): void {
+    this.confirmationPrompt.show({
+      title: t('theme.deleteTitle', { name: theme.name }),
+      message: t('theme.deleteMessage'),
+      confirmLabel: t('common.delete'),
+      cancelLabel: t('common.cancel'),
+      onConfirm: () => {
+        StorageService.setCustomThemes(StorageService.getCustomThemes().filter(item => item.id !== theme.id));
+        // A deleted theme can't stay applied; its base takes over.
+        if (StorageService.getTheme() === theme.id) StorageService.setTheme(theme.base);
+        if (this.selectedTheme === theme.id) this.selectedTheme = theme.base;
+        installCustomThemes();
+        previewTheme(this.selectedTheme);
+        this.renderThemePicker();
+        this.focusThemeKey(`theme:${this.selectedTheme}`);
+      },
+      onCancel: () => {},
+    });
   }
 
   // Opening moves focus to the active option, or the first one when the stored
@@ -2273,6 +2625,7 @@ export class Settings {
     // showView() reverts it if Settings closes without saving.
     if (dd.id === 'text-size') applyTextSize(dd.dataset.value ?? '');
     if (dd.id === 'epg-offset-source') this.updateEpgOffsetControl();
+    if (dd.id === 'ai-context-size') this.aiContextChosen = true;
     const trigger = dd.querySelector<HTMLElement>('.dropdown-trigger');
     if (trigger) this.nav.focus(trigger);
   }
@@ -2282,17 +2635,10 @@ export class Settings {
     if (!entries) return;
 
     // First add: replace the empty-hint with the column header row.
-    const emptyHint = entries.querySelector('.empty-hint');
-    if (emptyHint) {
-      emptyHint.remove();
-      const header = document.createElement('div');
-      header.className = 'settings-row playlist-header-row';
-      header.innerHTML = `
-        <div class="settings-field"><label>${t('settings.name')}</label></div>
-        <div class="settings-field"><label>${t('settings.url')}</label></div>
-        <div class="playlist-header-spacer"></div>
-      `;
-      entries.appendChild(header);
+    const hint = entries.querySelector('.empty-hint');
+    if (hint) {
+      hint.remove();
+      appendRendered(entries, playlistHeaderRow());
     }
 
     // Seed a concrete default name so it persists as a real value (a blank name
@@ -2304,25 +2650,12 @@ export class Settings {
       const m = /^Playlist (\d+)$/.exec(inp.value.trim());
       return m ? Math.max(max, parseInt(m[1], 10)) : max;
     }, nameInputs.length) + 1;
-    const row = document.createElement('div');
-    row.className = 'settings-row';
-    row.dataset.id = genPlaylistId();
-    row.setAttribute('data-source-entry', '');
-    row.innerHTML = `
-      <div class="settings-field">
-        <input type="text" class="settings-input playlist-name"
-               aria-label="${t('settings.playlistName')}" placeholder="${t('settings.myPlaylist')}"
-               data-focusable value="${t('settings.playlistDefault', { number: nextNum })}">
-      </div>
-      <div class="settings-field">
-        <input type="url" class="settings-input playlist-url"
-               aria-label="${t('settings.playlistUrl')}" placeholder="https://...m3u"
-               data-focusable value="">
-      </div>
-      ${String(sourceToggle(true))}
-      <button class="btn btn-danger remove-playlist" data-focusable>${t('common.remove')}</button>
-    `;
-    entries.appendChild(row);
+    const row = appendRendered(entries, playlistRow({
+      id: genPlaylistId(),
+      name: t('settings.playlistDefault', { number: nextNum }),
+      url: '',
+    }, true));
+    if (!row) return;
     this.refreshManualEpgScopes();
 
     const newInput = row.querySelector<HTMLElement>('input');
@@ -2417,7 +2750,7 @@ export class Settings {
           source.playlistIds = source.playlistIds.filter(id => playlistIds.has(id));
         }
         const options = row.querySelector<HTMLElement>('.manual-epg-scope-options');
-        if (options) morph(options, manualEpgScopeOptions(source, playlists, row.dataset.key ?? ''));
+        if (options) morph(options, manualEpgScopeButtons(source, playlists, row.dataset.key ?? ''));
       });
   }
 
@@ -2427,16 +2760,13 @@ export class Settings {
     entries.querySelector('.empty-hint')?.remove();
     const playlists = this.epgScopePlaylistsFromEditor();
     const index = entries.querySelectorAll('[data-manual-epg-source]').length;
-    const wrap = document.createElement('div');
-    wrap.innerHTML = String(manualEpgSourceRow(
+    const row = appendRendered(entries, manualEpgSourceRow(
       { url: '', playlistIds: [] },
       playlists,
       index,
       index + 1,
     ));
-    const row = wrap.firstElementChild;
     if (!row) return;
-    entries.appendChild(row);
     this.renumberManualEpgSources();
     const input = row.querySelector<HTMLInputElement>('.manual-epg-url');
     if (input) {
@@ -2449,10 +2779,7 @@ export class Settings {
     const entries = $('.manual-epg-sources', this.container);
     button.closest('[data-manual-epg-source]')?.remove();
     if (entries && !entries.querySelector('[data-manual-epg-source]')) {
-      const emptyHint = document.createElement('div');
-      emptyHint.className = 'empty-hint';
-      emptyHint.textContent = t('settings.noEpgSources');
-      entries.appendChild(emptyHint);
+      appendRendered(entries, emptyHint('manual-epg-empty', t('settings.noEpgSources')));
     }
     this.renumberManualEpgSources();
     this.refreshEpgOffsetEditor(
@@ -2550,10 +2877,7 @@ export class Settings {
     if (entries.querySelectorAll('.settings-row:not(.playlist-header-row)').length === 0) {
       const header = entries.querySelector('.playlist-header-row');
       if (header) header.remove();
-      const e = document.createElement('div');
-      e.className = 'empty-hint';
-      e.textContent = t('settings.noPlaylists');
-      entries.appendChild(e);
+      appendRendered(entries, emptyHint('playlist-empty', t('settings.noPlaylists')));
     }
     this.refreshManualEpgScopes();
     this.nav.focusFirst();
@@ -2564,13 +2888,9 @@ export class Settings {
     if (!entries) return;
     entries.querySelector('.empty-hint')?.remove();
 
-    // Build the card off-DOM from the trusted template, then attach it. The
-    // seeded id gives morph/save a stable key from the moment it's created.
-    const tmp = document.createElement('div');
-    tmp.innerHTML = String(xtreamCard({ id: genPlaylistId() }));
-    const card = tmp.firstElementChild as HTMLElement | null;
+    // The seeded id gives morph/save a stable key from the moment it's created.
+    const card = appendRendered(entries, xtreamCard({ id: genPlaylistId() }));
     if (!card) return;
-    entries.appendChild(card);
     this.refreshManualEpgScopes();
 
     const firstInput = card.querySelector<HTMLInputElement>('input');
@@ -2586,10 +2906,7 @@ export class Settings {
     // Remove the card the clicked button sits in (closest), independent of order.
     removeBtn.closest('.xtream-card')?.remove();
     if (entries.querySelectorAll('.xtream-card').length === 0) {
-      const e = document.createElement('div');
-      e.className = 'empty-hint';
-      e.textContent = t('settings.noXtream');
-      entries.appendChild(e);
+      appendRendered(entries, emptyHint('xtream-empty', t('settings.noXtream')));
     }
     this.refreshManualEpgScopes();
     this.nav.focusFirst();
@@ -2604,6 +2921,282 @@ export class Settings {
     if (label) label.textContent = t(enabled ? 'settings.on' : 'settings.off');
     button.closest<HTMLElement>('[data-source-entry]')
       ?.classList.toggle('source-disabled', !enabled);
+  }
+
+  /**
+   * Shows subtitle and AI values the phone just saved without re-rendering,
+   * so edits elsewhere in an open form survive, and a field edited here keeps
+   * the edit. A field still holding what render() put in (its defaultValue)
+   * takes the new value.
+   */
+  applyExternalChanges(changed: SettingsChanges): void {
+    const update = (id: string, next: string, force = false) => {
+      const input = $(`#${id}`, this.container) as HTMLInputElement | null;
+      if (!input) return;
+      if (force || input.value === input.defaultValue) {
+        input.value = next;
+        delete input.dataset.cleared;
+      }
+      input.defaultValue = next;
+    };
+    if (changed.subtitles) {
+      const os = StorageService.getOnlineSubtitleConfig();
+      update('subdl-key', os.subdl.apiKey);
+      update('assrt-key', os.assrt.apiKey);
+      update('os-key', os.opensubtitles.apiKey);
+      update('os-user', os.opensubtitles.username);
+      update('os-pass', os.opensubtitles.password);
+      const language = $('#os-pref-lang', this.container) as HTMLElement | null;
+      if (language && language.dataset.value === this.renderedSubtitleLanguage) {
+        setDropdownValue(language, os.preferredLanguage);
+      }
+      this.renderedSubtitleLanguage = os.preferredLanguage;
+    }
+    if (changed.ai) {
+      const ai = StorageService.getLlmConfig();
+      const url = $('#ai-base-url', this.container) as HTMLInputElement | null;
+      // The phone moved the endpoint to another server, where the TV already
+      // dropped the key: a key typed here for the old server must not follow.
+      // Forced only when the address field follows the phone: a key typed
+      // here beside an address also typed here belongs to that address.
+      const moved = !!url && url.value === url.defaultValue && originOf(url.defaultValue) !== originOf(ai.baseUrl);
+      update('ai-base-url', ai.baseUrl);
+      update('ai-model', ai.model);
+      if (url && url.value === ai.baseUrl) this.followDefaultContext();
+      // Secrets go only beside the server they belong to: when the form shows
+      // an address typed here for another server, the phone's key waits behind
+      // the cleared flag, so guardAiSecrets restores it if that server returns.
+      const shown = originOf(url ? url.value : '');
+      const secrets: Array<[string, string]> = [['ai-api-key', ai.apiKey], ['ai-extra-headers', ai.extraHeaders]];
+      secrets.forEach(([id, saved]) => {
+        if (shown === originOf(ai.baseUrl)) {
+          update(id, saved, moved);
+          return;
+        }
+        const input = $(`#${id}`, this.container) as HTMLInputElement | null;
+        if (!input) return;
+        if (input.value === input.defaultValue) input.value = '';
+        if (!input.value && saved) input.dataset.cleared = 'true';
+        input.defaultValue = saved;
+      });
+      // A test or its result for the old endpoint no longer applies.
+      this.aiRender++;
+      this.aiTested = null;
+      this.aiTesting = false;
+      this.setAiTestEnabled(true);
+      this.setAiStatus('', '');
+    }
+  }
+
+  // Turning genres on first says how much will be sent, counting in the
+  // prompt; with nothing to send it just turns on.
+  private async confirmProgramGenres(option: HTMLElement): Promise<void> {
+    if (this.isPromptVisible) return;
+    const turnOn = () => {
+      option.parentElement?.querySelectorAll('.toggle-option').forEach(b => b.classList.remove('active'));
+      option.classList.add('active');
+    };
+    let open = true;
+    this.confirmationPrompt.show({
+      title: t('settings.aiProgramGenres'),
+      message: t('settings.checking'),
+      confirmLabel: t('parental.turnOn'),
+      cancelLabel: t('common.cancel'),
+      danger: false,
+      busy: true,
+      onConfirm: () => { open = false; turnOn(); },
+      onCancel: () => { open = false; },
+    });
+    const estimate = await ProgramGenres.estimate();
+    if (!open || !option.isConnected) return;
+    if (!estimate.programs) {
+      open = false;
+      this.confirmationPrompt.hide();
+      turnOn();
+      return;
+    }
+    this.confirmationPrompt.update({
+      message: `${t('settings.aiProgramGenresEstimate', { count: formatNumber(estimate.programs) })}\n${
+        tp('parental.aiRequests', estimate.requests)}`,
+      busy: false,
+    });
+  }
+
+  /** The AI section as edited, merged over the stored config. */
+  // The form's server and model.
+  private aiFormEndpoint(): string {
+    const value = (id: string) => ($(`#${id}`, this.container) as HTMLInputElement | null)?.value.trim() ?? '';
+    return endpointSignature({ ...StorageService.getLlmConfig(), baseUrl: completeServerUrl(value('ai-base-url')), model: value('ai-model') });
+  }
+
+  // A size Test connection read belongs to the server and model it tested.
+  private forgetStaleDetection(): void {
+    if (this.aiDetectedContext === null || this.aiDetectedFor === this.aiFormEndpoint()) return;
+    this.aiDetectedContext = null;
+    this.aiDetectedFor = null;
+    const dropdown = $('#ai-context-size', this.container);
+    if (!dropdown || this.aiContextChosen) return;
+    // Back to what the form would show without the test: a picked size, else the default or learned one.
+    setDropdownValue(dropdown, String(effectiveContextTokens(StorageService.getLlmConfig())));
+    this.followDefaultContext();
+  }
+
+  private aiFormConfig(): LlmConfig {
+    this.forgetStaleDetection();
+    const stored = StorageService.getLlmConfig();
+    const value = (id: string) => ($(`#${id}`, this.container) as HTMLInputElement | null)?.value.trim() ?? '';
+    const choice = (id: string, fallback: number) => {
+      const raw = ($(`#${id}`, this.container) as HTMLElement | null)?.dataset.value;
+      return raw === undefined ? fallback : Number(raw);
+    };
+    const enabled = $('#ai-enabled .toggle-option.active', this.container)?.getAttribute('data-value');
+    const searchExpansion = $('#ai-search-expansion .toggle-option.active', this.container)?.getAttribute('data-value');
+    const programGenres = $('#ai-program-genres .toggle-option.active', this.container)?.getAttribute('data-value');
+    const next: LlmConfig = {
+      ...stored,
+      enabled: enabled === undefined || enabled === null ? stored.enabled : enabled === 'on',
+      baseUrl: completeServerUrl(value('ai-base-url')),
+      apiKey: value('ai-api-key'),
+      model: value('ai-model'),
+      extraHeaders: value('ai-extra-headers'),
+      contextTokens: choice('ai-context-size', effectiveContextTokens(stored)),
+      detectedContextTokens: this.aiDetectedContext ?? stored.detectedContextTokens,
+      dailyRequestCap: choice('ai-daily-requests', stored.dailyRequestCap),
+      dailyTokenCap: choice('ai-daily-tokens', stored.dailyTokenCap),
+      features: {
+        ...stored.features,
+        ...(searchExpansion ? { [SEARCH_EXPANSION_FEATURE]: searchExpansion === 'on' } : {}),
+        ...(programGenres ? { [PROGRAM_GENRES_FEATURE]: programGenres === 'on' } : {}),
+      },
+    };
+    // A default nobody picked or detected here stays the default, so it follows
+    // the server; so does a size learned from another server or model.
+    if (!this.aiContextChosen && this.aiDetectedContext === null) {
+      const kept = keepContextFor(stored, next);
+      if (stored.contextTokens === 0 || kept !== next) {
+        next.contextTokens = 0;
+        next.detectedContextTokens = kept.detectedContextTokens;
+      }
+    }
+    const signature = capabilitySignature(next);
+    // A test of these exact values replaces what an earlier detection saved.
+    if (this.aiTested && this.aiTested.signature === signature) next.capabilities = this.aiTested;
+    else if (signature !== capabilitySignature(stored)) next.capabilities = null;
+    return next;
+  }
+
+  /**
+   * Clears the saved API key and headers from the form once the address
+   * points at another server, so they aren't sent there unless re-entered,
+   * and puts them back if the address returns to the saved server.
+   */
+  private guardAiSecrets(address: string): void {
+    const stored = StorageService.getLlmConfig();
+    const sameServer = originOf(address) === originOf(stored.baseUrl);
+    const fields: Array<[string, string]> = [['ai-api-key', stored.apiKey], ['ai-extra-headers', stored.extraHeaders]];
+    // Each field on its own: editing one must not let the other follow.
+    fields.forEach(([id, saved]) => {
+      const input = $(`#${id}`, this.container) as HTMLInputElement | null;
+      if (!input) return;
+      if (!sameServer && saved && input.value === saved) {
+        input.value = '';
+        input.dataset.cleared = 'true';
+      } else if (sameServer && input.dataset.cleared && !input.value) {
+        input.value = saved;
+        delete input.dataset.cleared;
+      }
+    });
+  }
+
+  // Like the EPG move buttons: a disabled button also leaves the D-pad's reach.
+  private setAiTestEnabled(enabled: boolean): void {
+    const button = $('#ai-test-connection', this.container);
+    // Stays focusable while busy, so the D-pad stays on it; OK meanwhile does nothing.
+    button?.classList.toggle('is-busy', !enabled);
+  }
+
+  private setAiStatus(text: string, tone: 'ok' | 'err' | ''): void {
+    const status = $('#ai-status', this.container);
+    if (!status) return;
+    status.className = `ai-status${tone ? ` ${tone}` : ''}`;
+    status.textContent = text;
+  }
+
+  // A default Context size follows the address typed (8192 on the LAN, else
+  // 16000) until a size is picked in this form or a test reports one.
+  private followDefaultContext(): void {
+    const dropdown = $('#ai-context-size', this.container);
+    if (!dropdown || this.aiContextChosen || this.aiDetectedContext !== null) return;
+    // A size the user picked stays whatever the server or model; one learned stays with the server and model it came from.
+    const stored = StorageService.getLlmConfig();
+    if (stored.contextTokens !== 0 && !contextLearned(stored)) return;
+    const url = completeServerUrl(($('#ai-base-url', this.container) as HTMLInputElement | null)?.value ?? '');
+    const next = stored.contextTokens !== 0 && this.aiFormEndpoint() === endpointSignature(stored)
+      ? stored.contextTokens
+      : defaultContextTokens(url);
+    if (String(next) !== dropdown.dataset.value) setDropdownValue(dropdown, String(next));
+  }
+
+  // Lowers Context size to what the server reports, or raises it from the
+  // default or an earlier detected size; a smaller size the user chose stays.
+  private applyReportedContext(tokens: number): void {
+    const dropdown = $('#ai-context-size', this.container);
+    if (!dropdown || tokens <= 0) return;
+    const fits = AI_CONTEXT_SIZES.filter(size => size <= tokens);
+    // Below every preset, the smallest comes closest.
+    const best = fits.length ? fits[fits.length - 1] : AI_CONTEXT_SIZES[0];
+    const current = Number(dropdown.dataset.value) || DEFAULT_CONTEXT_TOKENS;
+    const detected = this.aiDetectedContext ?? StorageService.getLlmConfig().detectedContextTokens;
+    const defaulted = StorageService.getLlmConfig().contextTokens === 0 && !this.aiContextChosen;
+    const untouched = defaulted || current === detected;
+    if (best < current || (best > current && untouched)) setDropdownValue(dropdown, String(best));
+    if (best <= current || untouched) this.aiDetectedContext = best;
+  }
+
+  private async testAiConnection(): Promise<void> {
+    if (this.aiTesting) return;
+    let config = this.aiFormConfig();
+    if (!normalizeBaseUrl(config.baseUrl)) {
+      this.setAiStatus(t('settings.aiEnterServer'), 'err');
+      return;
+    }
+    this.aiTesting = true;
+    this.aiTested = null;
+    const render = this.aiRender;
+    this.setAiTestEnabled(false);
+    this.setAiStatus(t('settings.checking'), '');
+    try {
+      if (!config.model.trim()) {
+        // A server serving one model needs no model typed.
+        const models = await LlmService.listModels(config);
+        if (render !== this.aiRender) return;
+        const model = $('#ai-model', this.container) as HTMLInputElement | null;
+        if (models.length !== 1 || !model) {
+          this.setAiStatus(t('settings.aiEnterServer'), 'err');
+          return;
+        }
+        model.value = models[0];
+        config = this.aiFormConfig();
+      }
+      const report = await LlmService.testConnection(config);
+      if (render !== this.aiRender) return;
+      this.aiTested = report.capabilities;
+      this.applyReportedContext(report.contextTokens);
+      this.aiDetectedFor = endpointSignature(config);
+      // A reply passed the probe, so the model works even when /models names it differently.
+      this.setAiStatus(report.models.length
+        ? tp('settings.aiConnectedModels', report.models.length)
+        : t('settings.aiConnected'), 'ok');
+    } catch (error) {
+      if (render === this.aiRender) this.setAiStatus(aiFailureText(error), 'err');
+    } finally {
+      if (render === this.aiRender) {
+        this.aiTesting = false;
+        this.setAiTestEnabled(true);
+      }
+      const usage = $('#ai-usage', this.container);
+      if (usage) usage.textContent = aiUsageText();
+    }
   }
 
   /**
@@ -2852,7 +3445,6 @@ export class Settings {
       return;
     }
 
-    ReminderService.backfillSourceIds();
     // A re-pointed account loses its old snapshot on save; keep the one its picker just reviewed.
     if (StorageService.setPlaylists(nextSources)) {
       for (const [reviewedId, reviewed] of reviewedSnapshots) {
@@ -2876,24 +3468,16 @@ export class Settings {
 
     this.saveShowHidden();
 
+    const guideLayoutBtn = $('#guide-layout .toggle-option.active', this.container);
+    if (guideLayoutBtn?.dataset.value) StorageService.setGuideLayout(guideLayoutBtn.dataset.value as GuideLayout);
+
     const tzModeBtn = $('#tz-mode .toggle-option.active', this.container);
     if (tzModeBtn?.dataset.value) StorageService.setTzMode(tzModeBtn.dataset.value as TzMode);
     const sourceByChannel: Record<string, string> = {};
-    const legacySources = new Map<string, string>();
-    const ambiguousLegacyKeys = new Set<string>();
     for (const channel of PlaylistService.channels) {
       const sourceUrl = EpgService.getSourceUrl(channel);
       if (!sourceUrl) continue;
       sourceByChannel[channelKey(channel)] = sourceUrl;
-      const legacyKey = legacyChannelKey(channel);
-      if (legacySources.has(legacyKey)) {
-        ambiguousLegacyKeys.add(legacyKey);
-      } else {
-        legacySources.set(legacyKey, sourceUrl);
-      }
-    }
-    for (const [legacyKey, sourceUrl] of legacySources) {
-      if (!ambiguousLegacyKeys.has(legacyKey)) sourceByChannel[legacyKey] = sourceUrl;
     }
     ReminderService.migrateEpgOffsets(
       this.storedEpgOffsets,
@@ -2926,10 +3510,18 @@ export class Settings {
     const locale = ($('#app-language', this.container) as HTMLElement | null)?.dataset.value as LocalePreference | undefined;
     if (locale) StorageService.setLocalePreference(locale);
 
+    const videoQuality = ($('#video-quality', this.container) as HTMLElement | null)?.dataset.value;
+    if (isVideoQuality(videoQuality)) StorageService.setVideoQuality(videoQuality);
+
     const liveReconnectAttempts = Number(
       ($('#live-reconnect-attempts', this.container) as HTMLElement | null)?.dataset.value,
     );
     StorageService.setLiveReconnectAttempts(liveReconnectAttempts);
+
+    const headerPlayback = $('#header-playback .toggle-option.active', this.container)?.dataset.value;
+    if (headerPlayback === 'off' || headerPlayback === 'luna' || headerPlayback === 'proxy') {
+      StorageService.setHeaderPlayback(headerPlayback);
+    }
 
     const numberEntryOsdTimeoutMs = Number(
       ($('#number-entry-osd-timeout', this.container) as HTMLElement | null)?.dataset.value,
@@ -2993,6 +3585,15 @@ export class Settings {
       },
     });
 
+    StorageService.setLlmConfig(this.aiFormConfig());
+    // Turned on here: the first run starts now, as the prompt said.
+    const genresWereOn = ProgramGenres.active;
+    ProgramGenres.sync();
+    if (ProgramGenres.active && !genresWereOn) ProgramGenres.schedule(0);
+    this.aiTested = null;
+    this.aiDetectedContext = null;
+    this.aiDetectedFor = null;
+
     // Source, EPG URL, and time correction changes rebuild loaded data. Display-only
     // settings (time zone, auto-play) just re-render in place.
     const sig = (l: PlaylistEntry[]) =>
@@ -3019,8 +3620,9 @@ export class Settings {
    * Replace the placeholder text in #setup-info with QR + instructions (or
    * an error when the service is unreachable). Built through `html` so the
    * setup URL — which originates off-device — is escaped, then handed to
-   * `morph()` so the surrounding rendered content stays unaffected and we
-   * never touch innerHTML directly with an interpolated string.
+   * `morph()` so the surrounding rendered content stays unaffected. render()
+   * marks #setup-info `data-morph-preserve`, so a re-render keeps the QR
+   * until this replaces it.
    */
   async refreshSetupInfo(): Promise<void> {
     const el = $('#setup-info', this.container);
@@ -3085,7 +3687,7 @@ export class Settings {
     morph(target, uploads.length
       ? html`${uploads.map((pl) =>
           uploadRow(pl, pending.get(pl.id || pl.url) ?? isSourceEnabled(pl)))}`
-      : html`<div class="empty-hint">${t('settings.noUploads')}</div>`);
+      : emptyHint('upload-empty', t('settings.noUploads')));
     this.refreshManualEpgScopes();
   }
 }

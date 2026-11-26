@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { parseMpd } from './mpd-manifest';
+import { parseMpd, parseMpdImageTrack } from './mpd-manifest';
 
 const ROLE = 'urn:mpeg:dash:role:2011';
 const CICP = 'urn:mpeg:mpegB:cicp:TransferCharacteristics';
@@ -12,6 +12,8 @@ function mpd(body: string, attrs = 'type="static"'): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" ${attrs}>${body}</MPD>`;
 }
+
+const LIVE = 'type="dynamic" availabilityStartTime="2020-01-01T00:00:00Z"';
 
 const VIDEO_SET = `
   <AdaptationSet contentType="video" mimeType="video/mp4">
@@ -265,6 +267,34 @@ describe('parseMpd', () => {
     ]);
   });
 
+  it.each([
+    ['a static SegmentTimeline', 'type="static"',
+      '<SegmentTemplate media="s-$Time$.vtt"><SegmentTimeline><S t="0" d="2" r="2"/></SegmentTimeline></SegmentTemplate>',
+      false],
+    ['a closed dynamic SegmentTimeline', LIVE,
+      '<SegmentTemplate media="s-$Time$.vtt"><SegmentTimeline><S t="0" d="2" r="2"/></SegmentTimeline></SegmentTemplate>',
+      true],
+    ['a dynamic SegmentTimeline ending r="-1"', LIVE,
+      '<SegmentTemplate media="s-$Time$.vtt"><SegmentTimeline><S t="0" d="2" r="-1"/></SegmentTimeline></SegmentTemplate>',
+      false],
+    ['a dynamic SegmentTimeline ending r="-1" without availabilityStartTime', 'type="dynamic"',
+      '<SegmentTemplate media="s-$Time$.vtt"><SegmentTimeline><S t="0" d="2" r="-1"/></SegmentTimeline></SegmentTemplate>',
+      true],
+    ['a dynamic SegmentList', LIVE,
+      '<SegmentList duration="2"><SegmentURL media="a.vtt"/><SegmentURL media="b.vtt"/></SegmentList>',
+      true],
+    ['a dynamic $Number$ template with a duration', LIVE,
+      '<SegmentTemplate media="s-$Number$.vtt" duration="2"/>',
+      false],
+  ])('flags WebVTT that needs a manifest re-read for %s', (_name, attrs, segments, flagged) => {
+    const r = parseMpd(mpd(`<Period start="PT0S">
+      <AdaptationSet contentType="text" mimeType="text/vtt" lang="l1">${segments}
+        <Representation id="s1"/>
+      </AdaptationSet></Period>`, attrs), 'http://host/stream.mpd', 10);
+    expect(r.subtitles[0].dash?.segments?.length).toBeGreaterThan(0);
+    expect(r.subtitles[0].dash?.needsManifestRefresh === true).toBe(flagged);
+  });
+
   it('resolves SegmentList URLs and timeline timing', () => {
     const r = parseMpd(mpd(`<Period start="PT10S">
       <AdaptationSet contentType="text" mimeType="text/vtt" lang="l1">
@@ -338,21 +368,30 @@ describe('parseMpd', () => {
       </AdaptationSet></Period>`));
     expect(r.variants).toEqual([
       { width: 1920, height: 1080, videoCodec: 'avc1.640028', audioCodec: 'mp4a.40.2',
-        atmos: false, videoRange: '', frameRate: 30000 / 1001 },
+        atmos: false, videoRange: '', frameRate: 30000 / 1001, bandwidth: 0 },
       { width: 1280, height: 720, videoCodec: 'avc1.4d401f', audioCodec: 'mp4a.40.2',
-        atmos: false, videoRange: '', frameRate: 25 },
+        atmos: false, videoRange: '', frameRate: 25, bandwidth: 0 },
     ]);
+  });
+
+  it('leaves a trick-mode AdaptationSet out of the variants', () => {
+    const r = parseMpd(mpd(`<Period>${VIDEO_SET}
+      <AdaptationSet contentType="video" mimeType="video/mp4">
+        <EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>
+        <Representation id="t1" width="320" height="180" codecs="avc1.42c00d" bandwidth="50000"/>
+      </AdaptationSet></Period>`));
+    expect(r.variants.map(v => v.height)).toEqual([1080, 720]);
   });
 
   it('inherits Representation attributes declared on the AdaptationSet', () => {
     const r = parseMpd(mpd(`<Period>
       <AdaptationSet contentType="video" mimeType="video/mp4"
                      width="3840" height="2160" codecs="hvc1.2.4.L153.B0" frameRate="50">
-        <Representation id="v1"/>
+        <Representation id="v1" bandwidth="8000000"/>
       </AdaptationSet></Period>`));
     expect(r.variants).toEqual([
       { width: 3840, height: 2160, videoCodec: 'hvc1.2.4.L153.B0', audioCodec: '',
-        atmos: false, videoRange: '', frameRate: 50 },
+        atmos: false, videoRange: '', frameRate: 50, bandwidth: 8000000 },
     ]);
   });
 
@@ -421,5 +460,37 @@ describe('parseMpd', () => {
     expect(parseMpd('')).toEqual(empty);
     expect(parseMpd('<html><body>error</body></html>')).toEqual(empty);
     expect(parseMpd('#EXTM3U\n#EXT-X-VERSION:3')).toEqual(empty);
+  });
+});
+
+describe('parseMpdImageTrack', () => {
+  const mpd = `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10M">
+    <Period start="PT30S">
+      <AdaptationSet contentType="video" mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000"/>
+      </AdaptationSet>
+      <AdaptationSet contentType="image" mimeType="image/jpeg">
+        <SegmentTemplate media="thumbs/$RepresentationID$/$Number$.jpg" timescale="1000" duration="60000" startNumber="1"/>
+        <Representation id="small" bandwidth="1" width="400" height="90">
+          <EssentialProperty schemeIdUri="http://dashif.org/guidelines/thumbnail_tile" value="5x2"/>
+        </Representation>
+        <Representation id="big" bandwidth="2" width="800" height="180">
+          <EssentialProperty schemeIdUri="http://dashif.org/thumbnail_tile" value="5x2"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+
+  it('picks the tile size nearest the preview under either tile scheme', () => {
+    const track = parseMpdImageTrack(mpd, 'http://host/v1/index.mpd', 160)!;
+    expect(track).toMatchObject({ cols: 5, rows: 2, width: 800, height: 180 });
+    const sheets = track.sheetsAt(100);
+    expect(sheets[0]).toEqual({ url: 'http://host/v1/thumbs/big/2.jpg', start: 90, duration: 60 });
+  });
+
+  it('finds nothing in a manifest without an image set', () => {
+    expect(parseMpdImageTrack(
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>', 'http://host/v1/index.mpd', 160,
+    )).toBeNull();
   });
 });

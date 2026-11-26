@@ -32,6 +32,8 @@ export const THEMES: ThemeMeta[] = [
   { id: 'oled-emerald', name: 'OLED Emerald', isLight: false },
   { id: 'oled-violet', name: 'OLED Violet', isLight: false },
   { id: 'oled-azure', name: 'OLED Azure', isLight: false },
+  { id: 'oled-pink', name: 'OLED Pink', isLight: false },
+  { id: 'oled-cyan', name: 'OLED Cyan', isLight: false },
 ];
 
 export function isValidTheme(id: string | null | undefined): id is string {

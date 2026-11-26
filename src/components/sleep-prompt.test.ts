@@ -4,8 +4,8 @@ import { SleepPrompt } from './sleep-prompt';
 import { Focus } from '../navigation/focus-scope';
 
 let remaining: number;
-let onExtend: ReturnType<typeof vi.fn>;
-let onSleepNow: ReturnType<typeof vi.fn>;
+let onExtend: ReturnType<typeof vi.fn<() => void>>;
+let onSleepNow: ReturnType<typeof vi.fn<() => void>>;
 let prompt: SleepPrompt;
 
 function root(): HTMLElement {

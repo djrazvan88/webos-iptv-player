@@ -35,11 +35,24 @@ jobs:
         run: npm test
 
   e2e:
+    name: e2e (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    # Chromium's system libraries come preinstalled, so no job waits on apt
+    # mirrors. Keep the tag in step with @playwright/test in the lockfile.
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-resolute
+      options: --ipc=host
     strategy:
       fail-fast: false
+      # The @sweep navigation sweeps take about a third of the E2E time, and
+      # Playwright shards by test count, so they get shards of their own.
       matrix:
-        shard: [1, 2, 3, 4]
+        include:
+          - { shard: main-1, args: '--grep-invert @sweep --shard=1/3' }
+          - { shard: main-2, args: '--grep-invert @sweep --shard=2/3' }
+          - { shard: main-3, args: '--grep-invert @sweep --shard=3/3' }
+          - { shard: sweep-1, args: '--grep @sweep --shard=1/2' }
+          - { shard: sweep-2, args: '--grep @sweep --shard=2/2' }
     steps:
       - uses: actions/checkout@v7
 
@@ -51,17 +64,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Cache Playwright browser
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-
+      # A no-op while the image matches the lockfile; otherwise it fetches the
+      # browser, still without apt.
       - name: Install Playwright browser
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
 
       - name: E2E tests
-        run: npm run test:e2e -- --shard=${{ matrix.shard }}/4
+        run: npm run test:e2e -- ${{ matrix.args }}
 
       - name: Upload Playwright artifacts
         if: failure()

@@ -1,11 +1,8 @@
-import type { CDPSession, Page } from '@playwright/test';
-
 export interface BenchmarkFixtureOptions {
   scale: number;
   accountId: string;
   epgUrl: string;
   backupKey: string;
-  directStorage?: boolean;
 }
 
 export interface BenchmarkRunOptions {
@@ -46,6 +43,18 @@ export function installColdLoadFixture(
   options: ColdLoadFixtureOptions,
 ): { playlists: number };
 
+export function waitForPlaylistLoaded(options?: { timeoutMs?: number }): Promise<void>;
+
+export interface StartupSettle {
+  settledMs: number;
+  maxLongTaskMs: number | null;
+  longTaskTotalMs: number | null;
+}
+
+export function waitForStartupSettled(
+  options?: { quietMs?: number; timeoutMs?: number },
+): Promise<StartupSettle>;
+
 export interface StartupHoverBenchmark {
   hoverFrameMs: number;
   focusedSynchronously: boolean;
@@ -81,7 +90,6 @@ export function runRawParserBenchmarks(
   xmltv: { durationMs: number; bytes: number; channels: number; programmes: number };
   xmltvCatalog?: XMLTVCatalogBenchmark;
   xmltvPipeline?: XMLTVPipelineBenchmark;
-  xmltvPipelineBuffered?: XMLTVPipelineBenchmark;
 };
 
 export interface DerivedIndexBenchmark {
@@ -136,7 +144,6 @@ export interface XMLTVPipelineBenchmarkOptions {
   uncompressedBytes: number;
   channelIds: string[];
   channelNames: string[];
-  buffered?: boolean;
 }
 
 export interface XMLTVPipelineBenchmarkIo {
@@ -164,15 +171,7 @@ export function measureXMLTVPipelineBenchmark(
   io: XMLTVPipelineBenchmarkIo,
 ): Promise<XMLTVPipelineBenchmark>;
 
-export function measureXMLTVPipelineComparison(
-  options: XMLTVPipelineBenchmarkOptions,
-  io: XMLTVPipelineBenchmarkIo,
-): Promise<{
-  buffered: XMLTVPipelineBenchmark;
-  streaming: XMLTVPipelineBenchmark;
-}>;
-
-export function measureHostedXMLTVPipelineComparison(
+export function measureHostedXMLTVPipelineBenchmark(
   options: {
     scale: number;
     deviceIp: string;
@@ -183,10 +182,7 @@ export function measureHostedXMLTVPipelineComparison(
     port?: number;
   },
   io: XMLTVPipelineBenchmarkIo,
-): Promise<{
-  buffered: XMLTVPipelineBenchmark;
-  streaming: XMLTVPipelineBenchmark;
-}>;
+): Promise<XMLTVPipelineBenchmark>;
 
 export function startTvRendererRssSampler(
   appId: string,
@@ -199,97 +195,6 @@ export function startTvRendererRssSampler(
   peakRssDeltaMiB: number;
   rendererHighWaterMiB: number;
 } | null>>;
-
-export const LARGE_PLAYLIST_CATEGORIES: number;
-
-export interface LargePlaylistCategoryFilter {
-  mode: 'include' | 'exclude';
-  ids: string[];
-}
-
-export function largePlaylistCategoryFilter(): LargePlaylistCategoryFilter;
-
-export function largePlaylistFilteredChannels(
-  liveEntries: number,
-  filter: LargePlaylistCategoryFilter,
-): number;
-
-export interface LargePlaylistBenchmarkOptions {
-  totalEntries: number;
-  liveEntries: number;
-  playlistBytes: number;
-  sampleIntervalMs: number;
-  chunkBytes: number;
-  chunkDelayMs: number;
-  accountId: string;
-  expectedChannels?: number;
-  liveCategories?: LargePlaylistCategoryFilter;
-  timeoutMs: number;
-  deviceIp?: string;
-  advertisedHost?: string;
-  port?: number;
-}
-
-export interface LargePlaylistBenchmarkIo {
-  page: Page;
-  browserCdp: CDPSession;
-  pageCdp: CDPSession;
-  collectGarbage: () => Promise<unknown>;
-  delay: (milliseconds: number) => Promise<void>;
-}
-
-export interface LargePlaylistMemoryBenchmark {
-  totalEntries: number;
-  liveEntries: number;
-  keptCategories: number;
-  playlistBytes: number;
-  playlistMiB: number;
-  catalogBytes: number;
-  catalogMiB: number;
-  chunkBytes: number;
-  chunkDelayMs: number;
-  playlistDurationMs: number;
-  readyMs: number;
-  channels: number;
-  samples: number;
-  baselineRendererProcesses: number;
-  peakRendererProcesses: number;
-  baselineRssMiB: number;
-  peakRssMiB: number;
-  peakRssDeltaMiB: number;
-  retainedRssMiB: number;
-  retainedRssDeltaMiB: number;
-  baselineHeapMiB: number;
-  peakHeapMiB: number;
-  peakHeapDeltaMiB: number;
-  retainedHeapMiB: number;
-  retainedHeapDeltaMiB: number;
-}
-
-export function measureLargePlaylistMemory(
-  options: LargePlaylistBenchmarkOptions,
-  io: LargePlaylistBenchmarkIo,
-): Promise<LargePlaylistMemoryBenchmark>;
-
-export function startLargePlaylistBenchmarkServer(
-  options: LargePlaylistBenchmarkOptions,
-): Promise<{
-  origin: string;
-  stats: {
-    catalogBytes: number;
-    playlistDurationMs: number;
-  };
-  close: () => Promise<void>;
-}>;
-
-export function installLargePlaylistSource(playlist: unknown): void;
-
-export function waitForLargePlaylistChannelCount(options: {
-  expected: number;
-  timeoutMs: number;
-}): Promise<void>;
-
-export function readLargePlaylistChannelCount(): number;
 
 export function releaseXMLTVPipelineBenchmark(): void;
 
@@ -337,13 +242,57 @@ export function runM3USearchBenchmark(
   options: { querySamples: number },
 ): Promise<Record<string, any>>;
 
+export interface BenchmarkAssertOptions {
+  /** Warn instead of failing on the known TV-only deviations. */
+  tvQuirks?: boolean;
+}
+
 export function assertM3USearchBenchmark(
   report: Record<string, any>,
+  options?: BenchmarkAssertOptions,
 ): void;
 
 export function runGroupBenchmark(
   options: { keySamples: number },
 ): Promise<Record<string, any>>;
+
+export function installGuideTimelineFixture(
+  options: { epgUrl: string },
+): Promise<{ original: unknown; channels: number; programmes: number }>;
+
+export function restoreGuideTimelineFixture(original: unknown): Promise<void>;
+
+export interface KeyDistribution {
+  p50: number;
+  p95: number;
+  max: number;
+  mean: number;
+  frame: { p50: number; p95: number; max: number; mean: number };
+  framesOver50Ms: number;
+}
+
+export interface GuideTimelineBenchmark {
+  openMs: number;
+  firstFrameMs: number;
+  maxLongTaskMs: number;
+  openedOn: string;
+  channels: number;
+  rendered: number;
+  shownRows: number;
+  cells: number;
+  nodes: number;
+  rows: { inPage: KeyDistribution; scrollDown: KeyDistribution; scrollUp: KeyDistribution };
+  programmes: { inPage: KeyDistribution; pageRight: KeyDistribution; pageLeft: KeyDistribution };
+  channelDown: KeyDistribution;
+  channelUp: KeyDistribution;
+  now: KeyDistribution;
+}
+
+export function runGuideTimelineBenchmark(
+  options: { keySamples: number },
+): Promise<GuideTimelineBenchmark>;
+
+export function assertGuideTimelineBenchmark(report: GuideTimelineBenchmark, scale: number): void;
 
 export function summarizeRetainedMemory(
   beforeBytes: number,
@@ -368,6 +317,7 @@ export function assertGroupBenchmarkScale(
 export function assertBenchmarkScale(
   report: BenchmarkSuites,
   scale: number,
+  options?: BenchmarkAssertOptions,
 ): void;
 
 export function assertColdLoadBenchmark(

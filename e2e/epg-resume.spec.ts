@@ -1,14 +1,13 @@
 import {
+  liveLoaded,
   test, expect, type Page, routePlaylist, routeLiveManifest, LIVE_MANIFEST, enterTab, neuterVideo,
   pressStepsAndReadPlayer,
+  pinClock,
 } from './helpers';
 
-// Catch-up resume markers + resume prompt. A fixed clock and a UTC device zone
-// keep wall-clock == absolute time so the past/live/future split is unambiguous.
-test.use({ timezoneId: 'UTC' });
+// Catch-up resume markers + resume prompt.
 
 // "Now" sits inside the middle program: Earlier (past, catch-up-able), Live, Later.
-const NOW = new Date('2024-03-09T12:00:00Z');
 const PAST_START = Date.parse('2024-03-09T10:00:00Z');
 const PAST_END = Date.parse('2024-03-09T11:00:00Z');
 
@@ -36,10 +35,10 @@ async function setup(page: Page, seed?: Seed): Promise<void> {
   await page.route('**/catchup.m3u8**', (r) =>
     r.fulfill({ status: 200, contentType: 'application/vnd.apple.mpegurl', body: LIVE_MANIFEST }));
   await page.route('**/epg.xml', (r) => r.fulfill({ status: 200, contentType: 'application/xml', body: EPG }));
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
   await page.addInitScript(({ url, s }) => {
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'P', url: 'http://host/playlist.m3u' }]));
-    localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/epg.xml'));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
     localStorage.setItem('iptv_tz_mode', JSON.stringify('device'));
     if (!s) return;
     // Mirror channelKey(): FNV-1a of the URL with query/fragment stripped.
@@ -63,7 +62,7 @@ async function setup(page: Page, seed?: Seed): Promise<void> {
 
 async function openEpg(page: Page): Promise<void> {
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true })));
   await expect(page.locator('#view-epg')).toBeVisible();
   await page.locator('#epg-programmes .epg-programme-item').first().waitFor();
@@ -71,7 +70,7 @@ async function openEpg(page: Page): Promise<void> {
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (k) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })),
+    (k) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })); },
     keyCode,
   );
 }
@@ -189,7 +188,7 @@ test.describe('EPG catch-up resume prompt', () => {
 test('a partial program opened from Search shows its resume prompt with the ring inside', async ({ page }) => {
   await setup(page, partial);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await enterTab(page, 'search');
   await page.locator('.tab-bar-search-input').fill('earlier');
   const result = page.locator('#view-search .search-program-row').filter({ hasText: 'Earlier Show' });
@@ -239,13 +238,14 @@ test('catch-up Back leaves playback even with the OSD up', async ({ page }) => {
   const [shown, left] = await pressStepsAndReadPlayer(page, [[YELLOW], [BACK]]);
   expect(shown).toMatchObject({ osd: true, paused: false });
   expect(left).toMatchObject({ osdBefore: true, player: false });
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 });
 
 test('catch-up Back hides a paused OSD, so Right reaches the menu, then leaves', async ({ page }) => {
   await startFakeCatchup(page);
   const [paused, seeked, hidden, menu, closed, left] = await pressStepsAndReadPlayer(page, [
-    [YELLOW, ENTER], [RIGHT], [BACK], [RIGHT], [BACK], [BACK],
+    // OK applies the pending seek target without unpausing.
+    [YELLOW, ENTER], [RIGHT, ENTER], [BACK], [RIGHT], [BACK], [BACK],
   ]);
   expect(paused).toMatchObject({ osd: true, message: false, paused: true, currentTime: 0 });
   expect(seeked).toMatchObject({ osd: true, menu: false, paused: true });
@@ -254,5 +254,5 @@ test('catch-up Back hides a paused OSD, so Right reaches the menu, then leaves',
   expect(menu).toMatchObject({ osd: false, menu: true, paused: true, currentTime: seeked.currentTime });
   expect(closed).toMatchObject({ osd: false, menu: false, player: true });
   expect(left.player).toBe(false);
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 });

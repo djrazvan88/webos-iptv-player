@@ -36,6 +36,13 @@ describe('createXtreamLiveStreamIdResolver', () => {
     expect(prefixed('https://cdn/live/u1/p1/101.ts')).toBe('101');
   });
 
+  it('rejects a VOD route that a path-prefixed portal would read as a bare Live path', () => {
+    const prefixed = createXtreamLiveStreamIdResolver([{ streamId: '101', directSource: '' }], 'http://host/movie');
+    expect(prefixed('http://host/movie/u1/p1/101')).toBe('');
+    expect(prefixed('http://host/movie//u1/p1/101/')).toBe('');
+    expect(prefixed('http://host/movie/u1/p1/./101')).toBe('');
+  });
+
   it('rejects query-id collisions on explicit VOD routes', () => {
     expect(resolveStreamId('http://host/movie/u1/p1/201.mp4?stream_id=101')).toBe('');
     expect(resolveStreamId('http://host/series/u1/p1/201.mkv?stream=102')).toBe('');
@@ -83,6 +90,22 @@ describe('createXtreamStreamLocationPrefilter', () => {
     expect(shouldParse('http://host/panel/vod/u1/p1/203.mkv')).toBe(false);
     expect(shouldParse('http://host/panel/movie/u1/p1/204')).toBe(true);
     expect(shouldParse('not a url')).toBe(true);
+  });
+
+  it('keeps entries whose base path already holds a kind segment', () => {
+    const shouldParse = createXtreamStreamLocationPrefilter([], 'host/movie');
+
+    expect(shouldParse('http://host/movie/series/u1/p1/301.mkv')).toBe(true);
+    expect(shouldParse('http://host/other/series/u1/p1/301.mkv')).toBe(true);
+    expect(shouldParse('http://host/series/u1/p1/301.mkv')).toBe(false);
+  });
+
+  it('keeps entries whose host is named like a kind segment', () => {
+    const shouldParse = createXtreamStreamLocationPrefilter([]);
+
+    expect(shouldParse('http://movie/movie/u1/p1/201.mp4')).toBe(true);
+    expect(shouldParse('https://vod/series/u1/p1/301.mkv')).toBe(true);
+    expect(shouldParse('http://host/series/u1/p1/301.mkv')).toBe(false);
   });
 
   it('keeps authoritative direct sources for the post filter', () => {

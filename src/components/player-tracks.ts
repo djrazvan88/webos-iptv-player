@@ -11,19 +11,27 @@ import type {
   SubtitleOption,
   SubtitlePref,
   SubtitleTrackOption,
+  TranslationLanguageOption,
   VodPlayback,
 } from '../types';
 import { StorageService } from '../services/storage-service';
-import { HlsSubtitles } from '../services/hls-subtitles';
+import {
+  HlsSubtitles,
+  isPermanentSubtitleFailure,
+  type HlsSubtitlesOptions,
+} from '../services/hls-subtitles';
 import { DashSubtitles } from '../services/dash-subtitles';
 import { VodSubtitles } from '../services/vod-subtitles';
 import { AssSubtitles, isAssSidecar } from '../services/ass-subtitles';
+import { AssTranslationDoc, RedrawThrottle } from '../services/ass-translation';
+import { CueTranslationDoc } from '../services/cue-translation';
 import { getCachedSubtitle, setCachedSubtitle } from '../services/idb-cache';
 import { isLunaAvailable, lunaRequest } from '../services/luna';
 import {
   audioLabel,
   chooseAudioIndex,
   isPrefMatch,
+  mapLunaAudio,
   mergeManifestNames,
   nativeAudioOptions,
 } from '../utils/audio-tracks';
@@ -33,17 +41,34 @@ import {
   closedCaptionLabel,
   formatSubtitleOffset,
   isSubtitlePrefMatch,
+  languageKey,
+  languageName,
   manifestSubtitleOptions,
   nativeSubtitleOptions,
   shiftForeignTrack,
+  SUBTITLE_LANGUAGES,
   subtitleLabel,
 } from '../utils/subtitle-tracks';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { playbackPreferenceKey } from '../utils/channel';
 import { createLogger } from '../utils/logger';
 import { isWebOS } from '../utils/platform';
 import { $ } from '../utils/dom';
-import { t } from '../i18n';
+import { getLocale, t } from '../i18n';
 import { showToast } from './toast';
+import type { VttCue } from '../utils/webvtt';
+import { cleanSearchTitle, workTitle } from '../services/subtitle-search/title-cleanup';
+import { SUBTITLE_TITLE_FEATURE, suggestSearchTitle, type AiSearchTitle } from '../services/subtitle-search/ai-title';
+import { LlmError } from '../services/llm/client';
+import { LlmService } from '../services/llm/llm-service';
+import {
+  needsTranslation,
+  sameTarget,
+  SUBTITLE_TRANSLATION_FEATURE,
+  SubtitleTranslation,
+  targetCode,
+  targetLabel,
+  translationTarget,
+} from '../services/subtitle-translation';
 import { subtitleSearchService } from '../services/subtitle-search/subtitle-search-service';
 import { SubtitleSearchOverlay } from './subtitle-search-overlay';
 import { SubtitleOffsetOverlay } from './subtitle-offset-overlay';
@@ -68,10 +93,23 @@ const CC_SUBTITLE_INDEX = -2;
 export const ASS_SUBTITLE_BASE = 1000;
 export const VOD_SUBTITLE_BASE = 2000;
 
+// Rebuilt ASS lines this close to the playback position redraw at once.
+const ASS_NEAR_BEFORE_S = 5;
+const ASS_NEAR_AFTER_S = 60;
+
+type SidecarKind = 'text' | 'ass';
+
+function sidecarName(sidecar: SidecarSubtitle): string {
+  return sidecar.name || sidecar.lang || t('player.subtitles');
+}
+
 interface PlayerTracksOptions {
   getVideoElement: () => HTMLVideoElement | null;
   getChannel: () => Channel | null;
   getVod: () => VodPlayback | null;
+  playbackLabel: () => string;
+  // The pick changed without a user action, e.g. a reset to Off.
+  onChanged?: () => void;
 }
 
 export class PlayerTracks {
@@ -81,8 +119,19 @@ export class PlayerTracks {
   private ccEnabled = false; // live state of the native caption compositor (setSubtitleEnable)
   private ccPending: boolean | null = null;
   private ccRequestSeq = 0;
+  private ccMediaId = ''; // the pipeline ccEnabled/ccPending describe
+  private ccRefusedMediaId = ''; // Luna pipeline that refused an enable; only a user pick retries it
   private selfRenderIndex = -1; // manifest subtitle rendition currently self-rendered (-1 = off)
   private masterUrl = ''; // HLS master URL of the active stream, for re-pointing self-render
+  private masterText: string | undefined; // the master as the bundled service read it, if it did
+  // One subtitles.luna.unavailable event per load, plus one when a permanent reason follows.
+  private lunaSubsReported: 'none' | 'transient' | 'permanent' = 'none';
+  private manifestSettled = false; // this load's master playlist was parsed or failed
+  private lunaAudioReported = false; // one audio.luna.tracks decision per load
+  private lunaAudioPicked = false; // the user switched Luna audio this load
+  private lunaAudioSeq = 0;
+  private unavailableSubs = new Set<number>(); // renditions Luna can never self-render this load
+  private subtitlePick: 'saved' | 'forced' | 'user' = 'user';
   private subs = new HlsSubtitles(); // self-rendered subtitles on the webOS native path
   private dashSubs = new DashSubtitles(); // self-rendered DASH WebVTT on the native path
   private vodSubs = new VodSubtitles(); // sidecar SRT/WebVTT tracks for VOD (Xtream)
@@ -90,7 +139,20 @@ export class PlayerTracks {
   private vodTextSidecars: SidecarSubtitle[] = []; // SRT/WebVTT sidecars of the current VOD item
   private vodAssSidecars: SidecarSubtitle[] = []; // the ASS/SSA sidecars of the current VOD item
   private activeAssIndex = -1; // index into vodAssSidecars currently shown (-1 = none)
+  private translations = new Map<number, SubtitleTranslation>(); // by the translated entry's picker index
+  private assSources = new Map<number, number>(); // ASS translation entry -> its source entry
+  private assDocs = new Map<number, AssTranslationDoc>(); // by ASS translation entry
+  private assRedraws = new Map<number, RedrawThrottle>(); // by ASS translation entry
+  private assUnreadable = new Set<number>(); // ASS sources with no events to translate
+  private restoredAss = -1; // the ASS translation entry a saved pick brought back
+  private assParsed: { source: number; doc: AssTranslationDoc | null } | null = null; // the shown ASS source, parsed once
+  private assChecking = -1; // the ASS source being loaded for its check
+  private seekVideo: HTMLVideoElement | null = null;
+  private translationGen = 0;
+  private translationRestoreLoggedFor = ''; // one subtitle.translate.restore per opening, across reloads
   private subsOverlay: SubtitleSearchOverlay | null = null; // online subtitle search overlay
+  private searchSeq = 0; // the online search under way; a newer one or a close supersedes it
+  private searchAbort: AbortController | null = null;
   private subtitleOffsetS = 0; // per-stream subtitle timing offset (seconds; + = later)
   private offsetOverlay: SubtitleOffsetOverlay | null = null;
 
@@ -99,15 +161,26 @@ export class PlayerTracks {
     private options: PlayerTracksOptions,
   ) {}
 
-  resetForLoad(): void {
+  // `reload` reloads the same item (e.g. a quality change) rather than opening it.
+  resetForLoad(reload = false): void {
+    if (!reload) this.translationRestoreLoggedFor = '';
     this.manifestAudio = [];
     this.manifestSubtitles = [];
     this.manifestClosedCaptions = [];
     this.ccEnabled = false; // fresh pipeline — captions start off (608 doesn't auto-draw)
     this.ccPending = null;
     this.ccRequestSeq++;
+    this.ccMediaId = '';
+    this.ccRefusedMediaId = '';
     this.selfRenderIndex = -1;
     this.masterUrl = '';
+    this.masterText = undefined;
+    this.lunaSubsReported = 'none';
+    this.manifestSettled = false;
+    this.lunaAudioReported = false;
+    this.lunaAudioPicked = false;
+    this.lunaAudioSeq++;
+    this.unavailableSubs.clear();
     this.subs.stop();
     this.dashSubs.stop();
     this.clearVodSubtitles();
@@ -118,7 +191,10 @@ export class PlayerTracks {
     this.manifestSubtitles = manifest.subtitles;
     this.manifestClosedCaptions = manifest.closedCaptions;
     this.masterUrl = manifest.masterUrl;
-    if (manifest.audio.length) this.applyNativeAudioSelection();
+    this.masterText = manifest.masterText;
+    this.manifestSettled = true;
+    if (this.pipeline.isLunaActive()) this.applyLunaAudioSelection();
+    else if (manifest.audio.length) this.applyNativeAudioSelection();
     // Off unless FORCED or a saved pick (spec-correct — see applySelfRenderSelection).
     if (manifest.subtitles.length) this.applySelfRenderSelection();
     // Re-apply a saved CC choice now the manifest confirms captions exist.
@@ -150,6 +226,19 @@ export class PlayerTracks {
   }
 
   private clearVodSubtitles(): void {
+    this.translations.forEach(job => job.stop());
+    this.translations.clear();
+    this.assRedraws.forEach(redraw => redraw.cancel());
+    this.assRedraws.clear();
+    this.assSources.clear();
+    this.assDocs.clear();
+    this.assUnreadable.clear();
+    this.restoredAss = -1;
+    this.assParsed = null;
+    this.assChecking = -1;
+    this.seekVideo?.removeEventListener('seeking', this.onSeeking);
+    this.seekVideo = null;
+    this.translationGen++;
     this.vodSubs.clear();
     this.assSubs.destroy();
     this.vodTextSidecars = [];
@@ -183,6 +272,7 @@ export class PlayerTracks {
    *  view transition (App.showView) so it never lingers over another view or
    *  reappears when its player view is shown again. */
   closeSubtitleSearch(): void {
+    this.cancelSearch();
     this.subsOverlay?.close();
   }
 
@@ -262,10 +352,7 @@ export class PlayerTracks {
 
   // Load the saved offset for the current stream and apply it (called on tune-in).
   private loadSubtitleOffset(): void {
-    this.subtitleOffsetS = StorageService.getSubtitleOffset(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    this.subtitleOffsetS = StorageService.getSubtitleOffset(this.preferenceKey());
     this.applySubtitleOffset();
   }
 
@@ -276,34 +363,391 @@ export class PlayerTracks {
     this.subsOverlay = new SubtitleSearchOverlay(
       container,
       (result) => void this.applyOnlineSubtitle(result),
-      () => { /* closed */ },
+      () => this.cancelSearch(),
       (query) => void this.runSubtitleSearch(query),
     );
     return this.subsOverlay;
   }
 
+  // The name of the work itself: an episode searches by its series.
+  private searchName(vod: VodPlayback): string {
+    return vod.kind === 'episode' ? (vod.watchlistOwner?.name || workTitle(vod.title)) : vod.title;
+  }
+
   private buildSubtitleQuery(vod: VodPlayback): SubtitleQuery {
     const meta = vod.searchMeta ?? {};
+    const clean = cleanSearchTitle(this.searchName(vod));
     return {
       type: vod.kind === 'episode' ? 'episode' : 'movie',
-      title: vod.title,
+      title: clean.title,
       imdbId: meta.imdbId,
       tmdbId: meta.tmdbId,
-      year: meta.year,
+      year: meta.year || clean.year || undefined,
       season: meta.season,
       episode: meta.episode,
     };
+  }
+
+  // With nothing found for the catalog name, asks the AI model for a clean
+  // title, then its original or English title, and searches by those.
+  // Null once a newer search or a closed overlay superseded this one.
+  private async searchByAiTitle(
+    vod: VodPlayback,
+    base: SubtitleQuery,
+    current: () => boolean,
+    signal: AbortSignal,
+  ): Promise<OnlineSubtitleResult[] | null> {
+    let suggestion: AiSearchTitle | null;
+    try {
+      suggestion = await suggestSearchTitle(this.searchName(vod), base.type, signal);
+    } catch (error) {
+      if (!current()) return null;
+      const reason = error instanceof LlmError ? error.reason : 'network';
+      log.warn('AI search title failed', 'event=subtitle.search.ai_title', 'outcome=failed', `reason=${reason}`, 'results=0');
+      return [];
+    }
+    if (!current()) return null;
+    const overlay = this.ensureSubsOverlay();
+    // Ids found nothing, so the retries go by title alone.
+    const query: SubtitleQuery = {
+      ...base,
+      imdbId: undefined,
+      tmdbId: undefined,
+      year: base.year || suggestion?.year || undefined,
+      season: base.season ?? (suggestion?.season || undefined),
+      episode: base.episode ?? (suggestion?.episode || undefined),
+    };
+    const titles = suggestion ? [suggestion.title, suggestion.originalTitle] : [];
+    // With ids, SubDL and OpenSubtitles never searched by the title itself.
+    const tried = base.imdbId || base.tmdbId ? [] : [base.title.toLowerCase()];
+    let outcome = suggestion ? 'unchanged' : 'empty';
+    let results: OnlineSubtitleResult[] = [];
+    for (let i = 0; i < titles.length && !results.length; i++) {
+      const title = titles[i];
+      if (!title || tried.indexOf(title.toLowerCase()) >= 0) continue;
+      tried.push(title.toLowerCase());
+      overlay?.setQuery(title);
+      results = await subtitleSearchService.search({ ...query, title });
+      if (!current()) return null;
+      outcome = results.length ? (i === 0 ? 'found_title' : 'found_original') : 'none';
+    }
+    log.info('AI search title', 'event=subtitle.search.ai_title', `outcome=${outcome}`, `results=${results.length}`);
+    return results;
   }
 
   subtitleSearchAvailable(): boolean {
     return !!this.options.getVod() && subtitleSearchService.isAvailable();
   }
 
+  // A picker index's sidecar kind and its entry within that kind.
+  private sidecarEntry(index: number): { kind: SidecarKind; entry: number } | null {
+    if (index >= VOD_SUBTITLE_BASE) return { kind: 'text', entry: index - VOD_SUBTITLE_BASE };
+    if (index >= ASS_SUBTITLE_BASE) return { kind: 'ass', entry: index - ASS_SUBTITLE_BASE };
+    return null;
+  }
+
+  private sidecarsOf(kind: SidecarKind): SidecarSubtitle[] {
+    return kind === 'text' ? this.vodTextSidecars : this.vodAssSidecars;
+  }
+
+  private pickerIndex(kind: SidecarKind, entry: number): number {
+    return (kind === 'text' ? VOD_SUBTITLE_BASE : ASS_SUBTITLE_BASE) + entry;
+  }
+
+  // Lists each translation right after its source; picker indices stay as they are.
+  private besideSources<T extends { index: number }>(kind: SidecarKind, options: T[]): T[] {
+    const sourceOf = (option: T): number => this.sourceOf(kind, option.index - this.pickerIndex(kind, 0));
+    const out: T[] = [];
+    options.forEach((option) => {
+      if (sourceOf(option) >= 0) return;
+      out.push(option);
+      options.forEach((other) => {
+        if (sourceOf(other) === option.index - this.pickerIndex(kind, 0)) out.push(other);
+      });
+    });
+    // A translation whose source is not listed keeps its place at the end.
+    options.forEach((option) => { if (out.indexOf(option) < 0) out.push(option); });
+    return out;
+  }
+
+  // The translated entry's source entry, or -1 for an entry that isn't a translation.
+  private sourceOf(kind: SidecarKind, entry: number): number {
+    return kind === 'text' ? this.vodSubs.sourceOf(entry) : this.assSources.get(entry) ?? -1;
+  }
+
+  // The name a sidecar's picker option carries, which a saved pick matches.
+  private optionName(kind: SidecarKind, sidecar: SidecarSubtitle): string {
+    return kind === 'text' ? sidecarName(sidecar) : sidecar.name;
+  }
+
+  // The subtitle a translation would come from: the shown SRT/WebVTT or ASS/SSA
+  // sidecar, or the source of a shown translation.
+  private canTranslate(): boolean {
+    return !!this.options.getVod() && !this.pipeline.isMseActive() && LlmService.isReady(SUBTITLE_TRANSLATION_FEATURE);
+  }
+
+  private translationContext(): { kind: SidecarKind; active: number; source: number } | null {
+    if (!this.canTranslate()) return null;
+    const text = this.vodSubs.activeIndex;
+    const kind: SidecarKind | null = this.vodTextSidecars[text] ? 'text' : this.vodAssSidecars[this.activeAssIndex] ? 'ass' : null;
+    if (!kind) return null;
+    const active = kind === 'text' ? text : this.activeAssIndex;
+    const source = this.sourceOf(kind, active);
+    if (kind === 'ass' && source < 0) this.checkAssReadable(active);
+    if (kind === 'ass' && this.assUnreadable.has(source >= 0 ? source : active)) return null;
+    return { kind, active, source: source >= 0 ? source : active };
+  }
+
+  // The target of the one-press translate row: the default target, or a shown
+  // translation that stopped before it finished.
+  private translateOffer(): string | null {
+    const context = this.translationContext();
+    if (!context) return null;
+    const sidecars = this.sidecarsOf(context.kind);
+    const target = translationTarget();
+    if (context.source !== context.active) {
+      const lang = sidecars[context.active].lang;
+      const job = this.translations.get(this.pickerIndex(context.kind, context.active));
+      if (job && !job.complete && !job.running) return lang;
+      if (sameTarget(lang, target)) return null;
+    }
+    return needsTranslation(sidecars[context.source].lang, target) ? target : null;
+  }
+
+  /** Label of the menu's translate row, or null to hide it. */
+  subtitleTranslationLabel(): string | null {
+    const target = this.translateOffer();
+    return target ? t('player.translateTo', { language: targetLabel(target) }) : null;
+  }
+
+  /** Languages the shown subtitle can be translated into, the shown one active; null when none. */
+  subtitleTranslationLanguages(): TranslationLanguageOption[] | null {
+    const context = this.translationContext();
+    if (!context) return null;
+    const sidecars = this.sidecarsOf(context.kind);
+    const sourceLang = sidecars[context.source].lang;
+    const shown = context.source !== context.active ? sidecars[context.active].lang : '';
+    const used = sidecars
+      .filter((_, index) => this.sourceOf(context.kind, index) === context.source)
+      .map(sidecar => sidecar.lang);
+    const codes: string[] = [];
+    [translationTarget(), ...SUBTITLE_LANGUAGES.map(language => language.code), getLocale(), ...used]
+      .forEach((code) => {
+        if (code && needsTranslation(sourceLang, code) && !codes.some(known => sameTarget(known, code))) codes.push(code);
+      });
+    if (!codes.length) return null;
+    return codes.map(code => ({
+      code,
+      label: SUBTITLE_LANGUAGES.find(language => language.code === code)?.label || targetLabel(code),
+      active: !!shown && sameTarget(shown, code),
+    }));
+  }
+
+  /** Translate the shown subtitle into `target` (else the translate row's), reusing or resuming one. */
+  translateSubtitles(target?: string): void {
+    const context = this.translationContext();
+    const into = target ?? this.translateOffer();
+    if (!context || !into) return;
+    const existing = this.sidecarsOf(context.kind).findIndex((sidecar, index) =>
+      this.sourceOf(context.kind, index) === context.source && sameTarget(sidecar.lang, into));
+    const entry = existing >= 0 ? existing : this.translationEntry(context.kind, context.source, into);
+    // The OSD beside the menu names the translation and its progress, so no toast covers it.
+    this.selectSubtitleTrack(this.pickerIndex(context.kind, entry), false);
+  }
+
+  private translationEntry(kind: SidecarKind, source: number, target: string): number {
+    const sidecars = this.sidecarsOf(kind);
+    const existing = kind === 'text'
+      ? this.vodSubs.translationOf(source, target)
+      : sidecars.findIndex((sidecar, index) => this.assSources.get(index) === source && sidecar.lang === target);
+    if (existing >= 0) return existing;
+    const sidecar = sidecars[source];
+    const name = t('player.aiTranslation', { name: sidecarName(sidecar), language: targetLabel(target) });
+    sidecars.push({ id: `${sidecar.id}|${target}`, name, lang: target, url: '' });
+    if (kind === 'text') return this.vodSubs.addTranslation(source, name, target);
+    this.assSources.set(sidecars.length - 1, source);
+    return sidecars.length - 1;
+  }
+
+  // Shows an ASS translation entry: its source with what is translated so far.
+  private async showAssTranslation(entry: number): Promise<void> {
+    const gen = this.translationGen;
+    const source = this.assSources.get(entry) ?? -1;
+    let content: string;
+    try {
+      content = await this.assSubs.contentOf(source);
+    } catch (e) {
+      log.warn('ASS load failed:', e);
+      return;
+    }
+    if (gen !== this.translationGen || this.activeAssIndex !== entry) return;
+    let doc = this.assDocs.get(entry);
+    if (!doc) {
+      doc = this.parsedAss(source, content)?.fork();
+      if (!doc) {
+        // Nothing to translate: the source shows, and the menu leaves the entry out.
+        if (this.restoredAss === entry) {
+          log.info('Saved subtitle translation', 'event=subtitle.translate.restore',
+            'outcome=nothing_to_translate', `target=${this.vodAssSidecars[entry].lang}`);
+        }
+        this.applySubtitleChoice(ASS_SUBTITLE_BASE + source);
+        this.options.onChanged?.();
+        return;
+      }
+      this.assDocs.set(entry, doc);
+    }
+    this.assSubs.setText(entry, doc.build());
+    await this.assSubs.show(entry);
+    if (gen !== this.translationGen || this.activeAssIndex !== entry) return;
+    void this.runTranslation(ASS_SUBTITLE_BASE + entry);
+  }
+
+  // A shown ASS source with no events to translate hides the Translate row.
+  // Parsed only while a translation could be offered: on show, or when the menu first asks.
+  private checkAssReadable(entry: number): void {
+    if (!this.canTranslate() || this.assUnreadable.has(entry) || this.assParsed?.source === entry || this.assChecking === entry) return;
+    const gen = this.translationGen;
+    this.assChecking = entry;
+    const done = (): void => { if (this.assChecking === entry) this.assChecking = -1; };
+    this.assSubs.contentOf(entry).then((content) => {
+      done();
+      if (gen !== this.translationGen || this.activeAssIndex !== entry || this.parsedAss(entry, content)) return;
+      this.options.onChanged?.();
+    }, done); // AssSubtitles.show logs the load failure
+  }
+
+  // The source's parse, kept while it or a translation of it shows; null for a file with nothing to translate.
+  private parsedAss(source: number, content: string): AssTranslationDoc | null {
+    if (this.assParsed?.source !== source) this.assParsed = { source, doc: AssTranslationDoc.parse(content) };
+    if (!this.assParsed.doc) this.assUnreadable.add(source);
+    return this.assParsed.doc;
+  }
+
+  private async textTranslationJob(entry: number, source: number, gen: number): Promise<SubtitleTranslation | null> {
+    let cues: VttCue[];
+    try {
+      cues = await this.vodSubs.cuesOf(source);
+      await this.vodSubs.cuesOf(entry);
+    } catch {
+      return null; // VodSubtitles.show logs the load failure
+    }
+    if (gen !== this.translationGen || this.vodSubs.activeIndex !== entry) return null;
+    const doc = new CueTranslationDoc(cues);
+    return new SubtitleTranslation(
+      doc.units,
+      this.vodTextSidecars[entry].lang,
+      () => this.cueTime(),
+      (indices, texts) => {
+        // A stopped job's last batches can land after the item changed.
+        if (gen === this.translationGen) this.vodSubs.setCueTexts(entry, indices, doc.texts(indices, texts));
+      },
+      () => { if (gen === this.translationGen) this.options.onChanged?.(); },
+      { finish: () => [`tags_dropped=${doc.tagsDropped}`] },
+    );
+  }
+
+  private assTranslationJob(entry: number, gen: number): SubtitleTranslation | null {
+    const doc = this.assDocs.get(entry);
+    if (!doc || this.activeAssIndex !== entry) return null;
+    const redraw = new RedrawThrottle(() => {
+      if (gen === this.translationGen) this.assSubs.setText(entry, doc.build());
+    });
+    this.assRedraws.set(entry, redraw);
+    this.watchSeeks();
+    return new SubtitleTranslation(
+      doc.units,
+      this.vodAssSidecars[entry].lang,
+      () => this.cueTime(),
+      (indices, texts) => {
+        if (gen !== this.translationGen) return;
+        doc.apply(indices, texts);
+        const now = this.cueTime();
+        redraw.changed(doc.touches(indices, now - ASS_NEAR_BEFORE_S, now + ASS_NEAR_AFTER_S));
+      },
+      () => { if (gen === this.translationGen) this.options.onChanged?.(); },
+      { start: ['format=ass', `skipped=${doc.skipped}`], finish: () => [`tags_dropped=${doc.tagsDropped}`] },
+    );
+  }
+
+  // Cue times are media time less the subtitle offset.
+  private cueTime(): number {
+    return (this.options.getVideoElement()?.currentTime || 0) - this.subtitleOffsetS;
+  }
+
+  // A seek draws the ASS translations waiting for their next redraw at once.
+  private watchSeeks(): void {
+    const video = this.options.getVideoElement();
+    if (!video || this.seekVideo === video) return;
+    this.seekVideo?.removeEventListener('seeking', this.onSeeking);
+    this.seekVideo = video;
+    video.addEventListener('seeking', this.onSeeking);
+  }
+
+  private onSeeking = (): void => {
+    this.assRedraws.forEach(redraw => redraw.flush());
+  };
+
+  // Translates the batches of a shown translation entry that are still missing.
+  private async runTranslation(index: number): Promise<void> {
+    const at = this.sidecarEntry(index);
+    if (!at || this.sourceOf(at.kind, at.entry) < 0 || !LlmService.isReady(SUBTITLE_TRANSLATION_FEATURE)) return;
+    const gen = this.translationGen;
+    let job = this.translations.get(index);
+    if (!job) {
+      const made = at.kind === 'text'
+        ? await this.textTranslationJob(at.entry, this.sourceOf(at.kind, at.entry), gen)
+        : this.assTranslationJob(at.entry, gen);
+      if (!made) return;
+      job = this.translations.get(index) ?? made;
+      this.translations.set(index, job);
+    }
+    if (job.complete || job.running) return;
+    const report = await job.start();
+    if (gen !== this.translationGen) return;
+    if (at.kind === 'ass') this.assRedraws.get(at.entry)?.flush();
+    this.options.onChanged?.();
+    const reason = report.error?.reason;
+    if (!reason || reason === 'cancelled') return;
+    // A prompt too long for the model needs a smaller Context size, a setup matter.
+    const setup = reason === 'auth' || reason === 'disabled' || reason === 'config' || reason === 'context';
+    showToast(reason === 'cap' || reason === 'quota' ? t('ai.translateLimit') : setup ? t('ai.setupProblem') : t('subtitle.translateFailed'));
+  }
+
+  private translationSource(index: number): string | undefined {
+    const at = this.sidecarEntry(index);
+    const source = at ? this.sourceOf(at.kind, at.entry) : -1;
+    return at && source >= 0 ? sidecarName(this.sidecarsOf(at.kind)[source]) : undefined;
+  }
+
+  private translationDetail(index: number): string | undefined {
+    const job = this.translations.get(index);
+    return job?.running ? t('subtitle.translationProgress', { percent: job.percent }) : undefined;
+  }
+
+  // A saved translation comes back over its source while AI features are on.
+  private restoreTranslation(options: SubtitleOption[], index: number, pref: SubtitlePref | null): number {
+    const at = this.sidecarEntry(index);
+    if (!pref?.translateTo || !at || !this.sidecarsOf(at.kind)[at.entry]) return index;
+    if (this.sourceOf(at.kind, at.entry) >= 0 || !isSubtitlePrefMatch(options.find(o => o.index === index), pref)) return index;
+    if (at.kind === 'ass' && this.assUnreadable.has(at.entry)) return index;
+    const ready = LlmService.isReady(SUBTITLE_TRANSLATION_FEATURE);
+    const item = this.preferenceKey();
+    if (this.translationRestoreLoggedFor !== item) {
+      this.translationRestoreLoggedFor = item;
+      log.info('Saved subtitle translation', 'event=subtitle.translate.restore',
+        `outcome=${ready ? 'restored' : 'ai_off'}`, `target=${pref.translateTo}`);
+    }
+    if (!ready) return index;
+    const entry = this.translationEntry(at.kind, at.entry, pref.translateTo);
+    if (at.kind === 'ass') this.restoredAss = entry;
+    return this.pickerIndex(at.kind, entry);
+  }
+
   async openSubtitleSearch(): Promise<void> {
     const overlay = this.ensureSubsOverlay();
     const vod = this.options.getVod();
     if (!overlay || !vod) return;
-    overlay.setQuery(vod.title); // prefill the box with the detected title
+    overlay.setQuery(this.buildSubtitleQuery(vod).title); // prefill the box with the detected title
     await this.runSubtitleSearch(null);
   }
 
@@ -311,17 +755,33 @@ export class PlayerTracks {
    *  structured keys (imdb/tmdb/title); a string is a manual free-form title that
    *  overrides them via `manualQuery`. Errors/empties stay on screen (no
    *  auto-close) so the persistent search box can be edited and retried. */
+  // A new search or a closed overlay supersedes the search under way.
+  private cancelSearch(): void {
+    this.searchSeq++;
+    this.searchAbort?.abort();
+    this.searchAbort = null;
+  }
+
   private async runSubtitleSearch(query: string | null): Promise<void> {
     const overlay = this.ensureSubsOverlay();
     const vod = this.options.getVod();
     if (!overlay || !vod) return;
+    this.cancelSearch();
+    const seq = this.searchSeq;
+    const abort = new AbortController();
+    this.searchAbort = abort;
+    const current = (): boolean => seq === this.searchSeq && this.options.getVod() === vod;
     if (query != null) overlay.setQuery(query);
     overlay.showStatus(t('subtitle.searching'));
     try {
       const base = this.buildSubtitleQuery(vod);
       const search = query != null ? { ...base, manualQuery: query } : base;
-      const results = await subtitleSearchService.search(search);
-      if (this.options.getVod() !== vod) return;
+      let results: OnlineSubtitleResult[] | null = await subtitleSearchService.search(search);
+      if (!current()) return;
+      if (!results.length && query == null && LlmService.isReady(SUBTITLE_TITLE_FEATURE)) {
+        results = await this.searchByAiTitle(vod, base, current, abort.signal);
+        if (!results || !current()) return;
+      }
       if (!results.length) {
         overlay.showStatus(t('subtitle.noneFound'));
         return;
@@ -373,6 +833,8 @@ export class PlayerTracks {
         name: result.releaseName || result.language,
         lang: result.language,
       });
+      // A search typed while this downloaded must not reopen the overlay.
+      this.cancelSearch();
       overlay?.close();
       showToast(t('player.subtitlesTrack', {
         name: result.releaseName || result.language,
@@ -436,6 +898,7 @@ export class PlayerTracks {
    */
   private audioOptions(): AudioOption[] {
     if (this.pipeline.isMseActive()) return this.pipeline.mseAudioOptions();
+    if (this.pipeline.isLunaActive()) return this.lunaAudioOptions().options;
     const list = this.options.getVideoElement()?.audioTracks;
     if (!list) return [];
     return mergeManifestNames(nativeAudioOptions(list), this.manifestAudio);
@@ -448,7 +911,7 @@ export class PlayerTracks {
   // lists the native-exposed renditions first (default / first-per-language).
   private displayAudioOptions(): Array<AudioOption & { available: boolean }> {
     const options = this.audioOptions();
-    if (this.manifestAudio.length > options.length) {
+    if (this.manifestAudio.length > options.length && !this.pipeline.isLunaActive()) {
       return this.manifestAudio.map((manifest, index) => ({
         index,
         name: manifest.name,
@@ -466,9 +929,10 @@ export class PlayerTracks {
 
   /** Audio tracks for the picker. Labels prefer name, then language, then a position. */
   getAudioTracks(): AudioTrackOption[] {
-    return this.displayAudioOptions().map(option => ({
+    const options = this.displayAudioOptions();
+    return options.map(option => ({
       index: option.index,
-      label: audioLabel(option),
+      label: this.audioOptionLabel(option, options),
       active: option.active,
       available: option.available,
     }));
@@ -479,6 +943,10 @@ export class PlayerTracks {
   selectAudioTrack(index: number): void {
     const option = this.displayAudioOptions().find(item => item.index === index);
     if (!option || !option.available) return;
+    if (this.pipeline.isLunaActive()) {
+      this.switchLunaAudio(option);
+      return;
+    }
     if (this.pipeline.isMseActive()) {
       if (!this.pipeline.setMseAudioTrack(index)) return;
     } else {
@@ -488,6 +956,72 @@ export class PlayerTracks {
     }
     this.rememberAudio(option);
     showToast(t('player.switchingAudio', { name: audioLabel(option) }));
+  }
+
+  // Luna names only what the manifest pairs one-to-one; otherwise a language
+  // (as an endonym) or, when two unnamed tracks share it, a position.
+  private audioOptionLabel(option: AudioOption, options: readonly AudioOption[]): string {
+    if (!this.pipeline.isLunaActive() || option.name || !option.lang) return audioLabel(option);
+    const key = languageKey(option.lang);
+    const shared = options.some(other => other.index !== option.index && !other.name
+      && (key ? languageKey(other.lang) === key : other.lang === option.lang));
+    return shared ? audioLabel({ ...option, lang: '' }) : languageName(option.lang);
+  }
+
+  private lunaAudioOptions(): { options: AudioOption[]; naming: string } {
+    const tracks = this.pipeline.lunaAudioTracks();
+    const { renditions, naming } = mapLunaAudio(tracks, this.manifestAudio);
+    const options = tracks.map(track => {
+      const rendition = renditions?.[track.index];
+      return {
+        index: track.index,
+        name: rendition?.name ?? '',
+        lang: rendition?.lang || track.language,
+        // UMS's pick stands in for the manifest DEFAULT, as on the native path.
+        isDefault: track.selected,
+        active: track.selected,
+      };
+    });
+    return { options, naming };
+  }
+
+  // The saved pick is matched once UMS lists the audio and the manifest has
+  // settled (its names may be what the pick saved), once per load.
+  applyLunaAudioSelection(): void {
+    if (!this.pipeline.isLunaActive() || this.lunaAudioReported || !this.manifestSettled) return;
+    const { options, naming } = this.lunaAudioOptions();
+    if (options.length < 2) return;
+    this.lunaAudioReported = true;
+    const pref = StorageService.getAudioPref(this.preferenceKey());
+    // UMS may list ISO 639-2 codes where the pick saved a 2-letter one.
+    const keyed = options.map(option => ({ ...option, lang: languageKey(option.lang) }));
+    // Names paired by position are display-only: a wrong guess must not switch.
+    const paired = naming !== 'order';
+    const keyedPref = pref && paired ? { name: pref.name, lang: languageKey(pref.lang) } : null;
+    const index = chooseAudioIndex(keyed, keyedPref);
+    const matched = isPrefMatch(keyed.find(option => option.index === index), keyedPref);
+    const pick = !pref ? 'none' : !paired ? 'unpaired' : matched ? 'saved' : 'missed';
+    this.logAudioChoice('luna', options, pref, index);
+    log.info('Luna audio tracks', 'event=audio.luna.tracks', this.options.playbackLabel(),
+      `count=${String(options.length)}`, `manifest=${String(this.manifestAudio.length)}`,
+      `naming=${naming}`, `pick=${pick}`, `index=${String(index)}`);
+    const option = options.find(item => item.index === index);
+    if (!matched || !option || option.active || this.lunaAudioPicked) return;
+    this.switchLunaAudio(option, false);
+  }
+
+  // The menu reads UMS's selection, so a refused switch leaves the old track checked.
+  private switchLunaAudio(option: AudioOption, user = true): void {
+    const seq = ++this.lunaAudioSeq;
+    if (user) {
+      this.lunaAudioPicked = true;
+      showToast(t('player.switchingAudio', {
+        name: this.audioOptionLabel(option, this.lunaAudioOptions().options),
+      }));
+    }
+    void this.pipeline.selectLunaAudio(option.index).then(ok => {
+      if (ok && user && seq === this.lunaAudioSeq) this.rememberAudio(option);
+    });
   }
 
   private rememberAudio(option: AudioOption): void {
@@ -522,10 +1056,7 @@ export class PlayerTracks {
     if (!this.pipeline.isMseActive()) return;
     const options = this.audioOptions();
     if (options.length < 2) return;
-    const pref = StorageService.getAudioPref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getAudioPref(this.preferenceKey());
     const index = chooseAudioIndex(options, pref);
     this.logAudioChoice('hls', options, pref, index);
     if (index >= 0) this.pipeline.setMseAudioTrack(index);
@@ -533,13 +1064,11 @@ export class PlayerTracks {
 
   applyNativeAudioSelection(): void {
     if (this.pipeline.isMseActive()) return; // hls.js owns the rendition; videoEl exposes only the active one
+    if (this.pipeline.isLunaActive()) return; // the element holds only the placeholder clip
     const list = this.options.getVideoElement()?.audioTracks;
     if (!list || list.length < 2) return;
     const options = this.audioOptions();
-    const pref = StorageService.getAudioPref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getAudioPref(this.preferenceKey());
     const index = chooseAudioIndex(options, pref);
     this.logAudioChoice('native', options, pref, index);
     if (index < 0 || list[index].enabled) return; // already active — don't disturb playback
@@ -560,24 +1089,24 @@ export class PlayerTracks {
       const list = this.options.getVideoElement()?.textTracks;
       const native = list
         ? nativeSubtitleOptions(list)
-          .filter(option => !this.vodSubs.owns(list[option.index]))
+          .filter(option => !this.ownsTextTrack(list[option.index]))
         : [];
-      const sidecars = this.vodTextSidecars.map((sidecar, index) => ({
+      const sidecars = this.besideSources('text', this.vodTextSidecars.map((sidecar, index) => ({
         index: VOD_SUBTITLE_BASE + index,
-        name: sidecar.name || sidecar.lang || t('player.subtitles'),
+        name: sidecarName(sidecar),
         lang: sidecar.lang,
         isDefault: false,
         isForced: false,
         active: this.vodSubs.activeIndex === index,
-      }));
-      const ass = this.vodAssSidecars.map((sidecar, index) => ({
+      })));
+      const ass = this.besideSources('ass', this.vodAssSidecars.map((sidecar, index) => ({
         index: ASS_SUBTITLE_BASE + index,
         name: sidecar.name,
         lang: sidecar.lang,
         isDefault: false,
         isForced: false,
         active: this.activeAssIndex === index,
-      }));
+      })).filter(option => !this.assUnreadable.has(this.assSources.get(option.index - ASS_SUBTITLE_BASE) ?? -1)));
       return native.concat(sidecars, ass);
     }
     // webOS native live/catch-up: in-manifest WebVTT is self-rendered (not surfaced
@@ -586,43 +1115,52 @@ export class PlayerTracks {
     const options = manifestSubtitleOptions(this.manifestSubtitles, this.selfRenderIndex);
     const native = options.filter(option =>
       this.manifestSubtitles[option.index]?.dash?.kind === 'native');
-    const exposedNative = native.find(option => option.isForced)
-      ?? native.find(option => option.isDefault)
-      ?? native[0];
+    // The firmware compositor draws only the first native AdaptationSet,
+    // whatever its role, so that is the one the menu can truthfully name.
     return options.filter(option =>
       this.manifestSubtitles[option.index]?.dash?.kind !== 'native'
-      || option.index === exposedNative?.index);
+      || option.index === native[0]?.index);
   }
 
   // Each displayed rendition has a distinct control path. Native DASH exposes
   // one compositor toggle because setSubtitleEnable cannot select a rendition.
   private displaySubtitleOptions(): Array<SubtitleOption & { available: boolean }> {
-    return this.subtitleOptions().map(option => ({ ...option, available: true }));
+    return this.subtitleOptions().map(option => ({
+      ...option,
+      available: !this.unavailableSubs.has(option.index),
+    }));
   }
 
   /** Subtitle tracks for the picker (the menu prepends its own "Off" row). On the
    *  webOS native path a single "Closed Captions" toggle is appended when the
    *  manifest declares in-band CEA-608/708 — drawn by the native compositor. */
   getSubtitleTracks(): SubtitleTrackOption[] {
-    const tracks: SubtitleTrackOption[] = this.displaySubtitleOptions().map(option => ({
-      index: option.index,
-      label: subtitleLabel(option),
-      active: option.active,
-      available: option.available,
-    }));
+    const tracks: SubtitleTrackOption[] = this.displaySubtitleOptions().map(option => {
+      const aiSource = this.translationSource(option.index);
+      return {
+        index: option.index,
+        label: subtitleLabel(option),
+        active: option.active,
+        available: option.available,
+        detail: this.translationDetail(option.index),
+        aiSource,
+        aiCode: aiSource === undefined ? undefined : targetCode(option.lang),
+      };
+    });
     if (this.ccAvailable()) {
       tracks.push({
         index: CC_SUBTITLE_INDEX,
         label: closedCaptionLabel(this.manifestClosedCaptions),
-        active: this.ccEnabled && this.selfRenderIndex < 0,
+        // A pick re-renders the menu before setSubtitleEnable answers.
+        active: (this.ccPending ?? this.ccEnabled) && this.selfRenderIndex < 0,
         available: true,
       });
     }
     return tracks;
   }
 
-  // In-band CC is offered only on the native pipeline (setSubtitleEnable is a
-  // webOS Luna verb) and only when the master advertises CLOSED-CAPTIONS.
+  // In-band CC is offered only on webOS (setSubtitleEnable is a Luna verb),
+  // native or Luna playback, and only when the master advertises CLOSED-CAPTIONS.
   private ccAvailable(): boolean {
     return isWebOS() && this.manifestClosedCaptions.length > 0;
   }
@@ -630,8 +1168,9 @@ export class PlayerTracks {
   /** Switch the active subtitle (index -1 = off, -2 = in-band CC) and remember it
    *  for this channel. No-op for a grayed (unavailable) track the platform didn't
    *  expose. CC and the other subtitle paths are mutually exclusive. */
-  selectSubtitleTrack(index: number): void {
+  selectSubtitleTrack(index: number, announce = true): void {
     if (index === CC_SUBTITLE_INDEX) {
+      this.ccRefusedMediaId = '';
       this.subs.stop(); // self-render and the native compositor can't both draw
       this.dashSubs.stop();
       this.selfRenderIndex = -1;
@@ -643,6 +1182,7 @@ export class PlayerTracks {
       return;
     }
     if (index === -1) {
+      this.ccRefusedMediaId = '';
       this.setNativeCC(false);
       this.applySubtitleChoice(-1);
       this.rememberSubtitle({ off: true, name: '', lang: '' });
@@ -651,26 +1191,45 @@ export class PlayerTracks {
     }
     const option = this.displaySubtitleOptions().find(item => item.index === index);
     if (!option || !option.available) return;
+    this.ccRefusedMediaId = '';
     this.setNativeCC(false);
+    this.subtitlePick = 'user';
     this.applySubtitleChoice(index);
-    this.rememberSubtitle({ off: false, name: option.name, lang: option.lang });
-    showToast(t('player.subtitlesTrack', { name: subtitleLabel(option) }));
+    const at = this.sidecarEntry(index);
+    const source = at ? this.sourceOf(at.kind, at.entry) : -1;
+    if (at && source >= 0) {
+      const sidecar = this.sidecarsOf(at.kind)[source];
+      this.rememberSubtitle({ off: false, name: this.optionName(at.kind, sidecar), lang: sidecar.lang, translateTo: option.lang });
+    } else {
+      this.rememberSubtitle({ off: false, name: option.name, lang: option.lang });
+    }
+    if (announce) showToast(t('player.subtitlesTrack', { name: subtitleLabel(option) }));
   }
 
   // Toggle the native caption compositor (CEA-608/708, IMSC/stpp and wvtt) via Luna. Only
-  // fires on a real state change, and needs the pipeline's mediaId — exposed on
-  // the native element once decoding starts. selectTrack is deliberately avoided:
+  // fires on a real state change of the current pipeline, and needs its mediaId — the
+  // native element's once decoding starts, or on Luna playback the Luna pipeline's own
+  // (the element's is the placeholder's). selectTrack is deliberately avoided:
   // it decode-freezes the video, so this is enable/disable only.
   private setNativeCC(enable: boolean): void {
-    if (!isWebOS() || this.ccPending === enable
-        || (this.ccPending === null && enable === this.ccEnabled)) return;
-    const video = this.options.getVideoElement() as
-      (HTMLVideoElement & { mediaId?: string }) | null;
-    const mediaId = video?.mediaId;
+    if (!isWebOS()) return;
+    const luna = this.pipeline.isLunaActive();
+    const mediaId = luna
+      ? this.pipeline.lunaMediaId()
+      : (this.options.getVideoElement() as (HTMLVideoElement & { mediaId?: string }) | null)?.mediaId;
     if (!mediaId) {
       if (enable) log.warn('CC: no mediaId yet — will retry on track/metadata events');
       return;
     }
+    if (mediaId !== this.ccMediaId) {
+      // A new pipeline starts with captions off; answers for the old one are stale.
+      this.ccMediaId = mediaId;
+      this.ccEnabled = false;
+      this.ccPending = null;
+      this.ccRequestSeq++;
+    }
+    if (this.ccPending === enable || (this.ccPending === null && enable === this.ccEnabled)) return;
+    if (enable && mediaId === this.ccRefusedMediaId) return;
     if (!isLunaAvailable()) return;
     const requestSeq = ++this.ccRequestSeq;
     this.ccPending = enable;
@@ -687,6 +1246,20 @@ export class PlayerTracks {
         if (requestSeq !== this.ccRequestSeq) return;
         this.ccPending = null;
         log.warn('CC: setSubtitleEnable failed:', JSON.stringify(error));
+        if (luna) {
+          log.warn('Luna subtitle compositor refused', 'event=subtitles.luna.compositor.failed',
+            this.options.playbackLabel(), `enable=${String(enable)}`,
+            `code=${String(typeof error.errorCode === 'number' ? error.errorCode : -1)}`);
+          if (enable) {
+            // Every buffering cycle replays `playing`; don't re-ask this pipeline.
+            this.ccRefusedMediaId = mediaId;
+            if (this.manifestSubtitles[this.selfRenderIndex]?.dash?.kind === 'native') {
+              this.unavailableSubs.add(this.selfRenderIndex);
+              this.selfRenderIndex = -1;
+            }
+          }
+        }
+        this.options.onChanged?.();
       },
     });
   }
@@ -707,17 +1280,26 @@ export class PlayerTracks {
     // VOD has three mutually exclusive paths: reusable SRT/WebVTT TextTrack,
     // ASS overlay, or native in-container track.
     if (this.options.getVod()) {
+      const shownEntry = index >= VOD_SUBTITLE_BASE ? index - VOD_SUBTITLE_BASE : -1;
+      // A translation stops when its subtitle is switched away; picking it again resumes.
+      this.translations.forEach((job, shown) => { if (shown !== index) job.stop(); });
+      const assEntry = index >= ASS_SUBTITLE_BASE && index < VOD_SUBTITLE_BASE ? index - ASS_SUBTITLE_BASE : -1;
+      const assSource = assEntry >= 0 ? this.assSources.get(assEntry) ?? assEntry : -1;
+      if (this.assParsed && this.assParsed.source !== assSource) this.assParsed = null;
       const list = this.options.getVideoElement()?.textTracks;
       if (index >= VOD_SUBTITLE_BASE) {
         if (list) for (let i = 0; i < list.length; i++) {
           const track = list[i];
+          // The renderer's own track lists no cues once disabled, so show() could not clear it.
+          if (this.ownsTextTrack(track)) continue;
           if (track.kind === 'subtitles' || track.kind === 'captions') {
             track.mode = 'disabled';
           }
         }
         this.activeAssIndex = -1;
         this.assSubs.hide();
-        void this.vodSubs.show(index - VOD_SUBTITLE_BASE);
+        void this.vodSubs.show(shownEntry);
+        void this.runTranslation(index);
         return;
       }
       if (index >= ASS_SUBTITLE_BASE) {
@@ -728,9 +1310,21 @@ export class PlayerTracks {
             track.mode = 'disabled';
           }
         }
-        const sidecar = this.vodAssSidecars[index - ASS_SUBTITLE_BASE];
-        this.activeAssIndex = sidecar ? index - ASS_SUBTITLE_BASE : -1;
-        if (sidecar) void this.assSubs.show(index - ASS_SUBTITLE_BASE);
+        const entry = index - ASS_SUBTITLE_BASE;
+        // A repeated pick (each addtrack re-applies the saved one) would rebuild assjs for nothing.
+        if (this.activeAssIndex === entry && this.assSubs.isShowing(entry)) {
+          // A stopped translation picked again still resumes.
+          if (this.assSources.has(entry)) void this.runTranslation(index);
+          return;
+        }
+        const sidecar = this.vodAssSidecars[entry];
+        this.activeAssIndex = sidecar ? entry : -1;
+        if (!sidecar) return;
+        if (this.assSources.has(entry)) void this.showAssTranslation(entry);
+        else {
+          void this.assSubs.show(entry);
+          this.checkAssReadable(entry);
+        }
         return;
       }
       this.vodSubs.hide();
@@ -765,12 +1359,89 @@ export class PlayerTracks {
     } else if (manifest.dash?.kind === 'webvtt') {
       this.subs.stop();
       this.setNativeCC(false);
-      void this.dashSubs.start(video, this.masterUrl, want);
+      const clock = this.pipeline.lunaClock();
+      if (clock) {
+        log.info('Luna subtitles self-rendered', 'event=subtitles.luna.start',
+          this.options.playbackLabel(), `index=${String(index)}`,
+          `count=${String(this.manifestSubtitles.length)}`, `pick=${this.subtitlePick}`, 'format=dash');
+      }
+      // Every reason DASH reports is permanent.
+      const onUnavailable = clock || this.masterText !== undefined
+        ? (reason: string) => this.lunaSubsUnavailable(index, reason, true)
+        : undefined;
+      void this.dashSubs.start(video, this.masterUrl, want, clock ?? undefined, this.masterText, onUnavailable);
     } else {
       this.dashSubs.stop();
       this.setNativeCC(false);
-      void this.subs.start(video, this.masterUrl, want);
+      const luna = this.lunaSubtitleOptions(index);
+      if (luna) {
+        log.info('Luna subtitles self-rendered', 'event=subtitles.luna.start',
+          this.options.playbackLabel(), `index=${String(index)}`,
+          `count=${String(this.manifestSubtitles.length)}`, `pick=${this.subtitlePick}`, 'format=hls');
+        luna.masterText = this.masterText;
+        void this.subs.start(video, this.masterUrl, want, luna);
+      } else {
+        void this.subs.start(video, this.masterUrl, want, { masterText: this.masterText });
+      }
     }
+  }
+
+  // Luna plays behind a placeholder element, so cues follow Luna's clock, and
+  // a failed header-less subtitle fetch stays silent. A rendition that can
+  // never render moves the checkmark to Off without touching the saved pick.
+  private lunaSubtitleOptions(index: number): HlsSubtitlesOptions | null {
+    const clock = this.pipeline.lunaClock();
+    if (!clock) return null;
+    return {
+      clock,
+      onAnchor: (src, holdBackS) => {
+        log.info('Luna subtitles anchored', 'event=subtitles.luna.anchor',
+          this.options.playbackLabel(), `src=${src}`, `holdBackS=${String(holdBackS)}`);
+      },
+      onClockWait: waitedMs => {
+        log.warn('Luna subtitles wait for the playback clock', 'event=subtitles.luna.clock.waiting',
+          this.options.playbackLabel(), `waitedMs=${String(waitedMs)}`);
+      },
+      onUnavailable: reason => this.lunaSubsUnavailable(index, reason, isPermanentSubtitleFailure(reason)),
+    };
+  }
+
+  private lunaSubsUnavailable(index: number, reason: string, permanent: boolean): void {
+    const label = this.options.playbackLabel();
+    // A service-read MPD also reaches the element after a Luna fallback;
+    // only Luna playback logs its failures.
+    const luna = this.pipeline.lunaClock() !== null;
+    if (luna && (this.lunaSubsReported === 'none' || (permanent && this.lunaSubsReported === 'transient'))) {
+      this.lunaSubsReported = permanent ? 'permanent' : 'transient';
+      log.info('Subtitles unavailable on Luna playback', 'event=subtitles.luna.unavailable',
+        label, 'stage=render', `reason=${reason}`);
+    }
+    if (!permanent || this.selfRenderIndex !== index) return;
+    this.unavailableSubs.add(index);
+    this.selfRenderIndex = -1;
+    this.subs.stop();
+    this.dashSubs.stop();
+    if (luna) {
+      log.info('Luna subtitle selection reset to Off', 'event=subtitles.luna.reset',
+        label, `index=${String(index)}`, `reason=${reason}`);
+    }
+    this.options.onChanged?.();
+  }
+
+  /** Playback changed path mid-load; the next manifest restarts the remembered pick. */
+  stopSelfRender(): void {
+    this.unavailableSubs.clear();
+    // The old pipeline's caption answers are stale; the new path starts off.
+    this.ccRequestSeq++;
+    this.ccPending = null;
+    this.ccEnabled = false;
+    this.ccMediaId = '';
+    if (this.selfRenderIndex < 0 && !this.subs.active && !this.dashSubs.active) return;
+    this.subs.stop();
+    this.dashSubs.stop();
+    this.selfRenderIndex = -1;
+    log.info('Self-rendered subtitles stopped', 'event=subtitles.self_render.stopped',
+      this.options.playbackLabel(), 'reason=path_change');
   }
 
   // Spec-correct tune-in default for self-rendered WebVTT: subtitles stay off
@@ -779,10 +1450,7 @@ export class PlayerTracks {
   // rendition once subtitles are on. A saved CC pick is applied separately.
   private applySelfRenderSelection(): void {
     if (this.pipeline.isMseActive()) return;
-    const pref = StorageService.getSubtitlePref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getSubtitlePref(this.preferenceKey());
     this.loadSubtitleOffset();
     if (pref?.cc) {
       this.applySubtitleChoice(-1);
@@ -791,6 +1459,7 @@ export class PlayerTracks {
     const options = this.subtitleOptions();
     const index = chooseSubtitleIndex(options, pref);
     this.logSubtitleChoice('self-render', options, pref, index);
+    this.subtitlePick = pref && !pref.off ? 'saved' : 'forced';
     this.applySubtitleChoice(index);
   }
 
@@ -832,10 +1501,7 @@ export class PlayerTracks {
     if (!this.pipeline.isMseActive()) return;
     const options = this.subtitleOptions();
     if (!options.length) return;
-    const pref = StorageService.getSubtitlePref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getSubtitlePref(this.preferenceKey());
     const index = chooseSubtitleIndex(options, pref);
     this.logSubtitleChoice('hls', options, pref, index);
     this.pipeline.setMseSubtitleTrack(index);
@@ -848,10 +1514,7 @@ export class PlayerTracks {
   // live/catch-up WebVTT is handled by applySelfRenderSelection, CC below.
   applyNativeSubtitleSelection(): void {
     if (this.pipeline.isMseActive()) return; // hls.js owns the rendition and its native text tracks
-    const pref = StorageService.getSubtitlePref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getSubtitlePref(this.preferenceKey());
     if (this.options.getVod()) {
       // addTextTrack fires addtrack while the reusable sidecar renderer is being
       // created. Its selection is already authoritative; reapplying here can
@@ -859,7 +1522,7 @@ export class PlayerTracks {
       if (this.vodSubs.activeIndex >= 0) return;
       const options = this.subtitleOptions();
       if (!options.length) return;
-      const index = chooseSubtitleIndex(options, pref);
+      const index = this.restoreTranslation(options, chooseSubtitleIndex(options, pref), pref);
       this.logSubtitleChoice('vod-native', options, pref, index);
       this.applySubtitleChoice(index);
       this.loadSubtitleOffset();
@@ -878,10 +1541,7 @@ export class PlayerTracks {
 
   reapplyNativeSubtitleCompositor(): void {
     if (this.pipeline.isMseActive() || this.options.getVod()) return;
-    const pref = StorageService.getSubtitlePref(
-      this.preferenceKey(),
-      this.legacyPreferenceKey(),
-    );
+    const pref = StorageService.getSubtitlePref(this.preferenceKey());
     const selected = this.manifestSubtitles[this.selfRenderIndex];
     if ((this.ccAvailable() && pref?.cc) || selected?.dash?.kind === 'native') {
       this.setNativeCC(true);
@@ -889,15 +1549,6 @@ export class PlayerTracks {
   }
 
   private preferenceKey(): string {
-    const vod = this.options.getVod();
-    if (vod) return `vod:${vod.accountId}:${vod.kind}:${vod.itemId}`;
-    const channel = this.options.getChannel();
-    return channel ? channelKey(channel) : '';
-  }
-
-  private legacyPreferenceKey(): string {
-    if (this.options.getVod()) return '';
-    const channel = this.options.getChannel();
-    return channel ? legacyChannelKey(channel) : '';
+    return playbackPreferenceKey(this.options.getChannel(), this.options.getVod());
   }
 }

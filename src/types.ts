@@ -22,6 +22,8 @@ export interface Channel {
   sourceAttributes?: Record<string, string>;
   /** Headers declared by EXTHTTP, preserved for playback backends that support them. */
   httpHeaders?: Record<string, string>;
+  /** The raw `|Name=value` header suffix split off `url`; part of the identity. */
+  urlSuffix?: string;
   /** Optional logical channel number declared by the source. */
   channelNumber?: number;
   /** EPG shift in hours declared by tvg-shift/timeshift. */
@@ -42,17 +44,33 @@ export interface Channel {
   playlistIds: string[];
   catchup: string;
   catchupSource: string;
-  // TODO(cleanup, post-1.15.0): remove after legacy playlist caches have expired.
-  /** Legacy cached field; new Xtream channels derive endpoint variants on demand. */
-  catchupSources?: XtreamCatchupSource[];
   /** Xtream account and stream identity used for program-level archive checks. */
   catchupAccountId?: string;
   catchupStreamId?: string;
   catchupDays: number;
+  /** Catch-up came only from archive days, with no type or source, so an
+   *  Xtream archive for the stream takes precedence. */
+  catchupDerived?: boolean;
+  /** Catch-up came from the #EXTM3U header's defaults: a later channel's own
+   *  attribute revokes it, and an Xtream archive for the stream replaces it. */
+  catchupInherited?: boolean;
+  /** Hours added to the times in an M3U catch-up URL (`catchup-correction`). */
+  catchupCorrection?: number;
   /** Provider timezone used to format Xtream's wall-clock timeshift path. */
   catchupTimeZone?: string;
   /** Fixed fallback when the provider timezone is absent or unsupported. */
   catchupTimeOffsetMinutes?: number;
+  /** OTT Navigator `seek_preview` template for seek-bar preview frames. */
+  seekPreview?: string;
+}
+
+/** The last played live channel, for autoplay: the identities resolve it
+ *  most precise first (exact, stream, key), the index last. */
+export interface LastChannel {
+  index: number;
+  key?: string;
+  stream?: string;
+  exact?: string;
 }
 
 export type LivePlaybackStatus = 'loading' | 'playing' | 'buffering' | 'paused' | 'error';
@@ -140,6 +158,8 @@ export interface Programme {
   description: string;
   category: string;
   icon: string;
+  /** XMLTV `catchup-id`: the program's id on the archive server. */
+  catchupId?: string;
 }
 
 export interface EpgChannel {
@@ -182,8 +202,7 @@ export interface XtreamLiveCategorySnapshot {
 export interface PlaylistEntry {
   /** Stable identity assigned once at creation. Keys channel membership and the
    *  playlist tabs, so deleting/reordering/renaming never shifts the others and
-   *  two playlists sharing a URL or name stay independent. StorageService
-   *  backfills it for any legacy entry read from storage. */
+   *  two playlists sharing a URL or name stay independent. */
   id: string;
   name: string;
   /** For 'xtream' entries this is the normalized portal base (`http://host:port`);
@@ -274,7 +293,13 @@ export interface ParentalControlConfig {
   itemRules: Record<string, ParentalRuleValue>;
   /** `kind|sourceId` keys the parent has reviewed; any other source is locked. */
   approvedSources: string[];
+  /** Group target keys whose lock suggestion the parent dismissed. */
+  dismissedSuggestions: string[];
+  /** Group target keys the AI flagged, with its verdict. */
+  aiSuggestions: Record<string, ParentalAiVerdict>;
 }
+
+export type ParentalAiVerdict = 'adult-high' | 'adult-low' | 'mature-high' | 'mature-low';
 
 export interface LiveGroupTarget {
   kind: 'live-group';
@@ -332,6 +357,8 @@ export interface CatchupInfo {
   icon: string;
   /** EPG feed that supplied the corrected programme times. */
   epgSourceUrl?: string;
+  /** XMLTV `catchup-id` of the program, for `{catchup-id}` URLs. */
+  catchupId?: string;
   /** If set, seek to this position (seconds) once metadata loads — set by resume callers. */
   resumeSecs?: number;
 }
@@ -351,6 +378,7 @@ export interface Reminder {
 
 /** Which timezone EPG times are displayed in: the device's, or the feed's. */
 export type TzMode = 'device' | 'feed';
+export type GuideLayout = 'schedule' | 'timeline';
 
 export type BuiltinChannelGroup = 'all' | 'favorites' | 'recently-watched';
 export type ChannelGroupId = `builtin:${BuiltinChannelGroup}` | `source:${string}`;
@@ -372,6 +400,11 @@ export interface ChannelScope {
 /** Whether channel_up/channel_down cycles the entire channel list ('global',
  *  the default) or stays within the launch scope above ('active'). */
 export type ChannelCycleMode = 'global' | 'active';
+
+/** How a channel whose playlist sets HTTP headers sends them: 'luna' through
+ *  the media service, 'proxy' through the bundled service's loopback proxy,
+ *  and 'off' plays it on the video element without them. */
+export type HeaderPlayback = 'off' | 'luna' | 'proxy';
 
 export type NavDirection = 'up' | 'down' | 'left' | 'right';
 
@@ -432,6 +465,20 @@ export interface SubtitleTrackOption {
   /** False = shown but not switchable — a rendition the platform didn't expose
    *  as a native textTrack. Defaults to switchable when absent. */
   available?: boolean;
+  // Shown beside the label, e.g. translation progress.
+  detail?: string;
+  // An AI translation: the name of the subtitle it translates, and the
+  // target's short tag for the menu (EN, 繁中).
+  aiSource?: string;
+  aiCode?: string;
+}
+
+/** A language the player menu offers to translate subtitles into. */
+export interface TranslationLanguageOption {
+  code: string;
+  label: string;
+  // The shown subtitle is the translation into it.
+  active: boolean;
 }
 
 /** Normalized subtitle rendition, unified across the hls.js list and the native
@@ -454,6 +501,8 @@ export interface SubtitlePref {
   name: string;
   lang: string;
   cc?: boolean;
+  // The pick was an AI translation of the subtitle named above into this language.
+  translateTo?: string;
 }
 
 export interface DashSubtitleSegment {
@@ -467,6 +516,8 @@ export interface DashSubtitleSource {
   kind: 'webvtt' | 'native';
   url?: string;
   segments?: DashSubtitleSegment[];
+  // A dynamic MPD lists these segments itself, so only a re-read MPD has new ones.
+  needsManifestRefresh?: true;
 }
 
 /** A subtitle rendition declared by an HLS master or DASH MPD. */
@@ -508,6 +559,8 @@ export interface VodItem {
   containerExtension: string;
   addedAt?: number;
   year?: number;
+  genre?: string;
+  backdrop?: string;
 }
 
 // A sidecar subtitle file (SRT or WebVTT) delivered alongside an Xtream VOD
@@ -529,6 +582,7 @@ export interface VodInfo {
   releaseDate: string;
   durationSecs: number;
   poster: string;
+  backdrop: string;
   subtitles: SidecarSubtitle[];
   imdbId: string;
   tmdbId: string;
@@ -549,6 +603,8 @@ export interface SeriesItem {
   categoryId: string;
   addedAt?: number;
   year?: number;
+  genre?: string;
+  backdrop?: string;
 }
 
 export interface Episode {
@@ -564,6 +620,7 @@ export interface Episode {
 }
 
 export interface SeriesInfo {
+  backdrop: string;
   plot: string;
   cast: string;
   director: string;
@@ -580,6 +637,18 @@ export interface SeriesInfo {
 }
 
 export type WatchlistKind = 'vod' | 'series';
+
+/** A title the viewer finished or put away: a movie or episode is watched, a movie or series hidden. */
+export type CatalogMarkKind = 'vod' | 'series' | 'episode';
+
+export interface CatalogMark {
+  accountId: string;
+  kind: CatalogMarkKind;
+  itemId: string;
+  watched?: boolean;
+  hidden?: boolean;
+  updatedAt: number;
+}
 
 export interface WatchlistEntry {
   accountId: string;
@@ -611,14 +680,19 @@ export interface ResumeEntry {
   updatedAt: number;  // epoch ms, for recency ordering
   episodeQueue?: VodQueueItem[];
   watchlistOwner?: WatchlistOwner;
+  /** An episode's own season and number; absent on legacy entries. */
+  season?: number;
+  episode?: number;
+  /** An episode's series ids, for the online subtitle search. */
+  imdbId?: string;
+  tmdbId?: string;
   /** Catalog category at save time, so parental rules apply from the Continue rail. */
   categoryId?: string;
-  /** An episode not started yet, queued because the one before it finished. */
-  nextUp?: boolean;
 }
 
 // Structured metadata for online subtitle search (passed from Xtream catalog to player).
 export interface SearchMeta {
+  // An episode carries its series' ids.
   imdbId?: string;
   tmdbId?: string;
   year?: number;
@@ -634,13 +708,22 @@ export interface CatchupProgressEntry {
   progStart: number;   // programme start epoch ms
   progEnd: number;     // programme end epoch ms
   epgSourceUrl?: string;
-  title?: string;      // display snapshot for Recently Watched; absent on legacy entries
+  title?: string;      // display snapshot for Recently Watched
   description?: string;
   icon?: string;
+  catchupId?: string;  // XMLTV catchup-id, for `{catchup-id}` catch-up URLs
   position: number;    // playback position seconds
   duration: number;    // media duration seconds (0 = unknown)
   updatedAt: number;   // epoch ms of last checkpoint
   completed: boolean;  // true once the programme has been watched to the end
+}
+
+/** Resume point for a playlist channel that plays a single movie file. */
+export interface ChannelResumeEntry {
+  channelKey: string;
+  position: number;    // seconds into the file
+  duration: number;    // seconds
+  updatedAt: number;   // epoch ms
 }
 
 export interface RecentlyWatchedLiveEntry {
@@ -660,12 +743,17 @@ export interface VodQueueItem {
   parentalItemId?: string;
   subtitles: SidecarSubtitle[];
   searchMeta?: SearchMeta;
+  /** An episode's own title, shown apart from its series name. */
+  episodeTitle?: string;
   watchlistOwner?: WatchlistOwner;
 }
 
 export interface WatchlistOwner {
   kind: 'series';
   itemId: string;
+  /** The series' own name and poster, so Continue Watching shows the series; absent on legacy entries. */
+  name?: string;
+  poster?: string;
 }
 
 // A VOD playback request handed to the player's VOD mode. The player derives no
@@ -673,7 +761,11 @@ export interface WatchlistOwner {
 export interface VodPlayback extends VodQueueItem {
   resumeSecs: number;
   episodeQueue?: VodQueueItem[];
+  /** Episodes before this one, oldest first, for the previous-episode control. */
+  previousEpisodes?: VodQueueItem[];
   /** Transient movie queue created only when playback starts from Watchlist. */
   watchlistQueue?: VodQueueItem[];
+  /** The episode is where its series stands (auto-advanced or resumed), so it keeps a point from 0s. */
+  holdsSeriesPlace?: boolean;
   onBack: () => void;
 }

@@ -1,13 +1,16 @@
 import { CONFIG } from '../config';
-import { DEFAULT_THEME, DEFAULT_OVERLAY, DEFAULT_TEXT_SIZE, isValidTextSize, type OverlayStyle, type TextSize } from '../config/themes';
-import type { AudioPref, CatchupProgressEntry, Channel, ChannelCustomization, ChannelCycleMode, ManualEpgSource, ParentalControlConfig, ParentalPinThrottle, PlaylistEntry, RecentlyWatchedLiveEntry, Reminder, ResumeEntry, ResumeKind, SubtitlePref, TzMode, WatchlistEntry, WatchlistKind, XtreamLiveCategorySnapshot } from '../types';
+import { DEFAULT_THEME, DEFAULT_OVERLAY, DEFAULT_TEXT_SIZE, isValidTextSize, isValidTheme, type OverlayStyle, type TextSize } from '../config/themes';
+import { MAX_CUSTOM_THEMES, sanitizeCustomThemes, type CustomTheme } from '../config/custom-theme';
+import type { AudioPref, CatalogMark, CatalogMarkKind, CatchupProgressEntry, ChannelResumeEntry, ChannelCustomization, ChannelCycleMode, GuideLayout, HeaderPlayback, LastChannel, ManualEpgSource, ParentalControlConfig, ParentalPinThrottle, PlaylistEntry, RecentlyWatchedLiveEntry, Reminder, ResumeEntry, ResumeKind, SubtitlePref, TzMode, WatchlistEntry, WatchlistKind, XtreamLiveCategorySnapshot } from '../types';
 import type { OnlineSubtitleConfig, PickedOnlineSub } from './subtitle-search/types';
-import { channelKey, legacyChannelKey } from '../utils/channel';
-import { genPlaylistId } from '../utils/playlist';
+import type { LlmConfig } from './llm/types';
+import { normalizeLlmConfig } from './llm/config';
 import { isCatalogSort, isCatalogSortDirection, type CatalogSortPreference } from '../utils/catalog-sort';
 import { normalizeXtreamBaseUrl } from '../utils/xtream-url';
 import { createLogger } from '../utils/logger';
 import { isLocalePreference, type LocalePreference } from '../i18n';
+import { isAspectRatio, type AspectRatio } from './aspect-ratio';
+import { isVideoQuality, parseOverride, serializeOverride, type QualityOverride, type VideoQuality } from '../utils/video-quality';
 import {
   DEFAULT_ANIMATION_MODE,
   isAnimationMode,
@@ -16,7 +19,6 @@ import {
 import {
   clearCachedPlaylist,
   clearCachedStreamMimes,
-  migrateLegacyStreamMimeCache,
 } from './idb-cache';
 import { openPersistenceDb } from './idb-database';
 import {
@@ -24,8 +26,7 @@ import {
   clearAllUserData,
   flushUserDataWrites,
   loadAllUserRecords,
-  loadMigrationMarkers,
-  migrateUserRecordSets,
+  restoreFallbackRecords,
   replaceAllUserData,
   type UserDataRecord,
 } from './idb-user-data';
@@ -53,10 +54,14 @@ interface UserDataState {
   audioPrefs: Record<string, AudioPref>;
   subtitlePrefs: Record<string, SubtitlePref>;
   subtitleOffsets: Record<string, number>;
+  aspectRatios: Record<string, AspectRatio>;
+  qualityPicks: Record<string, string>;
   resume: Record<string, ResumeEntry>;
   watchlist: Record<string, WatchlistEntry>;
+  marks: Record<string, CatalogMark>;
   onlineSubPicks: Record<string, PickedOnlineSub>;
   catchupProgress: Record<string, StoredCatchup>;
+  channelResume: Record<string, ChannelResumeEntry>;
   recentlyWatchedLive: RecentlyWatchedLiveEntry[];
   parentalControl: ParentalControlConfig | null;
   liveCategorySnapshots: Record<string, XtreamLiveCategorySnapshot>;
@@ -199,21 +204,6 @@ function trimResume(
   return removed;
 }
 
-// Other episodes of the same series as `entry` (its older Continue entries).
-function seriesSiblings(
-  all: Record<string, ResumeEntry>,
-  entry: ResumeEntry,
-  keepKey: string,
-): ResumeEntry[] {
-  const owner = entry.kind === 'episode' ? entry.watchlistOwner?.itemId : undefined;
-  if (!owner) return [];
-  return Object.keys(all)
-    .filter(key => key !== keepKey)
-    .map(key => all[key])
-    .filter(other => other.accountId === entry.accountId && other.kind === 'episode'
-      && other.watchlistOwner?.itemId === owner);
-}
-
 // Without IndexedDB the localStorage map is the store, so an over-cap one
 // (saved before the cap existed) is trimmed and rewritten the first time it is read.
 function fallbackResume(): Record<string, ResumeEntry> {
@@ -222,12 +212,35 @@ function fallbackResume(): Record<string, ResumeEntry> {
   return all;
 }
 
+function markKey(entry: Pick<CatalogMark, 'accountId' | 'kind' | 'itemId'>): string {
+  return `mark:${entry.accountId}|${entry.kind}|${entry.itemId}`;
+}
+
 function watchlistKey(entry: Pick<WatchlistEntry, 'accountId' | 'kind' | 'itemId'>): string {
   return `watch:${entry.accountId}|${entry.kind}|${entry.itemId}`;
 }
 
 function catchupKey(entry: Pick<CatchupProgressEntry, 'channelKey' | 'progStart'>): string {
   return `catchup:${entry.channelKey}|${entry.progStart}`;
+}
+
+function channelResumeKey(chKey: string): string {
+  return `channel-resume:${chKey}`;
+}
+
+// Drops the oldest entries over the cap; `keepKey`, the entry just written,
+// is never the one evicted.
+function trimChannelResume(all: Record<string, ChannelResumeEntry>, keepKey?: string): string[] {
+  const keys = Object.keys(all);
+  if (keys.length <= CONFIG.PLAYER.MOVIE_FILE_RESUME_MAX_ITEMS) return [];
+  keys.sort((a, b) => {
+    if (a === keepKey) return -1;
+    if (b === keepKey) return 1;
+    return all[b].updatedAt - all[a].updatedAt || (a < b ? -1 : a > b ? 1 : 0);
+  });
+  const removed = keys.slice(CONFIG.PLAYER.MOVIE_FILE_RESUME_MAX_ITEMS);
+  for (const key of removed) delete all[key];
+  return removed;
 }
 
 function pickedSubKey(accountId: string, kind: ResumeKind, itemId: string): string {
@@ -266,6 +279,10 @@ function allUserRecords(data: UserDataState): Parameters<typeof replaceAllUserDa
         .map(key => record(`subtitle:${key}`, data.subtitlePrefs[key])),
       ...Object.keys(data.subtitleOffsets)
         .map(key => record(`offset:${key}`, data.subtitleOffsets[key])),
+      ...Object.keys(data.aspectRatios)
+        .map(key => record(`aspect:${key}`, data.aspectRatios[key])),
+      ...Object.keys(data.qualityPicks)
+        .map(key => record(`quality:${key}`, data.qualityPicks[key])),
       ...Object.keys(data.liveCategorySnapshots).map(key =>
         record(LIVE_CATEGORY_KEY_PREFIX + key, data.liveCategorySnapshots[key])),
     ],
@@ -288,6 +305,12 @@ function allUserRecords(data: UserDataState): Parameters<typeof replaceAllUserDa
           expiresAt: entry.expiresAt,
         });
       }),
+      ...Object.keys(data.marks).map(key =>
+        record(markKey(data.marks[key]), data.marks[key], { updatedAt: data.marks[key].updatedAt })),
+      ...Object.keys(data.channelResume).map(key =>
+        record(channelResumeKey(key), data.channelResume[key], {
+          updatedAt: data.channelResume[key].updatedAt,
+        })),
     ],
     'recently-watched': data.recentlyWatchedLive.map(entry =>
       record(`live:${entry.channelKey}`, entry, { updatedAt: entry.updatedAt })),
@@ -312,52 +335,70 @@ function syncUserRecords(
   );
 }
 
-// TODO: Remove this localStorage migration path once all supported installs use IndexedDB v4.
-function legacyRecords(key: string, value: unknown): {
+function parseLastChannel(stored: unknown): LastChannel | null {
+  if (!stored || typeof stored !== 'object') return null;
+  const value = stored as Record<string, unknown>;
+  if (typeof value.index !== 'number' || !Number.isFinite(value.index)) return null;
+  const last: LastChannel = { index: value.index };
+  for (const field of ['key', 'stream', 'exact'] as const) {
+    const text = value[field];
+    if (typeof text === 'string' && text) last[field] = text;
+  }
+  return last;
+}
+
+// The records a fallback localStorage key holds.
+function fallbackRecords(key: string, value: unknown): {
   store: Parameters<typeof applyUserChanges>[0];
   records: UserDataRecord[];
-  replacePrefix: string | null;
 } {
   switch (key) {
     case 'favorites':
       return {
         store: 'favorites',
         records: (value as string[]).map(item => record(`favorite:${item}`, item)),
-        replacePrefix: null,
       };
     case 'reminders':
       return {
         store: 'reminders',
         records: (value as Reminder[]).map(item =>
           record(reminderKey(item), item, { updatedAt: item.startMs })),
-        replacePrefix: null,
       };
     case 'channel_custom':
       return {
         store: 'channel-state',
         records: value ? customizationRecords(value as ChannelCustomization) : [],
-        replacePrefix: 'custom:',
       };
     case 'audio_prefs':
       return {
         store: 'channel-state',
         records: Object.keys(value as Record<string, AudioPref>)
           .map(item => record(`audio:${item}`, (value as Record<string, AudioPref>)[item])),
-        replacePrefix: 'audio:',
       };
     case 'subtitle_prefs':
       return {
         store: 'channel-state',
         records: Object.keys(value as Record<string, SubtitlePref>)
           .map(item => record(`subtitle:${item}`, (value as Record<string, SubtitlePref>)[item])),
-        replacePrefix: 'subtitle:',
       };
     case 'subtitle_offsets':
       return {
         store: 'channel-state',
         records: Object.keys(value as Record<string, number>)
           .map(item => record(`offset:${item}`, (value as Record<string, number>)[item])),
-        replacePrefix: 'offset:',
+      };
+    case 'aspect_ratios':
+      return {
+        store: 'channel-state',
+        records: Object.keys(value as Record<string, AspectRatio>)
+          .map(item => record(`aspect:${item}`, (value as Record<string, AspectRatio>)[item])),
+      };
+    case 'quality_picks':
+      return {
+        store: 'channel-state',
+        records: Object.keys(value as Record<string, string>)
+          .filter(item => parseOverride((value as Record<string, string>)[item]))
+          .map(item => record(`quality:${item}`, (value as Record<string, string>)[item])),
       };
     case 'resume':
       return {
@@ -366,7 +407,6 @@ function legacyRecords(key: string, value: unknown): {
           const entry = (value as Record<string, ResumeEntry>)[item];
           return record(resumeKey(entry), entry, { updatedAt: entry.updatedAt });
         }),
-        replacePrefix: 'resume:',
       };
     case 'watchlist':
       return {
@@ -378,14 +418,12 @@ function legacyRecords(key: string, value: unknown): {
             updatedAt: entry.addedAt,
           });
         }),
-        replacePrefix: null,
       };
     case 'online_sub_picks': {
       const entries = value as Record<string, PickedOnlineSub>;
       return {
         store: 'online-sub-picks',
         records: Object.keys(entries).map(item => record(`pick:${item}`, entries[item])),
-        replacePrefix: null,
       };
     }
     case 'catchup_progress': {
@@ -399,7 +437,22 @@ function legacyRecords(key: string, value: unknown): {
             expiresAt: entry.expiresAt,
           });
         }),
-        replacePrefix: 'catchup:',
+      };
+    }
+    case 'catalog_marks': {
+      const marks = value as Record<string, CatalogMark>;
+      return {
+        store: 'playback-progress',
+        records: Object.keys(marks).map(item =>
+          record(markKey(marks[item]), marks[item], { updatedAt: marks[item].updatedAt })),
+      };
+    }
+    case 'channel_resume': {
+      const entries = value as Record<string, ChannelResumeEntry>;
+      return {
+        store: 'playback-progress',
+        records: Object.keys(entries).map(item =>
+          record(channelResumeKey(item), entries[item], { updatedAt: entries[item].updatedAt })),
       };
     }
     case 'recently_watched_live':
@@ -407,10 +460,9 @@ function legacyRecords(key: string, value: unknown): {
         store: 'recently-watched',
         records: (value as RecentlyWatchedLiveEntry[]).map(item =>
           record(`live:${item.channelKey}`, item, { updatedAt: item.updatedAt })),
-        replacePrefix: null,
       };
     default:
-      throw new Error(`Unsupported legacy user-data key: ${key}`);
+      throw new Error(`Unsupported fallback user-data key: ${key}`);
   }
 }
 
@@ -421,7 +473,7 @@ async function loadUserDataState(): Promise<UserDataState> {
   const channelState = records['channel-state'];
   const watchlist = records.watchlist as UserDataRecord<WatchlistEntry>[];
   const progress = records['playback-progress'] as
-    UserDataRecord<ResumeEntry | StoredCatchup>[];
+    UserDataRecord<ResumeEntry | StoredCatchup | ChannelResumeEntry>[];
   const recentlyWatched = records['recently-watched'] as
     UserDataRecord<RecentlyWatchedLiveEntry>[];
   const onlineSubPicks = records['online-sub-picks'] as
@@ -436,10 +488,14 @@ async function loadUserDataState(): Promise<UserDataState> {
     audioPrefs: {},
     subtitlePrefs: {},
     subtitleOffsets: {},
+    aspectRatios: {},
+    qualityPicks: {},
     resume: {},
     watchlist: {},
+    marks: {},
     onlineSubPicks: {},
     catchupProgress: {},
+    channelResume: {},
     recentlyWatchedLive: recentlyWatched.map(item => item.value),
     parentalControl: parentalControl.find(item => item.key === 'config')?.value ?? null,
     liveCategorySnapshots: {},
@@ -464,6 +520,10 @@ async function loadUserDataState(): Promise<UserDataState> {
         item.value as XtreamLiveCategorySnapshot;
     } else if (item.key.startsWith('offset:')) {
       data.subtitleOffsets[item.key.slice(7)] = item.value as number;
+    } else if (item.key.startsWith('aspect:')) {
+      if (isAspectRatio(item.value)) data.aspectRatios[item.key.slice(7)] = item.value;
+    } else if (item.key.startsWith('quality:')) {
+      if (parseOverride(item.value)) data.qualityPicks[item.key.slice(8)] = item.value as string;
     } else if (item.key.startsWith('custom:channel:') && data.channelCustomization) {
       data.channelCustomization.overrides[item.key.slice(15)] =
         item.value as ChannelCustomization['overrides'][string];
@@ -483,6 +543,11 @@ async function loadUserDataState(): Promise<UserDataState> {
     } else if (item.key.startsWith('catchup:')) {
       const entry = item.value as StoredCatchup;
       data.catchupProgress[`${entry.channelKey}|${entry.progStart}`] = entry;
+    } else if (item.key.startsWith('mark:')) {
+      data.marks[item.key.slice(5)] = item.value as CatalogMark;
+    } else if (item.key.startsWith('channel-resume:')) {
+      const entry = item.value as ChannelResumeEntry;
+      data.channelResume[entry.channelKey] = entry;
     }
   }
   for (const item of onlineSubPicks) {
@@ -493,36 +558,30 @@ async function loadUserDataState(): Promise<UserDataState> {
 
 async function initUserData(): Promise<void> {
   if (!await openPersistenceDb()) throw new Error('IndexedDB unavailable');
-  // TODO: Remove this legacy migration block once all supported installs use IndexedDB v4.
-  const migrations: [string, unknown][] = [
+  // Keys user data falls back to while IndexedDB is unavailable.
+  const fallbackKeys: [string, unknown][] = [
     ['favorites', []],
     ['reminders', []],
     ['channel_custom', null],
     ['audio_prefs', {}],
     ['subtitle_prefs', {}],
     ['subtitle_offsets', {}],
+    ['aspect_ratios', {}],
+    ['quality_picks', {}],
     ['resume', {}],
     ['watchlist', {}],
     ['online_sub_picks', {}],
     ['catchup_progress', {}],
     ['recently_watched_live', []],
+    ['catalog_marks', {}],
+    ['channel_resume', {}],
   ];
   const pending = [];
-  const migratedKeys = await loadMigrationMarkers();
-  for (let index = 0; index < migrations.length; index++) {
-    const [key, defaultValue] = migrations[index];
-    const legacyExists = localStorage.getItem(PREFIX + key) !== null;
-    const migrated = migratedKeys.has(key);
-    if (migrated && !legacyExists) continue;
-    const destination = legacyRecords(key, get<unknown>(key, defaultValue));
-    pending.push({
-      legacyKey: key,
-      storeName: destination.store,
-      records: destination.records,
-      replacePrefix: destination.replacePrefix,
-      // A post-migration fallback has no complete baseline, so it may add/update but not delete.
-      replaceExisting: !migrated,
-    });
+  for (let index = 0; index < fallbackKeys.length; index++) {
+    const [key, defaultValue] = fallbackKeys[index];
+    if (localStorage.getItem(PREFIX + key) === null) continue;
+    const destination = fallbackRecords(key, get<unknown>(key, defaultValue));
+    pending.push({ key, storeName: destination.store, records: destination.records });
   }
   // A config saved while IndexedDB was unavailable is newer than the stored one.
   const fallbackParental = localStorage.getItem(PREFIX + 'parental_control') !== null
@@ -530,19 +589,21 @@ async function initUserData(): Promise<void> {
     : null;
   if (fallbackParental) {
     pending.push({
-      legacyKey: 'parental_control',
+      key: 'parental_control',
       storeName: 'parental-control' as const,
       records: [record('config', fallbackParental)],
-      replacePrefix: null,
-      replaceExisting: false,
     });
   }
-  await migrateUserRecordSets(pending);
+  await restoreFallbackRecords(pending);
   const loadedUserData = await loadUserDataState();
-  for (const [key] of migrations) remove(key);
+  for (const [key] of fallbackKeys) remove(key);
   remove('parental_control');
   const trimmed = trimResume(loadedUserData.resume);
   if (trimmed.length) persistUserChanges('playback-progress', [], trimmed.map(resumeKey));
+  const trimmedChannels = trimChannelResume(loadedUserData.channelResume);
+  if (trimmedChannels.length) {
+    persistUserChanges('playback-progress', [], trimmedChannels.map(channelResumeKey));
+  }
   userData = loadedUserData;
 }
 
@@ -649,11 +710,13 @@ export const StorageService = {
         });
     }
     await userDataInitPromise;
-    await migrateLegacyStreamMimeCache();
   },
 
+  // Keeps the aspect flag: the TV keeps the ratio the app set through a reset.
   clearAll(): void {
+    const aspectDirty = this.getAspectDirty();
     localStorage.clear();
+    if (aspectDirty) this.setAspectDirty(true);
   },
 
   async clearUserData(): Promise<void> {
@@ -683,15 +746,7 @@ export const StorageService = {
   },
 
   getPlaylists(): PlaylistEntry[] {
-    const list = get<PlaylistEntry[]>('playlists', []);
-    // A legacy entry predates the stable id; backfill one and persist so it
-    // sticks (a fresh random id on every read would defeat the purpose).
-    let changed = false;
-    for (const pl of list) {
-      if (!pl.id) { pl.id = genPlaylistId(); changed = true; }
-    }
-    if (changed) set('playlists', list);
-    return list;
+    return get<PlaylistEntry[]>('playlists', []);
   },
   setPlaylists(playlists: PlaylistEntry[]): boolean {
     const previous = get<PlaylistEntry[]>('playlists', []);
@@ -856,20 +911,10 @@ export const StorageService = {
 
   getManualEpgSources(): ManualEpgSource[] {
     const stored = get<unknown>('manual_epg_sources', null);
-    if (Array.isArray(stored)) return sanitizeManualEpgSources(stored);
-    // TODO(post-1.16.0): Remove this migration and all `epg_url` access.
-    const legacy = get<string>('epg_url', '').trim();
-    if (!legacy) return [];
-    const migrated = [{ url: legacy, playlistIds: [] }];
-    if (set('manual_epg_sources', migrated)) remove('epg_url');
-    return migrated;
+    return Array.isArray(stored) ? sanitizeManualEpgSources(stored) : [];
   },
   setManualEpgSources(sources: ManualEpgSource[]): boolean {
-    const sanitized = sanitizeManualEpgSources(sources);
-    if (!set('manual_epg_sources', sanitized)) return false;
-    // TODO(post-1.16.0): Remove with the legacy `epg_url` migration.
-    remove('epg_url');
-    return true;
+    return set('manual_epg_sources', sanitizeManualEpgSources(sources));
   },
 
   getEpgOffsets(): Record<string, number> {
@@ -915,21 +960,11 @@ export const StorageService = {
     syncUserRecords('reminders', previous, next);
   },
 
-  getLastChannel(): number {
-    return get<number>('last_channel', 0);
+  getLastChannel(): LastChannel | null {
+    return parseLastChannel(get<unknown>('last_channel', null));
   },
-  setLastChannel(index: number): void {
-    set('last_channel', index);
-  },
-
-  // Companion to last_channel: the channelKey survives a reorder or a provider
-  // reshuffle, where the index does not. The index stays as the fallback for an
-  // install that predates this key.
-  getLastChannelKey(): string {
-    return get<string>('last_channel_key', '');
-  },
-  setLastChannelKey(key: string): void {
-    set('last_channel_key', key);
+  setLastChannel(last: LastChannel): void {
+    set('last_channel', last);
   },
   getChannelCustomization(): ChannelCustomization | null {
     const data = userData
@@ -1054,27 +1089,23 @@ export const StorageService = {
     return idx < 0; // true = added
   },
 
-  // Favorites have used both `id || name` and the query-stripped channelKey.
-  // Re-key every match so migration never silently discards a saved favorite.
-  // TODO(cleanup, post-1.9.0): after a couple of releases, remove this method,
-  // its PlaylistService call sites, and its tests; the flags can remain inert.
-  migrateFavoriteKeys(channels: Channel[]): void {
-    if (get<boolean>('fav_stream_keyed', false)) return;
-    if (!channels.length) return;
-    const urlKeyed = get<boolean>('fav_url_keyed', false);
-    const migrated: string[] = [];
-    for (const oldKey of new Set(this.getFavorites())) {
-      if (channels.some(ch => channelKey(ch) === oldKey)) {
-        migrated.push(oldKey);
-        continue;
-      }
-      const matches = channels.filter(ch =>
-        urlKeyed ? legacyChannelKey(ch) === oldKey : (ch.id || ch.name) === oldKey);
-      migrated.push(...matches.map(channelKey));
-    }
-    if (!this.setFavorites([...new Set(migrated)])) return;
-    if (!set('fav_url_keyed', true)) return;
-    set('fav_stream_keyed', true);
+  // The user agent whose Luna answered it has no window lookup.
+  getLunaWindowUnsupported(): string | null {
+    const value = get<unknown>('luna_window_unsupported', null);
+    return typeof value === 'string' ? value : null;
+  },
+  setLunaWindowUnsupported(userAgent: string): void {
+    set('luna_window_unsupported', userAgent);
+  },
+
+  getHeaderPlayback(): HeaderPlayback {
+    const mode = get<unknown>('header_playback', 'luna');
+    return mode === 'off' || mode === 'proxy' ? mode : 'luna';
+  },
+  setHeaderPlayback(mode: HeaderPlayback): void {
+    // A new setting gives Media service's window lookup another try.
+    if (mode !== this.getHeaderPlayback()) remove('luna_window_unsupported');
+    set('header_playback', mode);
   },
 
   getAutoPlay(): boolean {
@@ -1089,6 +1120,13 @@ export const StorageService = {
   },
   setLivePreview(val: boolean): void {
     set('live_preview', val);
+  },
+
+  getGuideLayout(): GuideLayout {
+    return get<unknown>('guide_layout', 'schedule') === 'timeline' ? 'timeline' : 'schedule';
+  },
+  setGuideLayout(val: GuideLayout): void {
+    set('guide_layout', val);
   },
 
   getAnimationMode(): AnimationMode {
@@ -1128,6 +1166,25 @@ export const StorageService = {
     set('theme', id);
   },
 
+  // User-made themes (at most MAX_CUSTOM_THEMES), each with its compiled
+  // variables so boot applies it without recompiling. Read back sanitized:
+  // the first-paint script injects these values into a stylesheet.
+  getCustomThemes(): CustomTheme[] {
+    return sanitizeCustomThemes(get<unknown>('custom_themes', []), isValidTheme);
+  },
+  // The applied custom theme's rule, for the first-paint script in index.html.
+  getThemeCss(): string {
+    return get<string>('theme_css', '');
+  },
+  setThemeCss(css: string): void {
+    set('theme_css', css);
+  },
+
+  /** False when storage refused the write (quota). */
+  setCustomThemes(themes: CustomTheme[]): boolean {
+    return set('custom_themes', themes.slice(0, MAX_CUSTOM_THEMES));
+  },
+
   // App-wide text size (see src/config/themes.ts). Default = default (100%).
   getTextSize(): TextSize {
     const size = get<unknown>('text_size', DEFAULT_TEXT_SIZE);
@@ -1146,10 +1203,10 @@ export const StorageService = {
   },
 
   // Preferred audio track per channel (keyed by channelKey). Absent = follow the stream's default.
-  getAudioPref(channelId: string, legacyChannelId = ''): AudioPref | null {
+  getAudioPref(channelId: string): AudioPref | null {
     if (!channelId) return null;
     const all = userData ? userData.audioPrefs : get<Record<string, AudioPref>>('audio_prefs', {});
-    const pref = all[channelId] ?? all[legacyChannelId] ?? null;
+    const pref = all[channelId] ?? null;
     return pref ? cloneValue(pref) : null;
   },
   setAudioPref(channelId: string, pref: AudioPref): void {
@@ -1166,12 +1223,12 @@ export const StorageService = {
 
   // Preferred subtitle per channel (keyed by channelKey). Absent = follow the
   // stream's default (forced subtitle, else off); a stored `off` keeps them off.
-  getSubtitlePref(channelId: string, legacyChannelId = ''): SubtitlePref | null {
+  getSubtitlePref(channelId: string): SubtitlePref | null {
     if (!channelId) return null;
     const all = userData
       ? userData.subtitlePrefs
       : get<Record<string, SubtitlePref>>('subtitle_prefs', {});
-    const pref = all[channelId] ?? all[legacyChannelId] ?? null;
+    const pref = all[channelId] ?? null;
     return pref ? cloneValue(pref) : null;
   },
   setSubtitlePref(channelId: string, pref: SubtitlePref): void {
@@ -1188,12 +1245,12 @@ export const StorageService = {
 
   // Per-stream subtitle timing offset in seconds (keyed by channelPrefKey, same as the
   // subtitle pref). Absent or 0 = no shift.
-  getSubtitleOffset(channelId: string, legacyChannelId = ''): number {
+  getSubtitleOffset(channelId: string): number {
     if (!channelId) return 0;
     const all = userData
       ? userData.subtitleOffsets
       : get<Record<string, number>>('subtitle_offsets', {});
-    return all[channelId] ?? all[legacyChannelId] ?? 0;
+    return all[channelId] ?? 0;
   },
   setSubtitleOffset(channelId: string, seconds: number): void {
     if (!channelId) return;
@@ -1210,6 +1267,77 @@ export const StorageService = {
     const all = get<Record<string, number>>('subtitle_offsets', {});
     if (seconds) all[channelId] = seconds; else delete all[channelId];
     set('subtitle_offsets', all);
+  },
+
+  // Per-stream picture aspect ratio (keyed by channelPrefKey, same as the
+  // subtitle pref). Absent = auto.
+  getAspectRatio(channelId: string): AspectRatio {
+    if (!channelId) return 'auto';
+    const all = userData
+      ? userData.aspectRatios
+      : get<Record<string, AspectRatio>>('aspect_ratios', {});
+    const mode = all[channelId];
+    return isAspectRatio(mode) ? mode : 'auto';
+  },
+  setAspectRatio(channelId: string, mode: AspectRatio): void {
+    if (!channelId) return;
+    if (userData) {
+      if (mode !== 'auto') {
+        userData.aspectRatios[channelId] = mode;
+        persistUserChanges('channel-state', [record(`aspect:${channelId}`, mode)]);
+      } else {
+        delete userData.aspectRatios[channelId];
+        persistUserChanges('channel-state', [], [`aspect:${channelId}`]);
+      }
+      return;
+    }
+    const all = get<Record<string, AspectRatio>>('aspect_ratios', {});
+    if (mode !== 'auto') all[channelId] = mode; else delete all[channelId];
+    set('aspect_ratios', all);
+  },
+
+  getVideoQuality(): VideoQuality {
+    const quality = get<unknown>('video_quality', 'auto');
+    return isVideoQuality(quality) ? quality : 'auto';
+  },
+  setVideoQuality(quality: VideoQuality): void {
+    set('video_quality', quality);
+  },
+
+  // A stream's own Video quality pick (keyed like the aspect ratio). Absent
+  // follows the setting.
+  getQualityOverride(channelId: string): QualityOverride | null {
+    if (!channelId) return null;
+    const all = userData
+      ? userData.qualityPicks
+      : get<Record<string, string>>('quality_picks', {});
+    return parseOverride(all[channelId]);
+  },
+  setQualityOverride(channelId: string, override: QualityOverride | null): void {
+    if (!channelId) return;
+    const value = override ? serializeOverride(override) : '';
+    if (userData) {
+      if (value) {
+        userData.qualityPicks[channelId] = value;
+        persistUserChanges('channel-state', [record(`quality:${channelId}`, value)]);
+      } else {
+        delete userData.qualityPicks[channelId];
+        persistUserChanges('channel-state', [], [`quality:${channelId}`]);
+      }
+      return;
+    }
+    const all = get<Record<string, string>>('quality_picks', {});
+    if (value) all[channelId] = value; else delete all[channelId];
+    set('quality_picks', all);
+  },
+
+  // The app left a non-original TV aspect ratio that it has not restored.
+  getAspectDirty(): boolean {
+    return get<boolean>('aspect_dirty', false) === true;
+  },
+  setAspectDirty(dirty: boolean): void {
+    if (dirty) set('aspect_dirty', true);
+    else remove('aspect_dirty');
   },
 
   // 'device' = the device's timezone (default), 'feed' = the EPG feed's timezone.
@@ -1235,30 +1363,36 @@ export const StorageService = {
     const entry = all[`${accountId}|${kind}|${itemId}`] ?? null;
     return entry ? cloneValue(entry) : null;
   },
-  setResume(entry: ResumeEntry): void {
+  // `keepStart` keeps a point below RESUME_MIN_SECS at 0 instead of dropping
+  // it: an episode that auto-advance started is where its series stands.
+  setResume(entry: ResumeEntry, opts: { keepStart?: boolean } = {}): void {
     const key = `${entry.accountId}|${entry.kind}|${entry.itemId}`;
-    const all = userData ? userData.resume : fallbackResume();
-    const finished = !entry.nextUp && entry.duration > 0
-      && entry.position >= entry.duration - CONFIG.XTREAM.RESUME_FINISH_PAD;
-    const tooShort = !entry.nextUp && entry.position < CONFIG.XTREAM.RESUME_MIN_SECS;
-    // A queued next episode stays in Continue until real progress replaces it.
-    if (tooShort && !finished && all[key]?.nextUp) return;
-    if (finished || tooShort) {
-      delete all[key];
-      if (userData) persistUserChanges('playback-progress', [], [resumeKey(entry)]);
-      else set('resume', all);
+    const finished = entry.duration > 0 && entry.position >= entry.duration - CONFIG.XTREAM.RESUME_FINISH_PAD;
+    if (!finished && opts.keepStart && entry.position < CONFIG.XTREAM.RESUME_MIN_SECS) {
+      entry = { ...entry, position: 0 };
+    }
+    const tooEarly = !opts.keepStart && entry.position < CONFIG.XTREAM.RESUME_MIN_SECS;
+    // A duration within the pad of zero (a growing EVENT playlist) can't tell an end.
+    if (finished && entry.duration > 2 * CONFIG.XTREAM.RESUME_FINISH_PAD) StorageService.setCatalogMark(entry.accountId, entry.kind, entry.itemId, { watched: true });
+    if (userData) {
+      if (finished || tooEarly) {
+        delete userData.resume[key];
+        persistUserChanges('playback-progress', [], [resumeKey(entry)]);
+      } else {
+        userData.resume[key] = cloneValue(entry);
+        const evicted = trimResume(userData.resume, entry, key);
+        persistUserChanges('playback-progress', [
+          record(resumeKey(entry), entry, { updatedAt: entry.updatedAt }),
+        ], evicted.map(resumeKey));
+      }
       return;
     }
-    // One Continue entry per series: the newest episode replaces the older ones.
-    const siblings = seriesSiblings(all, entry, key);
-    for (const sibling of siblings) delete all[`${sibling.accountId}|${sibling.kind}|${sibling.itemId}`];
-    all[key] = cloneValue(entry);
-    const evicted = trimResume(all, entry, key).concat(siblings);
-    if (userData) {
-      persistUserChanges('playback-progress', [
-        record(resumeKey(entry), entry, { updatedAt: entry.updatedAt }),
-      ], evicted.map(resumeKey));
-      return;
+    const all = fallbackResume();
+    if (finished || tooEarly) {
+      delete all[key];
+    } else {
+      all[key] = cloneValue(entry);
+      trimResume(all, entry, key);
     }
     set('resume', all);
   },
@@ -1392,6 +1526,85 @@ export const StorageService = {
     return set('online_subtitles', cfg);
   },
 
+  getLlmConfig(): LlmConfig {
+    return normalizeLlmConfig(get<unknown>('llm', null));
+  },
+  setLlmConfig(cfg: LlmConfig): boolean {
+    return set('llm', cfg);
+  },
+  getLlmUsage(): unknown {
+    return get<unknown>('llm_usage', null);
+  },
+  setLlmUsage(usage: unknown): boolean {
+    return set('llm_usage', usage);
+  },
+
+  getCatalogMark(accountId: string, kind: CatalogMarkKind, itemId: string): CatalogMark | null {
+    const all = userData ? userData.marks : get<Record<string, CatalogMark>>('catalog_marks', {});
+    const mark = all[`${accountId}|${kind}|${itemId}`];
+    return mark ? cloneValue(mark) : null;
+  },
+  isWatched(accountId: string, kind: CatalogMarkKind, itemId: string): boolean {
+    return !!StorageService.getCatalogMark(accountId, kind, itemId)?.watched;
+  },
+  isHidden(accountId: string, kind: CatalogMarkKind, itemId: string): boolean {
+    return !!StorageService.getCatalogMark(accountId, kind, itemId)?.hidden;
+  },
+  /** Item ids of one account and kind carrying a mark, for filtering a whole list at once. */
+  catalogMarkIds(accountId: string, kind: CatalogMarkKind, flag: 'watched' | 'hidden'): Set<string> {
+    const all = userData ? userData.marks : get<Record<string, CatalogMark>>('catalog_marks', {});
+    const ids = new Set<string>();
+    for (const key of Object.keys(all)) {
+      const mark = all[key];
+      if (mark.accountId === accountId && mark.kind === kind && mark[flag]) ids.add(mark.itemId);
+    }
+    return ids;
+  },
+  // A mark with neither flag left is deleted, so the store holds only marked titles.
+  setCatalogMark(
+    accountId: string,
+    kind: CatalogMarkKind,
+    itemId: string,
+    flags: { watched?: boolean; hidden?: boolean },
+  ): void {
+    StorageService.setCatalogMarks(accountId, kind, [itemId], flags);
+  },
+  // One write for many titles, such as every episode of a season.
+  setCatalogMarks(
+    accountId: string,
+    kind: CatalogMarkKind,
+    itemIds: string[],
+    flags: { watched?: boolean; hidden?: boolean },
+  ): void {
+    const all = userData ? userData.marks : get<Record<string, CatalogMark>>('catalog_marks', {});
+    const puts: UserDataRecord[] = [];
+    const deletes: string[] = [];
+    const now = Date.now();
+    for (const itemId of itemIds) {
+      const key = `${accountId}|${kind}|${itemId}`;
+      const previous = all[key];
+      const next: CatalogMark = { accountId, kind, itemId, updatedAt: now };
+      const watched = flags.watched ?? previous?.watched;
+      const hidden = flags.hidden ?? previous?.hidden;
+      if (watched) next.watched = true;
+      if (hidden) next.hidden = true;
+      if (!!previous?.watched === !!watched && !!previous?.hidden === !!hidden) continue;
+      if (watched || hidden) {
+        all[key] = next;
+        puts.push(record(markKey(next), next, { updatedAt: now }));
+      } else {
+        delete all[key];
+        deletes.push(markKey(next));
+      }
+    }
+    if (!puts.length && !deletes.length) return;
+    if (userData) {
+      persistUserChanges('playback-progress', puts, deletes);
+      return;
+    }
+    set('catalog_marks', all);
+  },
+
   getPickedOnlineSub(accountId: string, kind: ResumeKind, itemId: string): PickedOnlineSub | null {
     const all = userData
       ? userData.onlineSubPicks
@@ -1418,7 +1631,6 @@ export const StorageService = {
     chKey: string,
     progStart: number,
     now?: number,
-    legacyChKey = '',
   ): CatchupProgressEntry | null {
     const n = now ?? Date.now();
     const all = userData
@@ -1438,8 +1650,7 @@ export const StorageService = {
         set('catchup_progress', all);
       }
     }
-    const stored = all[`${chKey}|${progStart}`]
-      ?? (legacyChKey ? all[`${legacyChKey}|${progStart}`] : undefined);
+    const stored = all[`${chKey}|${progStart}`];
     if (!stored) return null;
     const { expiresAt: _x, ...entry } = stored;
     return entry;
@@ -1552,11 +1763,7 @@ export const StorageService = {
     set('catchup_progress', all);
   },
 
-  getCatchupProgressList(
-    chKey: string,
-    now?: number,
-    legacyChKey = '',
-  ): CatchupProgressEntry[] {
+  getCatchupProgressList(chKey: string, now?: number): CatchupProgressEntry[] {
     const n = now ?? Date.now();
     const all = userData
       ? userData.catchupProgress
@@ -1575,18 +1782,15 @@ export const StorageService = {
         set('catchup_progress', all);
       }
     }
-    const prefixes = [`${chKey}|`];
-    if (legacyChKey && legacyChKey !== chKey) prefixes.push(`${legacyChKey}|`);
-    const byStart = new Map<number, CatchupProgressEntry>();
-    for (const prefix of prefixes) {
-      for (const k of Object.keys(all)) {
-        if (k.startsWith(prefix)) {
-          const { expiresAt: _x, ...entry } = all[k];
-          if (!byStart.has(entry.progStart)) byStart.set(entry.progStart, entry);
-        }
+    const prefix = `${chKey}|`;
+    const result: CatchupProgressEntry[] = [];
+    for (const k of Object.keys(all)) {
+      if (k.startsWith(prefix)) {
+        const { expiresAt: _x, ...entry } = all[k];
+        result.push(entry);
       }
     }
-    return [...byStart.values()];
+    return result;
   },
 
   getAllCatchupProgress(now?: number): CatchupProgressEntry[] {
@@ -1613,6 +1817,41 @@ export const StorageService = {
       }
     }
     return result.sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+
+  // Resume points for playlist channels that play a movie file.
+  getChannelResume(chKey: string): ChannelResumeEntry | null {
+    const all = userData
+      ? userData.channelResume
+      : get<Record<string, ChannelResumeEntry>>('channel_resume', {});
+    const entry = all[chKey];
+    return entry ? cloneValue(entry) : null;
+  },
+  // A point near either end drops the stored one: the next play starts over.
+  setChannelResume(entry: ChannelResumeEntry): void {
+    const key = entry.channelKey;
+    const drop = entry.position < CONFIG.CATCHUP.RESUME_MIN_SECS
+      || (entry.duration > 0 && entry.position >= entry.duration - CONFIG.CATCHUP.FINISH_PAD);
+    const all = userData
+      ? userData.channelResume
+      : get<Record<string, ChannelResumeEntry>>('channel_resume', {});
+    let evicted: string[] = [];
+    if (drop) {
+      if (!all[key]) return;
+      delete all[key];
+    } else {
+      all[key] = cloneValue(entry);
+      evicted = trimChannelResume(all, key);
+    }
+    if (!userData) {
+      set('channel_resume', all);
+      return;
+    }
+    persistUserChanges(
+      'playback-progress',
+      drop ? [] : [record(channelResumeKey(key), entry, { updatedAt: entry.updatedAt })],
+      [...(drop ? [channelResumeKey(key)] : []), ...evicted.map(channelResumeKey)],
+    );
   },
 
   getSearchHistory(): string[] {
@@ -1660,15 +1899,18 @@ export const StorageService = {
     if (!userData) {
       remove('recently_watched_live');
       remove('catchup_progress');
+      remove('channel_resume');
       return;
     }
     const recentKeys = userData.recentlyWatchedLive.map(entry => `live:${entry.channelKey}`);
     const catchupKeys = Object.keys(userData.catchupProgress)
       .map(key => catchupKey(userData!.catchupProgress[key]));
+    const channelResumeKeys = Object.keys(userData.channelResume).map(channelResumeKey);
     userData.recentlyWatchedLive = [];
     userData.catchupProgress = {};
+    userData.channelResume = {};
     persistUserChanges('recently-watched', [], recentKeys);
-    persistUserChanges('playback-progress', [], catchupKeys);
+    persistUserChanges('playback-progress', [], [...catchupKeys, ...channelResumeKeys]);
   },
 
 };

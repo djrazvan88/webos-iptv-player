@@ -1,18 +1,19 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { Focus } from '../navigation/focus-scope';
 import { ConfirmationPrompt } from './confirmation-prompt';
 import { ReminderPrompt } from './reminder-prompt';
 
 let prompt: ConfirmationPrompt;
-let onConfirm: ReturnType<typeof vi.fn>;
-let onCancel: ReturnType<typeof vi.fn>;
+type Options = Parameters<ConfirmationPrompt['show']>[0];
+let onConfirm: Mock<Options['onConfirm']>;
+let onCancel: Mock<Options['onCancel']>;
 
 beforeEach(() => {
   document.body.innerHTML = '';
   prompt = new ConfirmationPrompt('prompt.test');
-  onConfirm = vi.fn();
-  onCancel = vi.fn();
+  onConfirm = vi.fn<Options['onConfirm']>();
+  onCancel = vi.fn<Options['onCancel']>();
   prompt.show({
     title: 'Clear data?',
     message: 'This removes local data.',
@@ -38,6 +39,29 @@ describe('ConfirmationPrompt', () => {
     prompt.handleAction('select');
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('defaults focus to the action when it destroys nothing', () => {
+    prompt.show({
+      title: 'Find', message: 'About 5 requests', confirmLabel: 'Find', cancelLabel: 'Cancel',
+      danger: false, onConfirm, onCancel,
+    });
+    prompt.handleAction('select');
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('keeps focus on Cancel when a busy prompt turns ready, so OK still cancels', () => {
+    prompt.show({
+      title: 'Turn on?', message: 'Checking', confirmLabel: 'Turn on', cancelLabel: 'Cancel',
+      danger: false, busy: true, onConfirm, onCancel,
+    });
+    prompt.update({ message: 'About 5 requests', busy: false });
+    expect(Array.from(document.querySelectorAll('.focused')).map((el) => el.getAttribute('data-key')))
+      .toEqual(['cancel']);
+    prompt.handleAction('select');
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 
   it('cancels on Back', () => {

@@ -1,11 +1,14 @@
+import { syncTabBarOverArt } from './tab-bar';
 import type { PlaylistEntry, VodCategory, VodItem, VodInfo, ResumeKind, WatchlistEntry, VodQueueItem } from '../types';
 import { html, raw, Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { StorageService } from '../services/storage-service';
 import { loadVodCategories, loadVodStreams, loadVodInfo } from '../services/xtream-catalog';
 import { xtreamVodUrl } from '../utils/xtream-url';
-import { CatalogView, type CollectionKind, type CollectionEntry } from './catalog-view';
-import { PLAY_ICON, REMOVE_ICON, watchlistIcon } from './icons';
+import { CatalogView, type CollectionKind, type CollectionEntry, type TranslationTarget } from './catalog-view';
+import { programDescription, programView, ProgramTranslation, type TranslationSource } from './program-translation';
+import type { ProgramText } from '../services/epg-translation';
+import { CHECK_ICON, HIDE_ICON, PLAY_ICON, REMOVE_ICON, watchlistIcon } from './icons';
 import { showToast } from './toast';
 import { t, tp } from '../i18n';
 
@@ -23,6 +26,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
 
   private currentVod: VodItem | null = null;
   private currentInfo: VodInfo | null = null;
+  private infoPending = false;
   private openedFromWatchlist = false;
   private detailController: AbortController | null = null;
 
@@ -42,7 +46,10 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
   protected itemId(v: VodItem): string { return v.streamId; }
   protected itemName(v: VodItem): string { return v.name; }
   protected itemPoster(v: VodItem): string { return v.poster; }
+  protected itemBackdrop(v: VodItem): string { return v.backdrop ?? ''; }
   protected itemCategoryId(v: VodItem): string { return v.categoryId; }
+  protected withCategoryId(v: VodItem, categoryId: string): VodItem { return { ...v, categoryId }; }
+  protected itemGenre(v: VodItem): string { return v.genre ?? ''; }
   protected clearDetail(): void {
     this.detailController?.abort();
     this.detailController = null;
@@ -96,7 +103,8 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
            data-item-id="${vod.streamId}" data-category-id="${vod.categoryId}"
            data-watchlist-item="${vod.streamId}">
         <div class="catalog-poster-wrap">${this.posterCell(vod.name, vod.poster)}${
-          this.itemLockBadge(vod.categoryId, vod.streamId)}${this.removeMark(managing, `w:${vod.streamId}`)}</div>
+          this.itemLockBadge(vod.categoryId, vod.streamId)}${this.watchedBadge(vod.streamId)}${
+          this.removeMark(managing, `w:${vod.streamId}`)}</div>
         <div class="catalog-tile-name">${vod.name}</div>
       </div>
     `;
@@ -140,6 +148,20 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
       this.toggleWatchlist();
       return true;
     }
+    if ((el.dataset.action === 'watched' || el.dataset.action === 'hide') && this.currentVod) {
+      const flag = el.dataset.action === 'watched' ? 'watched' : 'hidden';
+      const on = this.toggleMark(flag, this.currentVod);
+      // A title marked watched leaves Continue Watching, as one played to the end does.
+      if (flag === 'watched' && on && this.account) {
+        StorageService.clearResume(this.account.id, 'vod', this.currentVod.streamId);
+        this.refreshResume();
+      }
+      showToast(t(flag === 'watched'
+        ? on ? 'catalog.markedWatched' : 'catalog.markedNotWatched'
+        : on ? 'catalog.titleHidden' : 'catalog.titleUnhidden'));
+      this.renderDetail();
+      return true;
+    }
     return false;
   }
 
@@ -173,12 +195,15 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     this.currentVod = vod;
     this.enterDetail();
     this.currentInfo = null;
+    this.infoPending = true;
     this.renderDetail();
     try {
       this.currentInfo = await loadVodInfo(account, vod.streamId, signal);
     } catch (err) {
       if (!this.requestFailed('Movie detail load', err, signal)) return;
       this.currentInfo = null;
+    } finally {
+      if (this.detailController?.signal === signal) this.infoPending = false;
     }
     if (this.mode === 'detail' && this.currentVod === vod) this.renderDetail();
   }
@@ -188,6 +213,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     const a = this.account;
     if (!vod || !a) return;
     const saved = StorageService.getResume(a.id, 'vod', vod.streamId);
+    ProgramTranslation.release(this);
     this.handlers.onPlayVod({
       url: this.vodUrl(vod),
       title: vod.name,
@@ -235,11 +261,30 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     );
   }
 
+  private vodSource(): TranslationSource | null {
+    const vod = this.currentVod;
+    return vod ? this.translationSource(vod.categoryId, vod.streamId, vod.name) : null;
+  }
+
+  // The movie's text, once its info has come: its title alone would be sent apart.
+  private vodText(): ProgramText | null {
+    const vod = this.currentVod;
+    return vod && !this.infoPending ? { title: vod.name, description: this.currentInfo?.plot ?? '' } : null;
+  }
+
+  protected translationHeader(): TranslationTarget | null {
+    const source = this.vodSource();
+    const text = this.vodText();
+    return source && text ? { source, text } : null;
+  }
+
   protected renderDetail(): void {
     const vod = this.currentVod;
     const a = this.account;
     if (!vod || !a) return;
     const info = this.currentInfo;
+    const source = this.vodSource();
+    const view = programView(source, this.vodText() ?? { title: vod.name, description: info?.plot ?? '' });
     const saved = StorageService.getResume(a.id, 'vod', vod.streamId);
     const poster = info?.poster || vod.poster;
     const year = info ? (info.releaseDate.match(/\d{4}/) || [''])[0] : '';
@@ -248,38 +293,49 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
       : '';
     const meta = [year, mins, info?.genre, vod.rating].filter((s) => !!s);
     const watchlisted = StorageService.isWatchlisted(a.id, 'vod', vod.streamId);
+    const watched = this.watchedIds.has(vod.streamId);
+    const hidden = this.hiddenIds.has(vod.streamId);
+
+    const art = this.detailArt(`${a.id}|${vod.streamId}`, poster,
+      this.titleBackdrop(a.id, vod.streamId, info?.backdrop, vod.backdrop), this.infoPending);
 
     morph(this.layer('detail'), html`
-      <div class="catalog-view movies-detail" data-nav-container>
-        <div class="detail-poster-wrap">${this.posterCell(vod.name, poster)}</div>
+      ${this.detailBackdrop(art)}
+      ${this.detailPoster(art)}
+      <div class="catalog-view movies-detail" data-key="detail-scroller" data-nav-container>
         <div class="detail-body">
-          <h1 class="detail-title">${vod.name}</h1>
+          <h1 class="detail-title">${view.title}</h1>
+          ${this.titleLabel(view)}
           <div class="detail-meta">${meta.join('  ·  ')}</div>
-          ${info?.plot ? html`<p class="detail-plot">${info.plot}</p>` : ''}
-          ${info?.cast ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.cast')}</span> ${info.cast}</div>` : ''}
-          ${info?.director ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.director')}</span> ${info.director}</div>` : ''}
-          <div class="detail-actions">
+          ${programDescription('detail-plot', view)}
+          <div class="detail-actions" data-key="detail-actions" data-nav-container data-nav-straight data-nav-remember
+               data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
             ${saved ? html`
               <button class="detail-btn detail-btn-primary" data-focusable data-key="resume" data-action="resume">
                 <span class="detail-btn-icon">${raw(PLAY_ICON)}</span><span>${t('common.resume')}</span>
+                ${this.resumeBar(saved.position, saved.duration)}
               </button>` : ''}
             <button class="detail-btn ${saved ? '' : 'detail-btn-primary'}" data-focusable data-key="play" data-action="play">
               <span class="detail-btn-icon">${raw(PLAY_ICON)}</span><span>${t(saved ? 'catalog.playFromStart' : 'catalog.play')}</span>
             </button>
-            <button class="detail-btn" data-focusable data-key="watchlist" data-action="watchlist">
-              <span class="detail-btn-icon">${raw(watchlistIcon(watchlisted))}</span>
-              <span>${t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist')}</span>
-            </button>
-            ${saved ? html`
-              <button class="detail-btn detail-btn-danger" data-focusable data-key="remove-resume" data-action="remove-resume">
-                <span class="detail-btn-icon">${raw(REMOVE_ICON)}</span>
-                <span>${t('catalog.removeContinueWatching')}</span>
-              </button>
-            ` : ''}
+            ${this.detailIconRow('actions', [
+              this.detailIconButton('watchlist', watchlistIcon(watchlisted),
+                t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist'), watchlisted ? 'on' : ''),
+              this.detailIconButton('watched', CHECK_ICON,
+                t(watched ? 'catalog.markNotWatched' : 'catalog.markWatched'), watched ? 'on' : ''),
+              this.detailIconButton('hide', HIDE_ICON, t(hidden ? 'catalog.unhide' : 'catalog.hide'), hidden ? 'on' : ''),
+              this.translateButton(source, this.vodText()),
+              saved ? this.detailIconButton('remove-resume', REMOVE_ICON, t('catalog.removeContinueWatching'), 'danger') : '',
+            ])}
           </div>
+          ${info?.cast ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.cast')}</span> ${info.cast}</div>` : ''}
+          ${info?.director ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.director')}</span> ${info.director}</div>` : ''}
         </div>
       </div>
     `);
+    syncTabBarOverArt();
+    this.refreshIconRows();
     this.settleDetailFocus();
+    this.syncTranslation();
   }
 }

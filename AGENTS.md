@@ -25,7 +25,12 @@ Procedural workflows live in `.agents/skills/` (open Agent Skills format;
 - Modern *APIs* silently break webOS 4. `npm run lint` and the build gate
   must pass; never change the esbuild `chrome53` target without reason.
 - Render with `morph()` + the `html` template — never `innerHTML =`.
-  Interpolate untrusted M3U/XMLTV text only through `html`.
+  Interpolate untrusted M3U/XMLTV text only through `html`. The one
+  exception is the Timeline view (`epg-timeline-view.ts`): inside its
+  `data-morph-preserve` surface it keeps pooled nodes and writes
+  `Text.data`, classes, and transforms directly for TV performance. Its
+  one-time DOM still comes from `html`, and untrusted text reaches it
+  only through `Text.data`.
 - Every bug fix ships with a regression test that fails without the fix.
 - Add a `tv.sh diag` event only when a bug report could not show the
   failure without it; no event beats a noisy one.
@@ -71,7 +76,8 @@ Procedural workflows live in `.agents/skills/` (open Agent Skills format;
 ```bash
 npm install                    # setup
 npm run typecheck              # tsc --noEmit (strict)
-npm run typecheck:all          # app + service + benchmarks typecheck
+npm run typecheck:tests        # unit, service, E2E tests (tsconfig.test.json)
+npm run typecheck:all          # app + tests + service + benchmarks typecheck
 npm run lint                   # stylelint + eslint Chromium 53 compat gate
 npm run build                  # typecheck + esbuild bundle into dist/
 npm run preview                # build + serve dist/ at http://localhost:3000
@@ -98,9 +104,10 @@ and `tsc` strictness are real gates.
 ## CI
 
 `.github/workflows/build.yml` runs a `check` job (`typecheck:all` —
-app, `service`, **and** `benchmarks`; `npm run lint` and the compat gate;
-`vitest run`) in parallel with Playwright E2E split across four `e2e`
-shards; once both pass, `package` runs the esbuild bundle,
+app, `tests`, `service`, **and** `benchmarks`; `npm run lint` and the
+compat gate; `vitest run`) in parallel with Playwright E2E split across
+five `e2e` jobs, three shards plus two for the slow `@sweep` navigation
+sweeps; once both pass, `package` runs the esbuild bundle,
 `service:smoke:matrix`, and packages the IPK. Pushes/PRs to `main`
 build; tagged `v*` pushes publish a GitHub release with the `.ipk`.
 
@@ -133,7 +140,9 @@ build constant; `scripts/sync-version.mjs` runs on `npm version`.
 - **Components** (`src/components/`) own a DOM subtree and re-render through
   `morph()` (`src/utils/morph.ts`), a keyed in-place reconciler fed by the
   `html` tagged template. Reused nodes keep listeners, focus, and scroll, so
-  list items carry a stable `data-key`. Build a `Safe` with `` html`…` `` and
+  list items carry a stable `data-key`, and so does any sibling that comes
+  and goes beside a scroller: unkeyed nodes pair in order by tag, so an
+  unkeyed sibling appearing would take the scroller's node. Build a `Safe` with `` html`…` `` and
   pass it to `morph`; bind listeners once (delegated), not per render.
   `Player` delegates media loading and desktop hls.js/mpegts.js/Shaka access
   to `PlayerPipeline` (`player-pipeline.ts`) and audio/subtitle state to
@@ -168,22 +177,36 @@ build constant; `scripts/sync-version.mjs` runs on `npm version`.
 - **Config** (`src/config.ts`) — `CONFIG` holds key codes, refresh
   intervals, and player/EPG/storage constants. Prefer it over magic numbers.
 - **Bundled service** (`bundled-service/`) — Node.js 0.12.2 CommonJS service
-  `com.lennylxx.iptv.service` for LAN setup/uploads and dev-mode reminder
-  alerts. See `bundled-service/AGENTS.md`.
+  `com.lennylxx.iptv.service` for LAN setup/uploads, dev-mode reminder
+  alerts, the Luna path's header-carrying manifest fetch, the Local
+  proxy that plays header channels over loopback, and the TV's per-app
+  aspect ratio, which settingsservice denies the app itself. See
+  `bundled-service/AGENTS.md` and `docs/http-header-playback.md`.
 
 ## Conventions
 
 - **Build-time constants** `__APP_VERSION__`, `__APP_ID__`, `__SERVICE_ID__`
   are injected via esbuild `define`. Keep all three in lockstep across
-  `esbuild.config.mjs`, `vitest.config.ts`, and `src/globals.d.ts`.
+  `esbuild.config.mjs`, `vitest.config.ts`, `e2e/build-defines.ts`, and
+  `src/globals.d.ts`.
 - **XSS safety.** Channel names, program titles, group titles, and logo URLs
   come from untrusted M3U/XMLTV. Always interpolate them through `html`
-  (auto-escapes); wrap only genuinely trusted markup in `raw(...)`. E2E tests
-  guard this.
+  (auto-escapes); wrap only genuinely trusted markup in `raw(...)`. A URL in
+  a CSS `url('…')` also goes through `cssUrl()`: the escaper's entities are
+  decoded before CSS parses the string. E2E tests guard this.
+- **AI calls send plain text.** Requests to the model (`src/services/llm/`)
+  carry only the words to transform (subtitle lines, titles, descriptions,
+  names), never markup or file formats; the app splits and rebuilds any
+  format itself. Treat replies as untrusted plain text: validate them
+  strictly (numbered lines, a JSON schema with allowed values) and fall
+  back to the original or a simplified result on any mismatch. Inline
+  markers, such as ASS translation's mid-line style tags, are allowed only
+  where a mismatch falls back safely.
 - **TS strictness.** `strict`, `noUnusedLocals`, `noUnusedParameters`,
   `noImplicitReturns` are on — unused symbols fail `typecheck`/CI.
 - **Tests** are colocated as `*.test.ts`. Vitest defaults to `node`;
   DOM tests opt in with `// @vitest-environment jsdom` as the **first line**.
+  Type a bare `vi.fn()` with its signature (`vi.fn<Options['onSelect']>()`).
 - **Synthetic identifiers only — in tests _and_ `docs/`.** No real channel
   names, brands, domains, URLs, audio-track names, or locale-specific
   language codes, in fixtures, log samples, or doc examples. Use
@@ -248,7 +271,8 @@ build constant; `scripts/sync-version.mjs` runs on `npm version`.
   or per interaction. Use `createLogger` with `event=<area>.<what>` plus
   `key=value` fields (never URLs, credentials, or M3U/XMLTV text), and
   assert each event in a test.
-- **Done** means `npm run typecheck`, `npm run lint`, and the relevant tests
-  pass. Then run the `feature-review` skill for any finished feature.
+- **Done** means `npm run typecheck`, `npm run typecheck:tests`,
+  `npm run lint`, and the relevant tests pass. Then run the
+  `feature-review` skill for any finished feature.
 - **Git:** commit directly to `main`, only when asked, via the `commit`
   skill — scoped tests first, user-approved message, lines ≤ 72, no trailers.

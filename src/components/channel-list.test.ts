@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import type { Channel } from '../types';
 import type { RecentlyWatchedItem } from '../services/recently-watched';
 
@@ -31,6 +31,7 @@ const {
     customization,
     playlistMock: {
       channels,
+      complete: true,
       groupsRevision: 0,
       playlistTabs: [] as { id: string; name: string }[],
       getGroupsForPlaylist: () => ['News', 'Sports'],
@@ -38,7 +39,7 @@ const {
       getByGroup: (_group: string, _playlist?: string): Channel[] => channels,
       getGroupCount: (_group: string, _playlist?: string) => channels.length,
       indexOf: (ch: Channel) => channels.indexOf(ch),
-      indexOfKey: (_key: string) => -1,
+      indexOfKey: (_key: string): number => -1,
       getByIndex: (i: number) => channels[i] ?? null,
       applyCustomization: vi.fn(),
       setIncludeHidden: vi.fn(),
@@ -57,6 +58,7 @@ const {
         return index < 0;
       }),
       getShowHiddenChannels: () => false,
+      getLlmConfig: () => ({ baseUrl: 'http://host/v1', model: 'm1' }),
       getChannelCustomization: () => customization.record,
       setChannelCustomization: vi.fn((d: unknown) => { customization.record = d; }),
       clearChannelCustomization: vi.fn(() => { customization.record = null; }),
@@ -83,8 +85,18 @@ vi.mock('../services/storage-service', () => ({ StorageService: storageMock }));
 vi.mock('../services/recently-watched', () => ({ RecentlyWatchedService: recentMock }));
 vi.mock('./toast', () => ({ showToast: toastMock.showToast }));
 vi.mock('../services/channel-health', () => ({ ChannelHealthService: healthMock }));
+const { aiMock } = vi.hoisted(() => ({
+  aiMock: { ready: false, translate: vi.fn<(item: { title: string; description: string }) => unknown>() },
+}));
+vi.mock('../services/llm/llm-service', () => ({ LlmService: { isReady: () => aiMock.ready } }));
+vi.mock('../services/epg-translation', () => ({
+  EPG_TRANSLATION_FEATURE: 'epg-translation',
+  translatePrograms: (items: Array<{ title: string; description: string }>) => Promise.all(items.map(item =>
+    Promise.resolve(aiMock.translate(item)).then((text: unknown) => ({ text }), (error: unknown) => ({ error })))),
+}));
 
-import { ChannelList } from './channel-list';
+import { ChannelList, type ChannelListOptions } from './channel-list';
+import { groupIcon } from './group-icon';
 import { Focus, Tier, type FocusScope } from '../navigation/focus-scope';
 import { ringsIn } from '../navigation/focus-ring';
 import { morph } from '../utils/morph';
@@ -94,8 +106,14 @@ import { setLocale } from '../i18n';
 import { channelKey } from '../utils/channel';
 import { UNCATEGORIZED_GROUP } from '../types';
 import { ChannelCustomizationService, groupKeyOf } from '../services/channel-customization';
+import {
+  ProgramTranslation,
+  resetProgramTranslationForTests,
+  TRANSLATION_DWELL_MS,
+  type TranslationItem,
+} from './program-translation';
 
-playlistMock.indexOfKey = (key: string) => data.channels
+playlistMock.indexOfKey = (key: string): number => data.channels
   .findIndex(ch => channelKey(ch) === key);
 playlistMock.getGroupKeyForDisplay = (display: string): string => {
   for (const key of ChannelCustomizationService.customGroups) {
@@ -147,7 +165,7 @@ playlistMock.getGroupsForPlaylist = (playlist?: string) => {
 };
 
 let container: HTMLElement;
-let onSelect: ReturnType<typeof vi.fn>;
+let onSelect: Mock<ChannelListOptions['onChannelSelect']>;
 let list: ChannelList;
 
 beforeEach(() => {
@@ -167,12 +185,13 @@ beforeEach(() => {
   toastMock.showToast.mockClear();
   healthMock.records = {};
   playlistMock.playlistTabs = [];
+  playlistMock.complete = true;
   storageMock.toggleFavorite.mockClear();
   storageMock.setFavorites.mockClear();
   storageMock.setChannelCustomization.mockClear();
   container = document.createElement('div');
   document.body.appendChild(container);
-  onSelect = vi.fn();
+  onSelect = vi.fn<ChannelListOptions['onChannelSelect']>();
   list = new ChannelList(container, { onChannelSelect: onSelect });
   // The list's scope owns the keys, as on the Live view.
   Focus.setBase(() => list.focusScope);
@@ -413,6 +432,47 @@ describe('ChannelList.render', () => {
       expect(ringedEl(container, '.focused')).toBeNull();
     });
 
+    it('a full render scrolls a partly hidden focused row back into view', () => {
+      scrollTo(200);
+      expect(ringed(main.querySelector('[data-list-position="0"]'))).toBe(true);
+      list.render();
+
+      expect(main.scrollTop).toBe(0);
+    });
+
+    it('a first render centers on the playing channel deep in the list', () => {
+      const fresh = document.createElement('div');
+      document.body.appendChild(fresh);
+      const other = new ChannelList(fresh, { onChannelSelect: vi.fn() });
+      other.setPlaying(250);
+      other.render();
+
+      expect(fresh.querySelector('.channel-main [data-channel-index="250"]')).not.toBeNull();
+      expect(fresh.querySelector('.channel-main [data-channel-index="0"]')).toBeNull();
+      fresh.remove();
+    });
+
+    it('does not center on a playing index whose channel sits earlier too', () => {
+      data.raw[250] = data.raw[200];
+      playlistMock.applyCustomization();
+      const fresh = document.createElement('div');
+      document.body.appendChild(fresh);
+      const other = new ChannelList(fresh, { onChannelSelect: vi.fn() });
+      other.setPlaying(250);
+      other.render();
+
+      expect(fresh.querySelector('.channel-main [data-list-position="200"]')).toBeNull();
+      fresh.remove();
+    });
+
+    it('a render with a group focused does not jump to the playing channel', () => {
+      hover(container.querySelector<HTMLElement>('.group-list [data-key^="g:"]')!);
+      list.setPlaying(250);
+      list.render();
+
+      expect(main.querySelector('[data-list-position="250"]')).toBeNull();
+    });
+
     it('a full render leaves the detached focus for the next key to resume', () => {
       scrollTo(3000);
       expect(main.querySelector('[data-list-position="0"]')).toBeNull();
@@ -511,6 +571,38 @@ describe('ChannelList.render', () => {
         .filter(g => g.dataset.group?.indexOf('source:') === 0)
         .map(g => g.querySelector('.group-name')?.textContent);
       expect(zh).toEqual(['Uncategorized', '未分类']);
+    } finally {
+      setLocale('en');
+      playlistMock.getGroupsForPlaylist = original;
+      playlistMock.groupsRevision++;
+    }
+  });
+
+  it('settles group icons with the playlist language', () => {
+    const original = playlistMock.getGroupsForPlaylist;
+    playlistMock.getGroupsForPlaylist = () => ['Telenovelas', 'Teletienda', 'Cine Gaming'];
+    playlistMock.groupsRevision++;
+    try {
+      list.render();
+      const icon = container.querySelector('[data-group="source:Cine Gaming"] .group-icon')?.innerHTML;
+      expect(icon).toBe(groupIcon('Cine Gaming', undefined, 'es'));
+      expect(icon).not.toBe(groupIcon('Cine Gaming'));
+    } finally {
+      playlistMock.getGroupsForPlaylist = original;
+      playlistMock.groupsRevision++;
+    }
+  });
+
+  it('leaves the uncategorized label out of the playlist language', () => {
+    const original = playlistMock.getGroupsForPlaylist;
+    playlistMock.getGroupsForPlaylist = () =>
+      ['Telenovelas', 'Teletienda', 'FR| Films', 'Cine Gaming', UNCATEGORIZED_GROUP];
+    playlistMock.groupsRevision++;
+    try {
+      setLocale('zh-CN');
+      list.render();
+      const icon = container.querySelector('[data-group="source:Cine Gaming"] .group-icon')?.innerHTML;
+      expect(icon).toBe(groupIcon('Cine Gaming', undefined, 'es'));
     } finally {
       setLocale('en');
       playlistMock.getGroupsForPlaylist = original;
@@ -694,6 +786,14 @@ describe('ChannelList.render', () => {
     expect(container.querySelector('.empty-state')?.textContent).toBe('Nothing watched yet');
   });
 
+  it('says Recently Watched is still loading rather than empty during a load', () => {
+    list.setLoading(true);
+    list.render();
+    hover(container.querySelector<HTMLElement>('[data-group="builtin:recently-watched"]')!);
+    list.handleAction('select');
+    expect(container.querySelector('.empty-state')?.textContent).toBe('Loading channels…');
+  });
+
   it('disables channel editing in Recently Watched', () => {
     list.render();
     hover(container.querySelector<HTMLElement>('[data-group="builtin:recently-watched"]')!);
@@ -855,6 +955,13 @@ describe('ChannelList interaction', () => {
 
     expect(list.handleAction('up')).toBe(false);
     expect(ringed(channelItems()[0])).toBe(true);
+  });
+
+  it('steps Down from Edit Channel List to the group shown, with no source tabs', () => {
+    list.render();
+    hover(container.querySelector<HTMLElement>('[data-edit-channels]')!);
+    expect(list.handleAction('down')).toBe(true);
+    expect(ringed(container.querySelector('.group-item.active'))).toBe(true);
   });
 
   it('moves horizontally within the source list without jumping regions', () => {
@@ -1051,6 +1158,51 @@ describe('ChannelList interaction', () => {
     expect(container.textContent).not.toContain('Alpha');
   });
 
+  describe('while a reload brings the channels back', () => {
+    const activeGroup = () => container.querySelector<HTMLElement>('.group-item.active')?.dataset.group;
+    const reloadWithoutBravo = (): Channel[] => {
+      playlistMock.complete = false;
+      const removed = data.channels.splice(1, 1);
+      playlistMock.groupsRevision++;
+      list.render();
+      return removed;
+    };
+    const arrive = (removed: Channel[]): void => {
+      data.channels.splice(1, 0, ...removed);
+      playlistMock.groupsRevision++;
+      list.render();
+    };
+
+    beforeEach(() => {
+      hover(container.querySelector<HTMLElement>('[data-group="source:Sports"]')!);
+      list.handleAction('select');
+    });
+
+    it('returns to the selected group once it arrives', () => {
+      const removed = reloadWithoutBravo();
+      expect(activeGroup()).toBe('builtin:all');
+      arrive(removed);
+      expect(activeGroup()).toBe('source:Sports');
+      expect(channelItems().map(item => item.textContent)).toEqual([expect.stringContaining('Bravo')]);
+    });
+
+    it('keeps a group picked meanwhile over the one it waited for', () => {
+      const removed = reloadWithoutBravo();
+      hover(container.querySelector<HTMLElement>('[data-group="source:News"]')!);
+      list.handleAction('select');
+      arrive(removed);
+      expect(activeGroup()).toBe('source:News');
+    });
+
+    it('forgets the group once the load ends without it', () => {
+      const removed = reloadWithoutBravo();
+      playlistMock.complete = true;
+      list.render();
+      arrive(removed);
+      expect(activeGroup()).toBe('builtin:all');
+    });
+  });
+
   it('clears the focused channel when the cursor leaves the view', () => {
     hover(channelItems()[1]);
     expect(ringed(channelItems()[1])).toBe(true);
@@ -1122,6 +1274,28 @@ describe('ChannelList interaction', () => {
     list.setPlaying(2);
     list.render();
     expect(channelItems()[2].classList.contains('playing')).toBe(true);
+  });
+
+  // A U+25B6 glyph here stalled the first layout after leaving the player
+  // on a fallback-font lookup.
+  it('draws the playing marker as an SVG, not a font glyph', () => {
+    recentMock.items = [{
+      kind: 'live',
+      channel: data.channels[2],
+      channelIndex: 2,
+      updatedAt: 1000,
+    }];
+    list.setPlaying(2);
+    list.render();
+    const expectSvgMarker = (row: HTMLElement) => {
+      const marker = row.querySelector('.playing-indicator')!;
+      expect(marker.querySelector('svg.playing-indicator-icon')).not.toBeNull();
+      expect(marker.textContent).toBe('');
+    };
+    expectSvgMarker(channelItems()[2]);
+    hover(container.querySelector<HTMLElement>('[data-group="builtin:recently-watched"]')!);
+    list.handleAction('select');
+    expectSvgMarker(channelItems()[0]);
   });
 
   it('highlightEntryPoint focuses the first channel without taking the caret', () => {
@@ -1277,5 +1451,108 @@ describe('ChannelList focus scope off the keys', () => {
     } finally {
       bar.dispose();
     }
+  });
+});
+
+describe('ChannelList program translation', () => {
+  const programs: Record<string, string> = { a: 'Program A', b: 'Program B', c: '' };
+  const original = { find: epgMock.findChannelId, now: epgMock.getNowPlaying };
+  let shown: TranslationItem[][];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    aiMock.ready = true;
+    aiMock.translate.mockReset();
+    aiMock.translate.mockImplementation(item => ({
+      title: item.title === 'Program A' ? 'Programm A' : item.title,
+      description: item.description,
+    }));
+    Object.assign(epgMock, {
+      findChannelId: (channel: Channel) => channel.id,
+      getNowPlaying: (id: string) => ({
+        start: new Date(0), stop: new Date(1), title: programs[id], description: `About ${id}`, category: '', icon: '',
+      }),
+    });
+    shown = [];
+    const show = ProgramTranslation.show.bind(ProgramTranslation);
+    vi.spyOn(ProgramTranslation, 'show').mockImplementation((owner, items) => {
+      shown.push(items.slice());
+      show(owner, items);
+    });
+    list.dispose();
+    container.remove();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    list = new ChannelList(container, { onChannelSelect: onSelect, getPreviewHintState: () => 'ready' });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetProgramTranslationForTests();
+    Object.assign(epgMock, { findChannelId: original.find, getNowPlaying: original.now });
+    aiMock.ready = false;
+    vi.useRealTimers();
+  });
+
+  const titles = (items: TranslationItem[] | undefined) => (items ?? []).map(item => item.text?.title);
+  const nowLine = (id: string) => container.querySelector(`.channel-main [data-channel-index="${'abc'.indexOf(id)}"] .channel-now`);
+  const hint = () => container.querySelector<HTMLElement>('[data-live-translate]');
+
+  it('sends only the rows on screen, never a program without a title', () => {
+    list.render();
+    expect(container.querySelectorAll('.channel-main .channel-item')).toHaveLength(3);
+    expect(titles(shown[shown.length - 1])).toEqual(['Program A', 'Program B']);
+
+    const main = container.querySelector<HTMLElement>('.channel-main')!;
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 88 });
+    list.render(false);
+    expect(container.querySelectorAll('.channel-main .channel-item')).toHaveLength(3);
+    expect(titles(shown[shown.length - 1])).toEqual(['Program A']);
+  });
+
+  it('sends nothing while the list is being edited', () => {
+    list.render();
+    list.enterEditMode('builtin:all');
+    expect(list.isEditing).toBe(true);
+    expect(shown[shown.length - 1]).toEqual([]);
+  });
+
+  it('sends the preview with the rows, in one surface', async () => {
+    list.render();
+    const preview = { source: null, text: { title: 'Program D', description: '' } };
+    list.showPreviewTranslations([preview]);
+    expect(titles(shown[shown.length - 1])).toEqual(['Program A', 'Program B', 'Program D']);
+    hint()!.click();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(aiMock.translate).toHaveBeenCalledTimes(2);
+  });
+
+  it('marks only a title the translation changed', async () => {
+    list.render();
+    hint()!.click();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(nowLine('a')?.textContent).toBe('Programm A');
+    expect(nowLine('a')?.querySelector('.ai-icon.is-title-mark')).not.toBeNull();
+    expect(nowLine('b')?.textContent).toBe('Program B');
+    expect(nowLine('b')?.querySelector('.ai-icon')).toBeNull();
+  });
+
+  it('offers translation in the preview legend, and its hint turns it over without taking focus', () => {
+    list.render();
+    expect(hint()?.textContent?.trim()).toBe('Translate program info with AI');
+    expect(hint()?.hasAttribute('data-focusable')).toBe(false);
+    hint()!.click();
+    expect(ProgramTranslation.active).toBe(true);
+    expect(hint()?.textContent?.trim()).toBe('Show original');
+    hint()!.click();
+    expect(ProgramTranslation.active).toBe(false);
+    expect(hint()?.textContent?.trim()).toBe('Translate program info with AI');
+  });
+
+  it('offers no translation when nothing shown could be translated', () => {
+    aiMock.ready = false;
+    list.render();
+    expect(container.querySelector('.preview-list-hints')).not.toBeNull();
+    expect(hint()).toBeNull();
   });
 });

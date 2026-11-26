@@ -74,7 +74,7 @@
 .live-preview-favorite:hover {
   border-color: var(--focus-ring) !important;
   background: rgba(255, 255, 255, .16);
-  box-shadow: 0 0 12px var(--accent-glow);
+  box-shadow: 0 0 12px var(--focus-glow);
   transform: none;
 }
 
@@ -157,7 +157,7 @@
 .live-preview-controls .live-preview-button.focused {
   border-color: var(--focus-ring) !important;
   background: rgba(255, 255, 255, .16);
-  box-shadow: 0 0 12px var(--accent-glow);
+  box-shadow: 0 0 12px var(--focus-glow);
   transform: none;
 }
 
@@ -190,6 +190,12 @@
   max-height: 2.4em;
   overflow: hidden;
   overflow-wrap: break-word;
+}
+
+/* The title's AI mark grows with the title, as the label's mark does with its text. */
+.live-preview-title .ai-icon.is-title-mark {
+  font-size: inherit;
+  vertical-align: -0.15em;
 }
 
 .live-preview-schedule {

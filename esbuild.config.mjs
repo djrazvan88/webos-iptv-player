@@ -64,7 +64,9 @@ cpSync('assets/group-icons', 'dist/assets/group-icons', { recursive: true });
 cpSync('assets/icons', 'dist/assets/icons', { recursive: true });
 // Optional, local-only backup addresses (gitignored); see src/services/config-backup.ts.
 rmSync('dist/ha-backup.json', { force: true });
+// Without one, ship empty addresses so the boot read finds a file instead of a 404.
 if (existsSync('ha-backup.json')) cpSync('ha-backup.json', 'dist/ha-backup.json');
+else writeFileSync('dist/ha-backup.json', JSON.stringify({ restoreUrl: '', webhookUrl: '' }) + '\n');
 
 // Main app bundle — playback libraries remain separate. Shaka is shipped as a
 // lazy TV bundle for Widevine and is also used by the desktop preview.
@@ -77,7 +79,7 @@ const define = {
 };
 // Target Chromium 53 — the engine on webOS 4. This down-levels newer
 // syntax (`?.`, `??`, etc.) which would otherwise fail to parse on
-// older TVs and leave the app stuck on the loading screen.
+// older TVs and leave the app on a blank screen.
 const TARGET = ['chrome53'];
 
 // Shared config for the main app bundle (src/app.ts). The shipped build and

@@ -8,25 +8,33 @@
 //   channel-list.png   channel list (the README hero)
 //   live-preview.png   Pastel Latte live preview with the Mute hint focused
 //   recently-watched.png  mixed live and resumable catch-up history
-//   epg-guide.png      three-pane program guide, with catch-up resume markers
+//   epg-guide.png      three-pane program guide, with catch-up resume markers and
+//                      three earlier programs' info shown as AI translations
 //   epg-catchup-resume.png  the Resume / Start Over / Cancel resume prompt
 //   settings.png       settings incl. LAN setup QR and manual pairing
-//   themes.png         Settings Appearance section with the theme picker
+//   themes.png         theme picker on a custom theme made in the editor
 //   reminder-manager.png  date-grouped upcoming reminders with removal controls
 //   parental-controls.png  lock manager — Live groups on Xtream accounts, Suggested
 //                      adult groups, and a locked group with one channel set separately
 //   setup-page.png     authorized LAN setup page for a phone or laptop
 //   player.png         playback overlays: channel switcher + action menu
-//   channel-info.png   channel info bar (the OSD) — live DVR (timeshift) view
+//   channel-info.png   channel info bar (the OSD) — live DVR (timeshift) view,
+//                      scrubbing back with a seek-bar preview frame
 //   subtitles.png      self-rendered WebVTT cues — ::cue colors + positioning
 //   subtitle-search.png  online subtitle search overlay — provider-labeled results
 //                      with the right-aligned download-count badge
 //   movies.png         Movies section — cinematic hero + content rails, with the
 //                      account-switcher dropdown open (picks the active Xtream account)
-//   movie-detail.png   Movie detail — plot/cast/rating + Resume / Play
-//   series-detail.png  Series detail — season selector + episode list
+//   movie-detail.png   Movie detail — plot/cast/rating + Resume / Play, and the
+//                      round actions with Add to Watchlist's name slid out; the
+//                      plot is an AI translation, so Translate reads Show original
+//   series-detail.png  Series detail — season selector + episode list, with
+//                      a watched episode above a resumable one
 //   search.png         unified Search — Channels · Movies · Series results,
 //                      with the recent-searches dropdown over them
+//
+// The two AI shots talk to a fake OpenAI-compatible server inside this script;
+// every other shot runs with AI features off.
 //
 // Nothing here ships in the app or the .ipk; it is a dev-only tool.
 
@@ -160,7 +168,8 @@ const HEALTH_FIXTURE = [
   { index: 2, status: 'healthy', consecutiveFailures: 0, latencyMs: 180 },
 ];
 // The hero channel advertises catch-up (time-shift), so its already-aired
-// programs can carry resume markers in the guide (epg-catchup-resume shot).
+// programs can carry resume markers in the guide (epg-catchup-resume shot), and
+// publishes seek-bar preview frames (channel-info shot).
 const CATCHUP_IDS = new Set(['ch0']);
 
 function m3u(slice, withTvg) {
@@ -168,6 +177,7 @@ function m3u(slice, withTvg) {
   for (const ch of slice) {
     const cu = CATCHUP_IDS.has(ch.id)
       ? ` catchup="default" catchup-source="https://demo.local/timeshift/${ch.id}.m3u8?start={utc}&end={utcend}" catchup-days="7"`
+        + ` seek_preview="https://demo.local/preview/${ch.id}/{utc}.jpg"`
       : '';
     lines.push(`#EXTINF:-1 tvg-id="${ch.id}" group-title="${ch.group}"${cu},${ch.name}`);
     lines.push(`https://demo.local/stream/${ch.id}.m3u8`);
@@ -205,6 +215,16 @@ const MASTER_HLS = [
   'video.m3u8',
 ].join('\n');
 
+// A variant ladder for the menu collage, so its Video Quality row shows.
+const MASTER_HLS_LADDER = MASTER_HLS.replace(/#EXT-X-STREAM-INF:.*\n[^\n]*$/, [
+  ['3840x2160', 16000000, 'video-2160.m3u8'],
+  ['1920x1080', 6000000, 'video-1080.m3u8'],
+  ['1280x720', 3000000, 'video-720.m3u8'],
+  ['854x480', 1500000, 'video-480.m3u8'],
+].map(([resolution, bandwidth, uri]) =>
+  `#EXT-X-STREAM-INF:BANDWIDTH=${bandwidth},RESOLUTION=${resolution},` +
+  `CODECS="avc1.640028,mp4a.40.2",AUDIO="aud",SUBTITLES="sub"\n${uri}`).join('\n'));
+
 // Feature-rich variant for the channel-info OSD shot — 4K HDR Dolby Vision, Dolby
 // Digital+ Atmos (default audio gets CHANNELS="16/JOC"), 60fps.
 const MASTER_HLS_RICH = MASTER_HLS
@@ -222,13 +242,14 @@ const EMPTY_LIVE = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-
 
 // Subtitle cues — each carries its own positioning (the VTTCue props applyCueSettings
 // sets; line is a % → snapToLines:false) and a <c.class> color, so one frame shows
-// ::cue colors + positioning.
+// ::cue colors + positioning. The vertical cue's size keeps its box clear of the
+// bottom line, which would otherwise push the Default cue up.
 const SUBTITLE_CUES = [
   { text: '<c.cyan>Top center</c> · line:6%', line: 6, snapToLines: false, position: 50, align: 'center' },
-  { text: '<c.yellow>Left</c> · position:5% align:start', line: 32, snapToLines: false, position: 5, align: 'start' },
-  { text: '<c.green>Right</c> · position:95% align:end', line: 50, snapToLines: false, position: 95, align: 'end' },
-  { text: '<c.magenta>Narrow box</c> · size:38%', line: 70, snapToLines: false, position: 50, align: 'center', size: 38 },
-  { text: '<c.blue>竖排字幕</c>', vertical: 'rl', line: 12, snapToLines: false, position: 88 },
+  { text: '<c.yellow>Left</c> · position:2% align:start', line: 30, snapToLines: false, position: 2, align: 'start' },
+  { text: '<c.green>Right</c> · position:95% align:end', line: 47, snapToLines: false, position: 95, align: 'end' },
+  { text: '<c.magenta>Narrow box</c> · size:38%', line: 66, snapToLines: false, position: 50, align: 'center', size: 38 },
+  { text: '<c.blue>竖排字幕</c>', vertical: 'rl', line: 12, snapToLines: false, position: 69, size: 22 },
   { text: '<c.red>Default</c> — no settings (bottom center)' },
 ];
 
@@ -273,6 +294,21 @@ const catTitle = (i) => `${ADJ[i % ADJ.length]} ${NOUN[(i * 7 + 3 + Math.floor(i
 const hueFor = (i) => (i * 47 + 200) % 360;
 const XT_BASE = 'http://xtream.local:8080';
 const poster = (hue) => `${XT_BASE}/img/p.svg?h=${hue}`;
+const backdrop = (hue) => `${XT_BASE}/img/b.svg?h=${hue}`;
+
+// A title's backdrop: the live preview's dusk skyline (LIVE_PREVIEW_POSTER).
+// Series hue-rotate it by their own hue; movies share one blue grade.
+const MOVIE_BACKDROP = -1;
+function backdropSvg(hue) {
+  const svg = decodeURIComponent(LIVE_PREVIEW_POSTER.slice(LIVE_PREVIEW_POSTER.indexOf(',') + 1));
+  const open = svg.indexOf('>', svg.indexOf('<svg')) + 1;
+  const close = svg.lastIndexOf('</svg>');
+  const body = svg.slice(open, close);
+  const graded = hue === MOVIE_BACKDROP
+    ? `${body}<rect width="1280" height="720" fill="#2f6bff" opacity=".55" style="mix-blend-mode:color"/>`
+    : `<filter id="tint"><feColorMatrix type="hueRotate" values="${hue}"/></filter><g filter="url(#tint)">${body}</g>`;
+  return svg.slice(0, open) + graded + svg.slice(close);
+}
 
 function posterSvg(hue) {
   const h2 = (hue + 45) % 360;
@@ -326,6 +362,7 @@ function playerApiJson(url) {
         plot: PLOTS[n % PLOTS.length], cast: CAST, director: DIRECTORS[n % DIRECTORS.length],
         genre: catName(VOD_CATS, m.category_id), releasedate: `${2014 + (n % 11)}-06-12`,
         duration_secs: 5400 + (n % 4) * 900, movie_image: poster(m.hue), cover_big: poster(m.hue),
+        backdrop_path: [backdrop(MOVIE_BACKDROP)],
       } };
     }
     case 'get_series_categories':
@@ -353,6 +390,7 @@ function playerApiJson(url) {
           releasedate: `${2017 + (n % 8)}-09-18`,
           episode_run_time: [42 + (n % 4) * 6],
           cover: poster(s.hue),
+          backdrop_path: [backdrop(s.hue)],
           rating: `${7 + (n % 3)}.0`,
         },
         episodes: { 1: mkEps(1, 8), 2: mkEps(2, 6) },
@@ -368,7 +406,13 @@ function playerApiJson(url) {
 const RESUME_SEED = {
   'demo-xtream|vod|100': { accountId: 'demo-xtream', kind: 'vod', itemId: '100', name: MOVIES[0].name, poster: poster(MOVIES[0].hue), ext: 'mp4', position: 1830, duration: 5400, updatedAt: NOW - 3 * HOUR },
   'demo-xtream|vod|101': { accountId: 'demo-xtream', kind: 'vod', itemId: '101', name: MOVIES[1].name, poster: poster(MOVIES[1].hue), ext: 'mp4', position: 900, duration: 6300, updatedAt: NOW - 26 * HOUR },
-  'demo-xtream|episode|50011': { accountId: 'demo-xtream', kind: 'episode', itemId: '50011', name: `${SERIESES[0].name} — S1E1`, poster: poster(SERIESES[0].hue), ext: 'mp4', position: 600, duration: 2700, updatedAt: NOW - 5 * HOUR },
+  'demo-xtream|episode|50012': { accountId: 'demo-xtream', kind: 'episode', itemId: '50012', name: `${SERIESES[0].name} — S1E2`, poster: poster(SERIESES[0].hue), ext: 'mp4', position: 600, duration: 2700, updatedAt: NOW - 5 * HOUR, season: 1, episode: 2, categoryId: SERIESES[0].category_id, watchlistOwner: { kind: 'series', itemId: SERIESES[0].series_id, name: SERIESES[0].name, poster: poster(SERIESES[0].hue) } },
+};
+
+// The episode before the resumed one is marked watched, so the series detail
+// shows a Watched badge and check mark above the Resume row.
+const MARK_SEED = {
+  'demo-xtream|episode|50011': { accountId: 'demo-xtream', kind: 'episode', itemId: '50011', watched: true, updatedAt: NOW - 24 * HOUR },
 };
 
 // ---------------------------------------------------------------------------
@@ -442,9 +486,9 @@ const REMINDER_MANAGER = [
 const CATCHUP_URL = `https://demo.local/stream/${CHANNELS[0].id}.m3u8`;
 const CATCHUP_PROGRESS = [
   // "The Garden Show" 20:00–21:00 — watched to the end.
-  { progStart: at(20), progEnd: at(21), position: 3600, duration: 3600, completed: true, updatedAt: NOW - 80 * 60_000 },
+  { progStart: at(20), progEnd: at(21), title: 'The Garden Show', position: 3600, duration: 3600, completed: true, updatedAt: NOW - 80 * 60_000 },
   // "The Evening Debate" 21:00–22:00 — ~25 min in (42%).
-  { progStart: at(21), progEnd: at(22), position: 1500, duration: 3600, completed: false, updatedAt: NOW - 40 * 60_000 },
+  { progStart: at(21), progEnd: at(22), title: 'The Evening Debate', position: 1500, duration: 3600, completed: false, updatedAt: NOW - 40 * 60_000 },
 ];
 
 function epgXml() {
@@ -473,6 +517,32 @@ function epgXml() {
 }
 
 const EPG_XML = epgXml();
+
+// What the fake AI server answers for the AI shots: three of the hero
+// channel's early programs and movie 100's plot in Simplified Chinese.
+const AI_TRANSLATIONS = {
+  'Country Escapes': '田园寻居',
+  'A couple search for their dream rural home with a generous budget and a long wish list.':
+    '一对夫妇带着充裕的预算和一长串心愿清单，寻找梦想中的乡间住宅。',
+  'Brain Game': '头脑竞技',
+  'Quiz show in which contestants try to find the most obscure correct answers.':
+    '益智问答节目，参赛者要设法找出最冷门的正确答案。',
+  'Evening News': '晚间新闻',
+  'The latest national and international news, plus sport and weather.': '最新国内外新闻，以及体育和天气资讯。',
+  [PLOTS[0]]: '一次例行交货出了差错，一名不情不愿的快递员被卷入一场席卷全城的阴谋。',
+};
+
+// The capability probe's prompt in src/services/llm/llm-service.ts.
+const AI_PROBE_PROMPT = 'Return ok=true and word="bravo".';
+
+// Answers like the model would: each "[T1] title" / "[D1] description" line
+// back with its tag, translated when AI_TRANSLATIONS has it, else unchanged.
+function aiReply(user) {
+  return user.split('\n').map((line) => {
+    const [, tag, text] = /^(\[[TD]\d+\]) (.*)$/.exec(line);
+    return `${tag} ${AI_TRANSLATIONS[text] ?? text}`;
+  }).join('\n');
+}
 
 // Two demo uploaded playlists for the settings screenshot.
 const UPLOADS = [
@@ -561,6 +631,8 @@ async function setupPage(page, {
   recently = false,
   reminderManager = false,
   customization = false,
+  // AI on, against the fake server.
+  ai = false,
 } = {}) {
   // Freeze the clock before any app code runs (real timers keep working).
   await page.addInitScript((fixed) => {
@@ -582,9 +654,19 @@ async function setupPage(page, {
   // picks which account drives Movies / Series / Search). Their get.php resolves
   // to the full channel set; the first account (My Xtream) is the active one.
   await page.addInitScript(({ favs, playlists }) => {
+    // Favorites are keyed by channelKey, an FNV-1a hash of the stream URL.
+    const channelKey = (url) => {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < url.length; i++) {
+        h ^= url.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    };
     localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
-    localStorage.setItem('iptv_epg_url', JSON.stringify('https://demo.local/epg.xml'));
-    localStorage.setItem('iptv_favorites', JSON.stringify(favs));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'https://demo.local/epg.xml', playlistIds: [] }]));
+    localStorage.setItem('iptv_favorites',
+      JSON.stringify(favs.map(id => channelKey(`https://demo.local/stream/${id}.m3u8`))));
   }, {
     favs: FAVORITE_IDS,
     playlists: xtream
@@ -593,8 +675,8 @@ async function setupPage(page, {
           { id: 'demo-xtream-2', name: 'Backup Xtream', url: 'http://backup.xtream.local:8080', source: 'xtream', xtream: { username: 'demo2', password: 'demo2' } },
         ]
       : [
-          { name: 'Playlist 1', url: 'https://demo.local/playlist1.m3u' },
-          { name: 'Playlist 2', url: 'https://demo.local/playlist2.m3u' },
+          { id: 'demo-1', name: 'Playlist 1', url: 'https://demo.local/playlist1.m3u' },
+          { id: 'demo-2', name: 'Playlist 2', url: 'https://demo.local/playlist2.m3u' },
         ],
   });
 
@@ -685,7 +767,10 @@ async function setupPage(page, {
   // Seed a few resume points so the Movies/Series "Continue Watching" rails and
   // the detail "Resume" action render (Xtream shots only).
   if (xtream) {
-    await page.addInitScript((seed) => localStorage.setItem('iptv_resume', JSON.stringify(seed)), RESUME_SEED);
+    await page.addInitScript(({ resume, marks }) => {
+      localStorage.setItem('iptv_resume', JSON.stringify(resume));
+      localStorage.setItem('iptv_catalog_marks', JSON.stringify(marks));
+    }, { resume: RESUME_SEED, marks: MARK_SEED });
   }
 
   // Configure the online-subtitle providers (keys/creds so all three are enabled)
@@ -711,6 +796,26 @@ async function setupPage(page, {
     await page.route('https://api.opensubtitles.com/**', json(OS_SUBS_JSON));
     await page.route('https://api.subdl.com/**', json(SUBDL_SUBS_JSON));
     await page.route('https://api.assrt.net/**', json(ASSRT_SUBS_JSON));
+  }
+
+  if (ai) {
+    await page.addInitScript(() => {
+      localStorage.setItem('iptv_llm', JSON.stringify({
+        enabled: true,
+        baseUrl: 'http://ai.demo.local/v1',
+        model: 'demo',
+      }));
+    });
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+    await page.route('http://ai.demo.local/v1/chat/completions', (route) => {
+      if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+      const { messages } = JSON.parse(route.request().postData() || '{}');
+      const user = messages.find((m) => m.role === 'user')?.content || '';
+      // The app checks what the server supports before its first request.
+      const content = user === AI_PROBE_PROMPT ? '{"ok":true,"word":"bravo"}' : aiReply(user);
+      return route.fulfill({ status: 200, headers: cors, contentType: 'application/json',
+        body: JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }) });
+    });
   }
 
   // Fake the Luna service bus so the LAN service "runs" (settings QR).
@@ -754,9 +859,11 @@ async function setupPage(page, {
       route.fulfill({ status: 200, contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(playerApiJson(route.request().url())) }));
     await page.route('**/img/**', (route) => {
-      const hue = Number(new URL(route.request().url()).searchParams.get('h') || '210');
+      const url = new URL(route.request().url());
+      const hue = Number(url.searchParams.get('h') || '210');
       route.fulfill({ status: 200, contentType: 'image/svg+xml',
-        headers: { 'access-control-allow-origin': '*' }, body: posterSvg(hue) });
+        headers: { 'access-control-allow-origin': '*' },
+        body: url.pathname.endsWith('/b.svg') ? backdropSvg(hue) : posterSvg(hue) });
     });
   }
   // By default abort the played channel's stream — the list/OSD shots don't need
@@ -790,7 +897,7 @@ async function setupPage(page, {
 }
 
 // Dispatch a webOS remote keycode (colored buttons aren't real keyboard keys).
-const KEY = { RED: 403, GREEN: 404, YELLOW: 405, BLUE: 406 };
+const KEY = { RED: 403, GREEN: 404, YELLOW: 405, BLUE: 406, BACK: 461 };
 async function remote(page, keyCode) {
   await page.evaluate((kc) => document.dispatchEvent(
     new KeyboardEvent('keydown', { keyCode: kc, bubbles: true })), keyCode);
@@ -932,7 +1039,7 @@ try {
 
   // 1b) Live Preview — Pastel Latte with the Mute control focused and its hint visible.
   {
-    const { context, page } = await newPage({ fakeStream: true });
+    const { context, page } = await newPage({ fakeStream: true, ai: true });
     await page.addInitScript(() => {
       localStorage.setItem('iptv_theme', JSON.stringify('pastel-latte'));
       localStorage.setItem('iptv_live_preview', JSON.stringify(true));
@@ -943,6 +1050,7 @@ try {
     await remote(page, 39); // RIGHT -> focus Mute and show its hint
     await page.locator('[data-preview-action="mute"].focused').waitFor({ state: 'visible' });
     await page.locator('.live-preview-legend').waitFor({ state: 'visible' });
+    await page.locator('.preview-list-hints [data-live-translate]').waitFor({ state: 'visible' });
     await page.locator('#video-player').evaluate((video, poster) => {
       video.poster = poster;
       video.style.objectFit = 'cover';
@@ -983,7 +1091,9 @@ try {
   //    and a "Resume" badge + progress bar on a partly-watched one. Focus the
   //    partly-watched row so the markers and the live row below are centered.
   {
-    const { context, page } = await newPage({ catchup: true });
+    const { context, page } = await newPage({ catchup: true, ai: true });
+    // Green turns translation on for every program in view; only 16:00,
+    // 17:15, and 18:00 come back changed, so only they are labeled.
     await gotoChannels(page, base);
     await remote(page, KEY.RED); // open EPG
     await page.locator('#view-epg').waitFor({ state: 'visible' });
@@ -991,6 +1101,13 @@ try {
     await page.locator('.epg-catchup-badge').first().waitFor({ state: 'visible', timeout: 10_000 });
     await remote(page, 39); // RIGHT → focus the programmes column (first row)
     for (let n = 0; n < 6; n++) await remote(page, 40); // DOWN → "The Evening Debate" (21:00, Resume)
+    await remote(page, KEY.GREEN); // translate what's in view
+    // Every row in view reads "Translating…" until the one reply lands.
+    await page.waitForFunction(() => {
+      const labels = document.querySelectorAll('#epg-programmes .program-translation-label');
+      return labels.length === 3 && Array.from(labels).every((l) => l.textContent.includes('AI translation'));
+    });
+    await page.locator('#view-epg .epg-hints [data-epg-translate]', { hasText: 'Show original' }).waitFor();
     await page.waitForTimeout(300);
     await clearToasts(page);
     await page.waitForTimeout(400);
@@ -1047,10 +1164,34 @@ try {
     const picker = page.locator('.theme-swatch-grid');
     await picker.waitFor({ state: 'attached' });
     await picker.evaluate((el) => el.parentElement?.scrollIntoView({ block: 'start' }));
-    await page.locator('.theme-swatch[data-theme-id="midnight"]').click();
+    // Make a custom theme in the editor: deep teal with a coral accent.
+    await page.locator('[data-theme-new]').click();
+    for (const [seed, hex] of [['accent', 'FF7A59'], ['background', '0B1416']]) {
+      await page.locator(`.theme-editor [data-color-seed="${seed}"]`).click();
+      const input = page.locator('[data-theme-hex]');
+      await input.click();
+      await input.fill(hex);
+      await input.press('Enter');
+      await remote(page, KEY.BACK);
+    }
+    await page.locator('[data-theme-save]').click();
+    await page.locator('.theme-editor-host').waitFor({ state: 'hidden' });
+    await page.locator('.theme-swatch[data-theme-id^="custom-"]').click();
     await picker.waitFor({ state: 'visible' });
     await clearToasts(page);
     await page.waitForTimeout(400);
+    // Start at the second row so the last row, with the OLED and custom
+    // themes, fits whole; the pointer leaves so no swatch shows hover.
+    await page.mouse.move(1900, 1070);
+    await picker.evaluate((el) => {
+      const scroller = el.closest('.settings-scroll');
+      const columns = getComputedStyle(el).gridTemplateColumns.split(' ').length;
+      const row2 = el.children[columns];
+      if (!scroller || !row2) return;
+      scroller.style.scrollBehavior = 'auto';
+      scroller.scrollTop += row2.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
+    });
+    await page.waitForTimeout(200);
     await shoot(page, 'themes.png');
     console.log('  themes.png');
     await context.close();
@@ -1074,7 +1215,7 @@ try {
 
   // 3c2) Parental controls — Live on two Xtream accounts (Live / Movies / Series
   //      toggle, account avatar, playlist column). Two adult-named groups show
-  //      the Suggested marker and the "Lock suggested groups" row; Movies is
+  //      the Suggested marker and the "Review groups to lock" row; Movies is
   //      locked with one channel set separately.
   {
     const { context, page } = await newPage({ xtream: true });
@@ -1197,6 +1338,8 @@ try {
   // 4) Playback overlays — grouped channel switcher (left) + action menu (right), no OSD.
   {
     const { context, page } = await newPage({ fakeStream: true, recently: true });
+    await page.route(/\/stream\/ch\d+\.m3u8(?:[?#]|$)/, fulfill(MASTER_HLS_LADDER, 'application/vnd.apple.mpegurl'));
+    await page.addInitScript(() => localStorage.setItem('iptv_video_quality', JSON.stringify('max2160')));
     await gotoChannels(page, base, { health: true });
     await page.keyboard.press('Enter');
     await page.locator('#player-osd .osd-programme-title').waitFor({ state: 'visible' });
@@ -1216,6 +1359,8 @@ try {
       '#player-menu .menu-item[data-menu-action="__subs_open__"] .menu-item-value',
       { hasText: 'English' },
     ).waitFor({ state: 'visible' });
+    await page.locator('#player-menu .menu-item[data-menu-action="__quality_open__"]')
+      .waitFor({ state: 'visible' });
     // Then open the sidebar; the menu's content persists and is forced back on below.
     await page.keyboard.press('ArrowLeft');  // hide menu...
     await page.keyboard.press('ArrowLeft');  // ...open the channel switcher
@@ -1253,8 +1398,9 @@ try {
   }
 
   // 5) Channel info bar (the OSD) — the live DVR (timeshift) view: rewound ~2 min
-  //    behind the live edge (scrubber, "behind live" offset, LIVE control), driven
-  //    by the feature-rich master so the stream-info pills all show.
+  //    behind the live edge (scrubber, "behind live" offset, LIVE control) and
+  //    scrubbing back with a seek-bar preview frame, driven by the feature-rich
+  //    master so the stream-info pills all show.
   {
     const { context, page } = await newPage({ fakeStream: true });
     // (screenshot-only) A live stream reports duration Infinity; give it a large
@@ -1270,6 +1416,8 @@ try {
       });
     });
     await page.route(/\/stream\/ch\d+\.m3u8(?:[?#]|$)/, fulfill(MASTER_HLS_RICH, 'application/vnd.apple.mpegurl'));
+    await page.route('**/preview/**', fulfill(
+      decodeURIComponent(LIVE_PREVIEW_POSTER.slice(LIVE_PREVIEW_POSTER.indexOf(',') + 1)), 'image/svg+xml'));
     await gotoChannels(page, base);
     await page.keyboard.press('Enter');
     await page.locator('#player-osd .osd-programme-title').waitFor({ state: 'visible' });
@@ -1285,7 +1433,16 @@ try {
       }
       const vp = document.getElementById('view-player');
       if (vp) vp.style.background = bg;
+      // Hold the pending scrub open: drop the seek-commit timer
+      // (CONFIG.PLAYER.SEEK_COMMIT_DELAY), which would seek the pinned playhead.
+      const realSetTimeout = window.setTimeout;
+      window.setTimeout = (fn, ms, ...args) => (ms === 800 ? 0 : realSetTimeout(fn, ms, ...args));
     }, frameGradient('60% 32%'));
+    // Scrub back 30 s (the frozen clock keeps every press on the 10 s step): a
+    // ghost knob at -2:30 with the server's preview frame above it, kept near
+    // the live edge so the bubble hides as little of the info row as it can.
+    for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft');
+    await page.locator('#player-osd .osd-scrub-image').waitFor({ state: 'visible' });
     await clearToasts(page);
     await page.waitForTimeout(400);
     await shoot(page, 'channel-info.png');
@@ -1438,8 +1595,10 @@ try {
 
   // 9) Movie detail — plot/cast/genre/duration + Resume / Play, opened from the
   //    first (Continue Watching) poster, which carries a seeded resume point.
+  //    Focus moves on to the first round action, so its name slides out, after
+  //    Translate turned the plot into Chinese.
   {
-    const { context, page } = await newPage({ xtream: true });
+    const { context, page } = await newPage({ xtream: true, ai: true });
     await gotoChannels(page, base);
     await enterTab(page, 'movies');
     const movieTile = page.locator('#view-movies .catalog-tile[data-item-id="100"]').first();
@@ -1448,6 +1607,17 @@ try {
     await movieTile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
     await page.keyboard.press('Enter'); // open the focused movie's detail
     await page.locator('#view-movies .movies-detail .detail-plot').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.keyboard.press('ArrowRight'); // Play from start
+    await page.keyboard.press('ArrowRight'); // Add to Watchlist
+    for (let n = 0; n < 3; n++) await page.keyboard.press('ArrowRight'); // Watched, Hide, Translate
+    await page.locator('#view-movies .detail-icon-btn[data-key="translate"].focused').waitFor({ state: 'visible' });
+    await page.keyboard.press('Enter'); // translate the plot
+    // The label reads "Translating…" until the reply lands.
+    await page.waitForFunction(() => /[\u4e00-\u9fff]/.test(document.querySelector('#view-movies .detail-plot')?.textContent || ''),
+      null, { timeout: 15_000 });
+    await page.locator('#view-movies .detail-icon-btn[data-key="translate"][aria-label="Show original"]').waitFor();
+    for (let n = 0; n < 3; n++) await page.keyboard.press('ArrowLeft'); // back to Add to Watchlist
+    await page.locator('#view-movies .detail-icon-btn[data-key="watchlist"].focused').waitFor({ state: 'visible' });
     await page.waitForTimeout(600);
     await clearToasts(page);
     await shoot(page, 'movie-detail.png');

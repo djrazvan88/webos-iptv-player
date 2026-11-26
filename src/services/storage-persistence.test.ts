@@ -9,6 +9,7 @@ import type {
   ResumeEntry,
   WatchlistEntry,
 } from '../types';
+import { CONFIG } from '../config';
 import { loadUserRecords } from './idb-user-data';
 import { StorageService } from './storage-service';
 
@@ -74,6 +75,8 @@ describe('StorageService IndexedDB migration', () => {
       ch1: { off: false, name: 'Track 2', lang: 'l2' },
     }));
     localStorage.setItem('iptv_subtitle_offsets', JSON.stringify({ ch1: 1.5 }));
+    localStorage.setItem('iptv_aspect_ratios', JSON.stringify({ ch1: 'zoom' }));
+    localStorage.setItem('iptv_quality_picks', JSON.stringify({ ch1: 'tier:720:3000000', ch2: 'bad' }));
     localStorage.setItem('iptv_resume', JSON.stringify({ 'x1|vod|10': resume }));
     localStorage.setItem('iptv_watchlist', JSON.stringify({ 'x1|vod|10': watch }));
     localStorage.setItem('iptv_online_sub_picks', JSON.stringify({
@@ -104,6 +107,9 @@ describe('StorageService IndexedDB migration', () => {
       lang: 'l2',
     });
     expect(StorageService.getSubtitleOffset('ch1')).toBe(1.5);
+    expect(StorageService.getAspectRatio('ch1')).toBe('zoom');
+    expect(StorageService.getQualityOverride('ch1')).toEqual({ height: 720, bandwidth: 3000000 });
+    expect(StorageService.getQualityOverride('ch2')).toBeNull();
     expect(StorageService.getResume('x1', 'vod', '10')).toEqual(resume);
     expect(StorageService.getWatchlist('x1', 'vod')).toEqual([watch]);
     expect(StorageService.getCatchupProgress('ch1', 5_000)).toEqual({
@@ -126,6 +132,8 @@ describe('StorageService IndexedDB migration', () => {
       'audio_prefs',
       'subtitle_prefs',
       'subtitle_offsets',
+      'aspect_ratios',
+      'quality_picks',
       'resume',
       'watchlist',
       'online_sub_picks',
@@ -214,8 +222,11 @@ describe('StorageService IndexedDB migration', () => {
       pin: null,
       concealMode: 'show-locked',
       unlockDuration: 'once',
-      groupRules: { g1: true },
+      groupRules: { g1: 'protect' },
+      approvedSources: [],
       itemRules: {},
+      dismissedSuggestions: [],
+      aiSuggestions: {},
     });
     vi.resetModules();
     const { StorageService: Stored } = await import('./storage-service');
@@ -340,6 +351,137 @@ describe('StorageService IndexedDB migration', () => {
     vi.resetModules();
     const { StorageService: Cleared } = await import('./storage-service');
     await Cleared.clearUserData();
+  });
+
+  it('persists a Video quality pick and drops it when it follows the setting', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const { StorageService: First } = await import('./storage-service');
+    await First.init();
+    await First.clearUserData();
+    await First.init();
+    First.setQualityOverride('ch1', { height: 720, bandwidth: 3000000 });
+    First.setQualityOverride('ch2', 'auto');
+    First.setQualityOverride('ch2', null);
+    await First.flush();
+
+    vi.resetModules();
+    const { StorageService: Relaunched } = await import('./storage-service');
+    await Relaunched.init();
+    expect(Relaunched.getQualityOverride('ch1')).toEqual({ height: 720, bandwidth: 3000000 });
+    expect(Relaunched.getQualityOverride('ch2')).toBeNull();
+    await Relaunched.clearUserData();
+  });
+
+  it('persists watched and hidden marks and drops a mark with neither flag', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const { StorageService: First } = await import('./storage-service');
+    await First.init();
+    await First.clearUserData();
+    await First.init();
+    First.setResume(resumeEntry({ itemId: 'm1', position: 5990, duration: 6000 }));
+    // A duration this short (a growing EVENT playlist) can't tell the end.
+    First.setResume(resumeEntry({ itemId: 'm3', position: 5, duration: 10 }));
+    First.setCatalogMark('x1', 'series', 's1', { hidden: true });
+    First.setCatalogMark('x1', 'vod', 'm2', { watched: true });
+    First.setCatalogMark('x1', 'vod', 'm2', { watched: false });
+    First.setCatalogMarks('x1', 'episode', ['e1', 'e2', 'e3'], { watched: true });
+    First.setCatalogMarks('x1', 'episode', ['e2'], { watched: false });
+    await First.flush();
+
+    vi.resetModules();
+    const { StorageService: Relaunched } = await import('./storage-service');
+    await Relaunched.init();
+    expect(Relaunched.isWatched('x1', 'vod', 'm1')).toBe(true);
+    expect(Relaunched.catalogMarkIds('x1', 'series', 'hidden')).toEqual(new Set(['s1']));
+    expect(Relaunched.getCatalogMark('x1', 'vod', 'm2')).toBeNull();
+    expect(Relaunched.isWatched('x1', 'vod', 'm3')).toBe(false);
+    const keys = (await loadUserRecords('playback-progress')).map(item => item.key)
+      .filter(key => key.startsWith('mark:'));
+    expect(keys.sort()).toEqual(['mark:x1|episode|e1', 'mark:x1|episode|e3', 'mark:x1|series|s1', 'mark:x1|vod|m1']);
+    expect(Relaunched.catalogMarkIds('x1', 'episode', 'watched')).toEqual(new Set(['e1', 'e3']));
+    await Relaunched.clearUserData();
+  });
+
+  it('persists movie-file resume points, moves fallback ones in, and trims the oldest', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const { StorageService: First } = await import('./storage-service');
+    await First.init();
+    await First.clearUserData();
+    await First.init();
+    const point = (chKey: string, updatedAt: number) =>
+      ({ channelKey: chKey, position: 600, duration: 1800, updatedAt });
+    for (let i = 0; i < CONFIG.PLAYER.MOVIE_FILE_RESUME_MAX_ITEMS; i++) {
+      First.setChannelResume(point(`ch${String(i)}`, 1000 + i));
+    }
+    First.setChannelResume(point('ch-done', 1));
+    First.setChannelResume({ ...point('ch-done', 2), position: 1790 });
+    await First.flush();
+    localStorage.setItem('iptv_channel_resume', JSON.stringify({ 'ch-new': point('ch-new', 5000) }));
+
+    vi.resetModules();
+    const { StorageService: Relaunched } = await import('./storage-service');
+    await Relaunched.init();
+    expect(Relaunched.getChannelResume('ch-new')?.position).toBe(600);
+    expect(Relaunched.getChannelResume('ch1')?.position).toBe(600);
+    expect(Relaunched.getChannelResume('ch0')).toBeNull();
+    expect(Relaunched.getChannelResume('ch-done')).toBeNull();
+    expect(localStorage.getItem('iptv_channel_resume')).toBeNull();
+    await Relaunched.flush();
+    const keys = (await loadUserRecords('playback-progress')).map(item => item.key)
+      .filter(key => key.startsWith('channel-resume:'));
+    expect(keys).toHaveLength(CONFIG.PLAYER.MOVIE_FILE_RESUME_MAX_ITEMS);
+    expect(keys).not.toContain('channel-resume:ch0');
+
+    Relaunched.clearRecentlyWatched();
+    await Relaunched.flush();
+    expect((await loadUserRecords('playback-progress')).map(item => item.key)
+      .filter(key => key.startsWith('channel-resume:'))).toEqual([]);
+    await Relaunched.clearUserData();
+  });
+
+  it('moves marks saved while IndexedDB was unavailable into it', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const { StorageService: First } = await import('./storage-service');
+    await First.init();
+    await First.clearUserData();
+    localStorage.setItem('iptv_catalog_marks', JSON.stringify({
+      'x1|vod|m9': { accountId: 'x1', kind: 'vod', itemId: 'm9', watched: true, updatedAt: 1 },
+    }));
+    vi.resetModules();
+    const { StorageService: Relaunched } = await import('./storage-service');
+    await Relaunched.init();
+    expect(Relaunched.isWatched('x1', 'vod', 'm9')).toBe(true);
+    expect(localStorage.getItem('iptv_catalog_marks')).toBeNull();
+    const keys = (await loadUserRecords('playback-progress')).map(item => item.key);
+    expect(keys).toContain('mark:x1|vod|m9');
+    await Relaunched.clearUserData();
+  });
+
+  it('adds fallback marks to the ones IndexedDB already holds', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const { StorageService: First } = await import('./storage-service');
+    await First.init();
+    await First.clearUserData();
+    await First.init();
+    First.setCatalogMark('x1', 'vod', 'm1', { watched: true });
+    await First.flush();
+    localStorage.setItem('iptv_catalog_marks', JSON.stringify({
+      'x1|series|s2': { accountId: 'x1', kind: 'series', itemId: 's2', hidden: true, updatedAt: 2 },
+    }));
+    vi.resetModules();
+    const { StorageService: Relaunched } = await import('./storage-service');
+    await Relaunched.init();
+    expect(Relaunched.isWatched('x1', 'vod', 'm1')).toBe(true);
+    expect(Relaunched.isHidden('x1', 'series', 's2')).toBe(true);
+    const keys = (await loadUserRecords('playback-progress')).map(item => item.key)
+      .filter(key => key.startsWith('mark:'));
+    expect(keys.sort()).toEqual(['mark:x1|series|s2', 'mark:x1|vod|m1']);
+    await Relaunched.clearUserData();
   });
 
   it('persists resume evictions, list clears, and a refused Watchlist add', async () => {

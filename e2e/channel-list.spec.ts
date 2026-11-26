@@ -1,4 +1,5 @@
 import {
+  liveLoaded,
   test,
   expect,
   routePlaylist,
@@ -8,6 +9,8 @@ import {
   routeLiveManifest,
   measureRowTextFit,
   type Page,
+  settled,
+  scrollAndRender,
 } from './helpers';
 import { seedXtream } from './fixtures/xtream';
 
@@ -26,7 +29,7 @@ test('a malicious channel name from the playlist is escaped, not executed', asyn
   await seedPlaylist(page);
   await page.goto('/');
 
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator('.channel-main .channel-item')).toHaveCount(1);
 
   // The name is rendered as literal text, escaped...
@@ -40,7 +43,7 @@ test('the sidebar has no inline search magnifier or settings gear (moved to the 
   await routePlaylist(page, SEARCH_M3U);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator('#view-channels .search-icon')).toHaveCount(0);
   await expect(page.locator('#view-channels .channel-search')).toHaveCount(0);
   await expect(page.locator('#view-channels .settings-btn')).toHaveCount(0);
@@ -53,7 +56,7 @@ test('selecting a group filters the channel list', async ({ page }) => {
   await routePlaylist(page, SEARCH_M3U);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await expect(page.locator('.channel-main .channel-item')).toHaveCount(4);
 
   await page.locator('[data-group="source:News"]').click();
@@ -62,20 +65,20 @@ test('selecting a group filters the channel list', async ({ page }) => {
   await expect(page.locator('.channel-main')).not.toContainText('Delta Sports');
 });
 
-test('M3U-only Search (via the tab bar) filters channels into a vertical list', async ({ page }) => {
+test('M3U-only Search (via the tab bar) filters channels into the tile rail', async ({ page }) => {
   await routePlaylist(page, SEARCH_M3U);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'search');
   await expect(page.locator('.tab-bar-search.expanded')).toBeVisible();
   await page.locator('.tab-bar-search-input').fill('alpha');
-  // Channels-only, rendered as a vertical list (no poster rails).
-  await expect(page.locator('.search-channel-row')).toHaveCount(2);
+  // Channels-only, rendered as the same tile rail as an Xtream account's.
+  await expect(page.locator('.search-channel-rail .search-channel-tile')).toHaveCount(2);
   await expect(page.locator('#view-search')).toBeVisible();
   await expect(page.locator('.search-results')).toContainText('Alpha News');
-  await expect(page.locator('.catalog-rail')).toHaveCount(0);
+  await expect(page.locator('#view-search .catalog-rail')).toHaveCount(1);
 });
 
 test('M3U-only Search: a pointer click plays the channel', async ({ page }) => {
@@ -83,16 +86,16 @@ test('M3U-only Search: a pointer click plays the channel', async ({ page }) => {
   await routeLiveManifest(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'search');
   await expect(page.locator('.tab-bar-search.expanded')).toBeVisible();
   await page.locator('.tab-bar-search-input').fill('alpha');
-  await expect(page.locator('.search-channel-row')).toHaveCount(2);
+  await expect(page.locator('.search-channel-tile')).toHaveCount(2);
 
-  // Dispatch a click at the row's center, which the view activates by coordinate
-  // hit-test.
-  await page.locator('.search-channel-row').first().evaluate((el) => {
+  // Dispatch a click at the tile's center, which the view activates by
+  // coordinate hit-test.
+  await page.locator('.search-channel-tile').first().evaluate((el) => {
     const r = el.getBoundingClientRect();
     el.dispatchEvent(new MouseEvent('click', {
       clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true,
@@ -107,7 +110,7 @@ test('channel rows fit both text lines in their fixed box', async ({ page }) => 
   await routePlaylist(page, SEARCH_M3U);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const fit = await measureRowTextFit(
     page,
@@ -116,32 +119,6 @@ test('channel rows fit both text lines in their fixed box', async ({ page }) => 
     'channel-now',
   );
   expect(fit.needed).toBeLessThanOrEqual(fit.available);
-});
-
-// Each result section has its own scroll box, so a lone Channels list has to
-// fill the view rather than stop at the height a second section would need.
-test('M3U-only Search fills the view when Channels is the only section', async ({ page }) => {
-  const many = ['#EXTM3U'];
-  for (let i = 0; i < 12; i++) {
-    many.push(`#EXTINF:-1 group-title="News",Alpha ${i}`, `http://streams.example.com/${i}.m3u8`);
-  }
-  await routePlaylist(page, many.join('\n'));
-  await seedPlaylist(page);
-  await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
-
-  await enterTab(page, 'search');
-  await page.locator('.tab-bar-search-input').fill('alpha');
-  await expect(page.locator('#view-search')).toBeVisible();
-
-  const fill = await page.locator('.search-virtual-scroll').evaluate((el) => {
-    const view = el.closest('.search-view') as HTMLElement;
-    const available = view.clientHeight
-      - (el.getBoundingClientRect().top - view.getBoundingClientRect().top)
-      - parseFloat(getComputedStyle(view).paddingBottom);
-    return { height: el.getBoundingClientRect().height, available };
-  });
-  expect(fill.height).toBeGreaterThan(fill.available - 4);
 });
 
 test('the list follows the playing channel however it was tuned', async ({ page }) => {
@@ -154,7 +131,7 @@ test('the list follows the playing channel however it was tuned', async ({ page 
   await routeLiveManifest(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // Tune far down the list, so the virtualized window is centered on 123...
   await page.keyboard.press('1');
@@ -177,7 +154,7 @@ test('the list follows the playing channel however it was tuned', async ({ page 
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // And so does the list — not the row it was parked on before.
   const focused = page.locator('.channel-main .channel-item.focused');
@@ -295,7 +272,7 @@ test('direct channel entry scrolls the list to the tuned channel and keeps it on
   await routeLiveManifest(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   // Channel 215 is far outside the virtualized window rendered at startup.
   await expect(page.locator('.channel-main .channel-item')).not.toHaveCount(300);
 
@@ -309,7 +286,7 @@ test('direct channel entry scrolls the list to the tuned channel and keeps it on
   // Back to the list: the tuned row is focused, marked playing, and on screen.
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const focused = page.locator('.channel-main .channel-item.focused');
   await expect(focused).toContainText('Channel 215');
@@ -333,7 +310,7 @@ test('returning to a far playing channel keeps it focused under full animation',
   await seedPlaylist(page);
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('data-animation', 'full');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await page.keyboard.press('2');
   await page.keyboard.press('1');
@@ -342,14 +319,13 @@ test('returning to a far playing channel keeps it focused under full animation',
 
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   // A smooth far jump would pass through windows that drop the focused row.
-  await page.waitForTimeout(1000);
   const focused = page.locator('.channel-main .channel-item.focused');
   await expect(focused).toContainText('Channel 215');
   const list = page.locator('.channel-main');
-  const [row, viewport] = await Promise.all([focused.boundingBox(), list.boundingBox()]);
+  const [row, viewport] = await settled(() => Promise.all([focused.boundingBox(), list.boundingBox()]));
   expect(row!.y).toBeGreaterThanOrEqual(viewport!.y);
   expect(row!.y + row!.height).toBeLessThanOrEqual(viewport!.y + viewport!.height);
 });
@@ -366,7 +342,7 @@ test('returning from the sidebar restores the channel you left', async ({ page }
   await routePlaylist(page, lines.join('\n'));
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowRight');
   for (let i = 0; i < 14; i++) await page.keyboard.press('ArrowDown');
@@ -452,10 +428,14 @@ test('a stationary pointer over the channel list does not trap D-pad Down', asyn
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await expect(start).toHaveClass(/\bfocused\b/);
 
+  const pointer = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   for (let i = 0; i < 20; i++) {
     await page.keyboard.press('ArrowDown');
-    // Leave time for the hover the browser fires as rows slide under the pointer.
-    await page.waitForTimeout(150);
+    // Wait for the hover the browser fires as rows slide under the pointer.
+    await page.waitForFunction(({ x, y }) => {
+      const row = document.elementFromPoint(x, y)?.closest('[data-list-position]');
+      return !!row && row.matches(':hover');
+    }, pointer, { polling: 'raf' });
   }
   await expect(main.locator('[data-list-position="25"]')).toHaveClass(/\bfocused\b/);
 
@@ -480,7 +460,8 @@ test('rapid D-pad under full animation moves one row per key press', async ({ pa
   for (let i = 0; i < 10; i++) await page.keyboard.press('ArrowDown');
   await expect(main.locator('[data-list-position="10"]')).toHaveClass(/\bfocused\b/);
 
-  // Each press lands while the previous smooth scroll is still running.
+  // Each press lands while the previous smooth scroll is still running. A real
+  // pause: the native scroll runs on wall time, which a fake clock can't move.
   for (let i = 0; i < 12; i++) {
     await page.keyboard.press('ArrowDown');
     await page.waitForTimeout(250);
@@ -526,6 +507,259 @@ test('Up at the top of the sidebar goes to the tab bar, not the scrolled list', 
   await page.keyboard.press('ArrowUp');
   await expect(page.locator('.tab-bar-item[data-section="live"].focused')).toHaveCount(1);
   await expect(page.locator('#view-channels .focused')).toHaveCount(0);
+});
+
+// One channel per group, so the group sidebar reaches below the short list.
+function manyGroupsPlaylist(): string {
+  const lines = ['#EXTM3U'];
+  for (let i = 1; i <= 12; i++) {
+    lines.push(`#EXTINF:-1 tvg-id="c${i}" group-title="G${i}",Ch ${i}`);
+    lines.push(`http://host/${i}.m3u8`);
+  }
+  return lines.join('\n');
+}
+
+test('Down and CH- at the last channel and CH+ at the first stay in the list', async ({ page }) => {
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  const main = page.locator('#view-channels .channel-main');
+  const focused = page.locator('#view-channels .focused');
+
+  await page.keyboard.press('PageUp');
+  await expect(main.locator('[data-list-position="0"]')).toHaveClass(/\bfocused\b/);
+  await expect(focused).toHaveCount(1);
+
+  for (let i = 0; i < 11; i++) await page.keyboard.press('ArrowDown');
+  const last = main.locator('[data-list-position="11"]');
+  await expect(last).toHaveClass(/\bfocused\b/);
+  for (const key of ['ArrowDown', 'PageDown']) {
+    await page.keyboard.press(key);
+    await expect(last).toHaveClass(/\bfocused\b/);
+    await expect(focused).toHaveCount(1);
+  }
+});
+
+test('the group sidebar keeps Left and Down on its own lines', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(30));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  const sidebar = page.locator('#view-channels .sidebar');
+  const ring = page.locator('#view-channels .focused');
+  await page.keyboard.press('ArrowLeft');
+  await expect(sidebar.locator('.group-item.active')).toHaveClass(/\bfocused\b/);
+
+  // Down off the last group stays, not crossing into the channel list.
+  const last = sidebar.locator('[data-group-position]').last();
+  for (let i = 0; i < 10 && !(await last.evaluate((el) => el.classList.contains('focused'))); i++) {
+    await page.keyboard.press('ArrowDown');
+  }
+  await expect(last).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  await expect(last).toHaveClass(/\bfocused\b/);
+  await expect(ring).toHaveCount(1);
+
+  // Nothing is left of Edit Channel List on its line; the groups are below.
+  const edit = sidebar.locator('[data-edit-channels]');
+  for (let i = 0; i < 10 && !(await edit.evaluate((el) => el.classList.contains('focused'))); i++) {
+    await page.keyboard.press('ArrowUp');
+  }
+  await expect(edit).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowLeft');
+  await expect(edit).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  await expect(sidebar.locator('.group-item.active')).toHaveClass(/\bfocused\b/);
+  await expect(ring).toHaveCount(1);
+});
+
+function channelKey(url: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < url.length; i++) {
+    hash ^= url.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+async function pressKeyCode(page: Page, keyCode: number): Promise<void> {
+  await page.evaluate(
+    (k) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })),
+    keyCode,
+  );
+}
+
+// Clicks a group, then takes the keys back to its first row.
+async function openGroupByPointer(page: Page, group: string): Promise<void> {
+  await page.locator(`[data-group="${group}"]`).click();
+  await page.mouse.move(0, 0);
+  await focusFirstChannelRow(page);
+}
+
+test('Down and CH- at the last Recently Watched item and CH+ at the first stay in the list', async ({
+  page,
+}) => {
+  await page.addInitScript((keys) => {
+    localStorage.setItem('iptv_recently_watched_live', JSON.stringify([
+      { channelKey: keys[0], updatedAt: 2000 },
+      { channelKey: keys[1], updatedAt: 1000 },
+    ]));
+  }, [channelKey('http://host/1.m3u8'), channelKey('http://host/2.m3u8')]);
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await openGroupByPointer(page, 'builtin:recently-watched');
+  const main = page.locator('#view-channels .channel-main');
+  const focused = page.locator('#view-channels .focused');
+
+  await page.keyboard.press('PageUp');
+  await expect(main.locator('[data-list-position="0"]')).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  const last = main.locator('[data-list-position="1"]');
+  await expect(last).toHaveClass(/\bfocused\b/);
+  for (const key of ['ArrowDown', 'PageDown']) {
+    await page.keyboard.press(key);
+    await expect(last).toHaveClass(/\bfocused\b/);
+    await expect(focused).toHaveCount(1);
+  }
+});
+
+test('Down from the last Favorites row reaches Manage favorites', async ({ page }) => {
+  await page.addInitScript((keys) => {
+    localStorage.setItem('iptv_favorites', JSON.stringify(keys));
+  }, [channelKey('http://host/1.m3u8'), channelKey('http://host/2.m3u8')]);
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await openGroupByPointer(page, 'builtin:favorites');
+  const main = page.locator('#view-channels .channel-main');
+
+  await page.keyboard.press('ArrowDown');
+  await expect(main.locator('[data-list-position="1"]')).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('[data-favorite-manage]')).toHaveClass(/\bfocused\b/);
+  await expect(page.locator('#view-channels .focused')).toHaveCount(1);
+  for (const key of ['ArrowDown', 'PageDown', 'PageUp']) {
+    await page.keyboard.press(key);
+    await expect(page.locator('[data-favorite-manage]')).toHaveClass(/\bfocused\b/);
+  }
+  await page.keyboard.press('ArrowUp');
+  await expect(main.locator('[data-list-position="1"]')).toHaveClass(/\bfocused\b/);
+  await expect(page.locator('#view-channels .focused')).toHaveCount(1);
+});
+
+test('Down from the last row in edit mode reaches the edit actions', async ({ page }) => {
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await pressKeyCode(page, 405);
+  await expect(page.locator('.channel-view.editing .edit-hints')).toBeVisible();
+  const main = page.locator('#view-channels .channel-main');
+
+  for (let i = 0; i < 11; i++) await page.keyboard.press('ArrowDown');
+  await expect(main.locator('[data-list-position="11"]')).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  const actions = page.locator('#view-channels .edit-hints');
+  await expect(actions.locator('.focused')).toHaveCount(1);
+  for (let i = 0; i < 6 && !(await actions.locator('[data-epg-action].focused').count()); i++) {
+    await page.keyboard.press('ArrowRight');
+  }
+  await expect(actions.locator('[data-epg-action]')).toHaveClass(/\bfocused\b/);
+  await expect(page.locator('#view-channels .focused')).toHaveCount(1);
+  await page.keyboard.press('ArrowUp');
+  await expect(main.locator('[data-list-position="11"]')).toHaveClass(/\bfocused\b/);
+});
+
+test('Favorite management keeps Up, Down, and CH+/CH- inside the list', async ({ page }) => {
+  await page.addInitScript((keys) => {
+    localStorage.setItem('iptv_favorites', JSON.stringify(keys));
+  }, [channelKey('http://host/1.m3u8'), channelKey('http://host/2.m3u8')]);
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await openGroupByPointer(page, 'builtin:favorites');
+  const main = page.locator('#view-channels .channel-main');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#view-channels .favorite-hints')).toBeVisible();
+  await expect(main.locator('[data-list-position="0"]')).toHaveClass(/\bfocused\b/);
+
+  for (const key of ['ArrowUp', 'PageUp']) {
+    await page.keyboard.press(key);
+    await expect(main.locator('[data-list-position="0"]')).toHaveClass(/\bfocused\b/);
+  }
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('PageDown');
+  await expect(main.locator('[data-list-position="1"]')).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  const actions = page.locator('#view-channels .favorite-hints');
+  await expect(actions.locator('.focused')).toHaveCount(1);
+  await page.keyboard.press('ArrowDown');
+  await expect(actions.locator('.focused')).toHaveCount(1);
+  await page.keyboard.press('ArrowUp');
+  await expect(main.locator('[data-list-position="1"]')).toHaveClass(/\bfocused\b/);
+  await expect(page.locator('#view-channels .focused')).toHaveCount(1);
+});
+
+test('Up from the edit actions skips a remembered row scrolled out of view', async ({ page }) => {
+  await routePlaylist(page, manyGroupsPlaylist());
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await pressKeyCode(page, 405);
+  await expect(page.locator('.channel-view.editing .edit-hints')).toBeVisible();
+  const main = page.locator('#view-channels .channel-main');
+  for (let i = 0; i < 12; i++) await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#view-channels .edit-hints .focused')).toHaveCount(1);
+
+  await scrollAndRender(main, 0);
+  await page.keyboard.press('ArrowUp');
+  await expect(main.locator('[data-list-position].focused')).toHaveCount(1);
+  await expect(main.locator('[data-list-position="11"]')).not.toHaveClass(/\bfocused\b/);
+  expect(await main.evaluate((el) => el.scrollTop)).toBe(0);
+});
+
+test('Up from the edit actions forgets a row left before switching groups', async ({ page }) => {
+  const lines = ['#EXTM3U'];
+  for (let i = 1; i <= 32; i++) {
+    lines.push(`#EXTINF:-1 group-title="${i <= 11 ? 'A' : 'B'}",Ch ${i}`);
+    lines.push(`http://host/${i}.m3u8`);
+  }
+  await routePlaylist(page, lines.join('\n'));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await openGroupByPointer(page, 'source:A');
+  await pressKeyCode(page, 405);
+  for (let i = 0; i < 11; i++) await page.keyboard.press('ArrowDown');
+  const actions = page.locator('#view-channels .edit-hints');
+  await expect(actions.locator('.focused')).toHaveCount(1);
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.locator('#view-channels .sidebar .focused')).toHaveCount(1);
+  await pressKeyCode(page, 405);
+  await expect(page.locator('.channel-view.editing')).toHaveCount(0);
+  await page.locator('[data-group="source:B"]').click();
+  await page.mouse.move(0, 0);
+  await focusFirstChannelRow(page);
+  await pressKeyCode(page, 405);
+  await expect(page.locator('.channel-view.editing .edit-hints')).toBeVisible();
+  await actions.locator('[data-edit-action="green"]').click();
+  await expect(actions.locator('[data-edit-action="green"]')).toHaveClass(/\bfocused\b/);
+
+  await page.keyboard.press('ArrowUp');
+  const main = page.locator('#view-channels .channel-main');
+  const row = main.locator('[data-list-position].focused');
+  await expect(row).toHaveCount(1);
+  const footerTop = (await actions.boundingBox())!.y;
+  const box = (await row.boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(footerTop + 1);
 });
 
 // The list moved focus scrolled out of view to a row of `list`.
@@ -998,19 +1232,19 @@ test('the Live tab clicked from another section shows the far channel that is pl
   await routeLiveManifest(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await page.keyboard.press('1');
   await page.keyboard.press('5');
   await page.keyboard.press('0');
   await expect(page.locator('.osd-channel-number')).toHaveText('150');
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   await enterTab(page, 'settings');
   await expect(page.locator('#view-settings')).toBeVisible();
   await enterTab(page, 'live');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const playing = page.locator('.channel-main .channel-item.playing');
   await expect(playing).toContainText('Channel 150');
@@ -1035,7 +1269,7 @@ test('Back from the Guide resumes the row you left, brought into view', async ({
 
   // Scroll the row just above the viewport, where it stays rendered.
   await settleVirtualScroll(page);
-  await row.evaluate((el) => {
+  await row.evaluate((el: HTMLElement) => {
     const list = el.closest<HTMLElement>('.channel-main')!;
     list.scrollTop = el.offsetTop + el.offsetHeight + 20;
   });
@@ -1047,7 +1281,7 @@ test('Back from the Guide resumes the row you left, brought into view', async ({
   await expect(page.locator('#view-epg')).toBeVisible();
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const focused = main.locator('.focused');
   await expect(focused).toHaveCount(1);
@@ -1085,7 +1319,7 @@ test('Back from the Guide resumes a group scrolled out of view, brought into vie
   await expect(page.locator('#view-epg')).toBeVisible();
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const focused = page.locator('#view-channels .focused');
   await expect(focused).toHaveCount(1);
@@ -1154,7 +1388,7 @@ test('Back from the Guide lands on a channel tuned elsewhere, not the row you le
   await expect(page.locator('#view-epg')).toBeVisible();
   await page.evaluate(() =>
     document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 461, bubbles: true })));
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
 
   const focused = main.locator('.focused');
   await expect(focused).toHaveCount(1);
@@ -1188,4 +1422,113 @@ test('a control hovered while the account menu held the keys lights once it hand
   await page.keyboard.press('ArrowDown');
   await expect(page.locator('#view-channels .channel-edit-btn')).not.toHaveClass(/\bfocused\b/);
   await expect(page.locator('#view-channels .focused')).toHaveCount(1);
+});
+
+test('Back from Settings starts at the top row in view after a hover focused a lower one', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(60));
+  await seedPlaylist(page);
+  await page.goto('/');
+  const main = page.locator('#view-channels .channel-main');
+  await expect(main.locator('[data-list-position="0"]')).toBeVisible();
+  // The hidden list re-renders for the hovered row, which sits near its bottom.
+  await hoverCenter(page, '#view-channels [data-list-position="10"]');
+  await expect(main.locator('[data-list-position="10"]')).toHaveClass(/\bfocused\b/);
+  await enterTab(page, 'settings');
+  await expect(page.locator('#view-settings')).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await liveLoaded(page);
+  const row0 = main.locator('[data-list-position="0"]');
+  await expect(row0).toHaveClass(/\bfocused\b/);
+  await settleVirtualScroll(page);
+  await expect.poll(async () => {
+    const [r, l] = await Promise.all([row0.boundingBox(), main.boundingBox()]);
+    return !!r && !!l && rowInView(r, l);
+  }).toBe(true);
+});
+
+test('Done from the edit hints returns to the row they acted on, in view', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(60));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await enterEditMode(page);
+  const main = page.locator('#view-channels .channel-main');
+  for (let i = 0; i < 11; i++) await page.keyboard.press('ArrowDown');
+  const row = main.locator('[data-list-position="11"]');
+  await expect(row).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.edit-hints [data-key="edit:yellow"]')).toHaveClass(/\bfocused\b/);
+
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.edit-hints')).toHaveCount(0);
+  await expect(row).toHaveClass(/\bfocused\b/);
+  await settleVirtualScroll(page);
+  await expect.poll(async () => {
+    const [r, l] = await Promise.all([row.boundingBox(), main.boundingBox()]);
+    return !!r && !!l && rowInView(r, l);
+  }).toBe(true);
+});
+
+test('a hover outside the rename box lights nothing while it keeps the caret', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(60));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await enterEditMode(page);
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 406, bubbles: true })));
+  const field = page.locator('.edit-text-input');
+  await expect(field).toBeFocused();
+
+  await hoverCenter(page, '#view-channels .edit-hints [data-key="edit:yellow"]');
+  await hoverCenter(page, '#view-channels [data-list-position="3"]');
+  await expect(field).toBeFocused();
+  await expect(page.locator('#view-channels .focused:not(:has(.edit-text-input))')).toHaveCount(0);
+});
+
+test('Escape cancels a rename as Back does', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(60));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await enterEditMode(page);
+  const row0 = page.locator('#view-channels .channel-main [data-list-position="0"]');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 406, bubbles: true })));
+  const field = page.locator('.edit-text-input');
+  await field.fill('Renamed');
+
+  await page.keyboard.press('Escape');
+  await expect(field).toHaveCount(0);
+  await expect(page.locator('.edit-hints')).toBeVisible();
+  await expect(row0.locator('.channel-name')).toHaveText('Ch 1');
+});
+
+test('a key typed into the rename box brings back its row scrolled half away', async ({ page }) => {
+  await routePlaylist(page, longPlaylist(60));
+  await seedPlaylist(page);
+  await page.goto('/');
+  await focusFirstChannelRow(page);
+  await enterEditMode(page);
+  const main = page.locator('#view-channels .channel-main');
+  const row0 = main.locator('[data-list-position="0"]');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 406, bubbles: true })));
+  const field = page.locator('.edit-text-input');
+  await expect(field).toBeFocused();
+  await settleVirtualScroll(page);
+  await main.evaluate((el) => { el.scrollTop = 40; });
+  await settleVirtualScroll(page);
+  await expect.poll(async () => {
+    const [r, l] = await Promise.all([row0.boundingBox(), main.boundingBox()]);
+    return !!r && !!l && rowInView(r, l);
+  }).toBe(false);
+
+  await page.keyboard.press('ArrowDown');
+  await expect(field).toBeFocused();
+  await expect.poll(async () => {
+    const [r, l] = await Promise.all([row0.boundingBox(), main.boundingBox()]);
+    return !!r && !!l && rowInView(r, l);
+  }).toBe(true);
 });

@@ -6,6 +6,7 @@ import {
   routeLiveManifest,
   seedPlaylist,
   neuterVideo,
+  liveLoaded,
 } from './helpers';
 
 // Sleep timer, previous-channel recall, the OLED screen saver, and the OLED themes.
@@ -21,7 +22,7 @@ async function gotoLivePlayer(page: Page): Promise<void> {
   await neuterVideo(page);
   await seedPlaylist(page);
   await page.goto('/');
-  await expect(page.locator('#view-channels')).toBeVisible();
+  await liveLoaded(page);
   await page.keyboard.press('Enter');
   await expect(page.locator('#view-player')).toBeVisible();
   await expect(page.locator('.osd-channel-name')).toHaveText('Channel One');
@@ -136,6 +137,6 @@ test('the OLED themes paint the app true black', async ({ page }) => {
   await page.goto('/');
   const background = await page.evaluate(() =>
     getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim());
-  expect(background).toBe('#000');
+  expect(background).toBe('#000000');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'oled-azure');
 });
