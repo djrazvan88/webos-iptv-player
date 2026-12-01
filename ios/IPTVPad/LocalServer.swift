@@ -30,6 +30,9 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
     let queue = DispatchQueue(label: "org.frengineering.iptvpad.server")
     private var listener: NWListener?
     private var exchanges: [Int: ProxyExchange] = [:]
+    private var events: [String] = []
+    private var nextId = 0
+    private let started = Date()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -108,9 +111,33 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
         }
     }
 
+    // MARK: - Registro (GET /__log dalla Console: niente credenziali, solo host e ultimo pezzo del percorso)
+
+    func log(_ line: String) {
+        let t = String(format: "%8.2f", Date().timeIntervalSince(started))
+        events.append("\(t) \(line)")
+        if events.count > 300 { events.removeFirst(events.count - 300) }
+    }
+
+    func newId() -> Int {
+        nextId += 1
+        return nextId
+    }
+
+    static func label(_ url: URL) -> String {
+        let last = url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent
+        return "\(url.host ?? "?")/…/\(last)"
+    }
+
     // MARK: - Richieste
 
     func handle(_ request: Request, _ client: Client) {
+        if request.target.hasPrefix("/__log") {
+            let text = "proxy attivi: \(exchanges.count)\n" + events.joined(separator: "\n")
+            client.respond(status: 200, headers: [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")],
+                           body: Data(text.utf8))
+            return
+        }
         if request.method == "OPTIONS" {
             client.respond(status: 204, headers: Self.cors, body: Data())
         } else if request.target.hasPrefix("/__p/") {
@@ -169,9 +196,15 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
             upstream.httpBody = request.body
         }
         let task = session.dataTask(with: upstream)
-        let exchange = ProxyExchange(client: client, task: task, target: url, head: request.method == "HEAD")
+        let id = newId()
+        let exchange = ProxyExchange(client: client, task: task, target: url, head: request.method == "HEAD",
+                                     id: id, server: self)
         exchanges[task.taskIdentifier] = exchange
-        client.onClose = { [weak task] in task?.cancel() }
+        log("#\(id) \(request.method) \(Self.label(url))\(request.headers["range"].map { " range " + $0 } ?? "") (attivi \(exchanges.count))")
+        client.onClose = { [weak task, weak exchange] in
+            exchange?.clientClosed()
+            task?.cancel()
+        }
         client.onDrain = { [weak exchange] in exchange?.drained() }
         task.resume()
     }
@@ -292,7 +325,7 @@ final class Client {
     var onDrain: (() -> Void)?
     private(set) var pending = 0
     private var buffer = Data()
-    private var closed = false
+    private(set) var closed = false
 
     init(connection: NWConnection, server: LocalServer) {
         self.connection = connection
@@ -351,7 +384,22 @@ final class Client {
         if length > rest.count {
             readBody(request, length: length)
         } else {
+            watchClose()
             server.handle(request, self)
+        }
+    }
+
+    /// Una lettura sempre in attesa: se la WebView abbandona la richiesta (cambio canale, Indietro,
+    /// sondaggio dell'app) lo sappiamo subito e chiudiamo anche la connessione verso il provider,
+    /// che altrimenti la conta come attiva e rifiuta le successive (407, canalenondisponibile).
+    private func watchClose() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] _, _, isComplete, error in
+            guard let self = self, !self.closed else { return }
+            if isComplete || error != nil {
+                self.close()
+            } else {
+                self.watchClose()
+            }
         }
     }
 
@@ -360,6 +408,7 @@ final class Client {
             var request = request
             if let data = data { request.body.append(data) }
             if request.body.count >= length {
+                watchClose()
                 server.handle(request, self)
             } else if error != nil || isComplete {
                 close()
@@ -428,22 +477,37 @@ final class ProxyExchange {
     weak var task: URLSessionDataTask?
     let target: URL
     let head: Bool
+    let id: Int
+    unowned let server: LocalServer
+    private let t0 = Date()
+    private var bytes = 0
+    private var status = 0
+    private var byClient = false
     private var headSent = false
     private var rewrite = false
     private var response: HTTPURLResponse?
     private var body = Data()
     private var suspended = false
 
-    init(client: Client, task: URLSessionDataTask, target: URL, head: Bool) {
+    init(client: Client, task: URLSessionDataTask, target: URL, head: Bool, id: Int, server: LocalServer) {
         self.client = client
         self.task = task
         self.target = target
         self.head = head
+        self.id = id
+        self.server = server
+    }
+
+    func clientClosed() {
+        byClient = true
     }
 
     func received(_ response: HTTPURLResponse?) {
         self.response = response
         guard let r = response else { return }
+        status = r.statusCode
+        let moved = r.url.map { $0.host != target.host ? " → " + LocalServer.label($0) : "" } ?? ""
+        server.log("#\(id) \(r.statusCode) \(r.mimeType ?? "-") len \(r.value(forHTTPHeaderField: "Content-Length") ?? "-")\(moved)")
         let finalURL = r.url ?? target
         let mime = (r.mimeType ?? "").lowercased()
         let hls = mime.contains("mpegurl") || finalURL.path.lowercased().hasSuffix(".m3u8")
@@ -472,6 +536,7 @@ final class ProxyExchange {
     }
 
     func received(_ data: Data) {
+        bytes += data.count
         if rewrite {
             body.append(data)
             return
@@ -491,6 +556,8 @@ final class ProxyExchange {
     }
 
     func completed(_ error: Error?) {
+        let why = byClient ? "chiusa dalla WebView" : (error.map { "errore: " + $0.localizedDescription } ?? "fine")
+        server.log(String(format: "#%ld %@ dopo %.1f s, %ld KB, http %ld", id, why, Date().timeIntervalSince(t0), bytes / 1024, status))
         if rewrite, let r = response {
             let text = String(data: body, encoding: .utf8) ?? ""
             let fixed = Data(LocalServer.absolutize(text, base: r.url ?? target).utf8)
