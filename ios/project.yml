@@ -1,0 +1,34 @@
+# Progetto Xcode generato con XcodeGen (brew install xcodegen): bash build_ipad.sh lo rigenera a ogni build.
+name: IPTVPad
+options:
+  bundleIdPrefix: org.frengineering
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: ${TEAM_ID}
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: ${APP_VERSION}
+    CURRENT_PROJECT_VERSION: ${APP_BUILD}
+targets:
+  IPTVPad:
+    type: application
+    platform: iOS
+    sources:
+      - path: IPTVPad
+      - path: www
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.frengineering.iptvpad
+        PRODUCT_NAME: IPTVPad
+        INFOPLIST_FILE: IPTVPad/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    scheme: {}
