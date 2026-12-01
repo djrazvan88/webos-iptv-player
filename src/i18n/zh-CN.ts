@@ -450,6 +450,7 @@ export const ZH_CN_MESSAGES = {
   'settings.overlayGlass': '播放器浮层样式',
   'settings.overlayDark': '深色',
   'settings.overlayFrosted': '毛玻璃',
+  'settings.overlayTransparent': '透明',
   'settings.overlayHint': '深色样式在视频画面上更易阅读；毛玻璃样式更适合浅色主题。',
   'settings.guideLayout': '节目指南布局',
   'settings.guideLayoutSchedule': '频道节目单',

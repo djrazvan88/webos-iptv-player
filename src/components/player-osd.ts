@@ -615,7 +615,7 @@ export class PlayerOsd {
    *  by onPointerRelease and toggled by OK from Player.handleAction. */
   private playPauseButton(paused: boolean): Safe {
     return html`
-      <button class="osd-dvr-btn" data-playpause
+      <button class="osd-dvr-btn" data-playpause data-key="osd:playpause"
         aria-label="${t(paused ? 'player.play' : 'player.pause')}">
         ${paused ? raw(PLAY_ICON) : raw(PAUSE_ICON)}
       </button>
@@ -625,7 +625,7 @@ export class PlayerOsd {
   // Kept, disabled, at either end of the season list so play/pause never moves.
   private episodeButton(step: 1 | -1, enabled: boolean): Safe {
     return html`
-      <button class="osd-dvr-btn osd-episode-btn" data-skip-episode="${step}" ${raw(enabled ? '' : 'disabled')}
+      <button class="osd-dvr-btn osd-episode-btn" data-skip-episode="${step}" data-key="${step > 0 ? 'osd:next' : 'osd:prev'}" ${raw(enabled ? '' : 'disabled')}
         aria-label="${t(step > 0 ? 'player.nextEpisode' : 'player.previousEpisode')}">
         ${raw(step > 0 ? NEXT_EPISODE_ICON : PREVIOUS_EPISODE_ICON)}
       </button>
@@ -636,7 +636,7 @@ export class PlayerOsd {
    *  onPointerRelease; invokes Player.resyncAV() through the callback. */
   private resyncButton(): Safe {
     return html`
-      <button class="osd-resync-btn" data-resync aria-label="${t('player.resync')}">
+      <button class="osd-resync-btn" data-resync data-key="osd:resync" aria-label="${t('player.resync')}">
         ${raw(RESYNC_ICON)}
       </button>
     `;

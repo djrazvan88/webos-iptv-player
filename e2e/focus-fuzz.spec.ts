@@ -55,6 +55,9 @@ const KNOWN_FAILING: Record<string, string> = {};
 // Surfaces no family enters: a `todo` a family should cover, or covered
 // `elsewhere`.
 const FUZZ_GAPS: Partial<Record<SurfaceId, Gap>> = {
+  'player.osd_controls': { elsewhere: 'Up/Down from a playing episode, walked in e2e/series.spec.ts' },
+  'player.menu:sleep': { todo: 'the fork\'s sleep timer submenu' },
+  'prompt.sleep': { todo: 'the fork\'s sleep timer prompt' },
   'tabbar:tabs': { elsewhere: 'e2e/tab-bar.spec.ts walks it' },
 };
 

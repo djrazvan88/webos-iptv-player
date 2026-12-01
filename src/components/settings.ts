@@ -105,6 +105,12 @@ import {
   SOURCES_ICON,
 } from './icons';
 
+const OVERLAY_LABELS = {
+  dark: 'settings.overlayDark',
+  frosted: 'settings.overlayFrosted',
+  transparent: 'settings.overlayTransparent',
+} as const satisfies Record<OverlayStyle, string>;
+
 const log = createLogger('Settings');
 // Frames the pane must hold still before a scroll counts as done.
 const CATEGORY_SCROLL_STABLE_FRAMES = 4;
@@ -916,7 +922,7 @@ export class Settings {
     const xtreamCatalogRefreshHours = StorageService.getXtreamCatalogRefreshIntervalHours();
     const overlayStyles = OVERLAY_STYLES.map(option => ({
       value: option.value,
-      label: t(option.value === 'dark' ? 'settings.overlayDark' : 'settings.overlayFrosted'),
+      label: t(OVERLAY_LABELS[option.value]),
     }));
     const textSizes = TEXT_SIZES.map(size => ({
       value: size,

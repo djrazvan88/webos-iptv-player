@@ -457,6 +457,7 @@ export const ES_MESSAGES = {
   'settings.overlayGlass': 'Estilo de superposición del reproductor',
   'settings.overlayDark': 'Oscuro',
   'settings.overlayFrosted': 'Esmerilado',
+  'settings.overlayTransparent': 'Transparente',
   'settings.overlayHint': 'El modo oscuro facilita la lectura sobre el video. El esmerilado funciona mejor con temas claros.',
   'settings.guideLayout': 'Vista de la guía',
   'settings.guideLayoutSchedule': 'Programación del canal',

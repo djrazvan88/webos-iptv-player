@@ -469,6 +469,7 @@ export const RU_MESSAGES = {
   'settings.overlayGlass': 'Стиль экранных элементов плеера',
   'settings.overlayDark': 'Тёмный',
   'settings.overlayFrosted': 'Матовый',
+  'settings.overlayTransparent': 'Прозрачный',
   'settings.overlayHint': 'Тёмный стиль лучше читается поверх видео. Матовый лучше подходит для светлых тем.',
   'settings.guideLayout': 'Вид телепрограммы',
   'settings.guideLayoutSchedule': 'Программа канала',

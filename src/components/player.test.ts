@@ -4380,6 +4380,80 @@ describe('Player VOD mode', () => {
       vi.mocked(StorageService.getResume).mockReturnValue(null);
     });
 
+    describe('OSD buttons by Up/Down', () => {
+      const ring = () => container.querySelector('#player-osd .focused')?.getAttribute('data-key') ?? null;
+      const scrubbing = () => container.querySelector('.osd-scrub-time') !== null;
+      const start = () => {
+        player.playVod(req({ ...ep(2), resumeSecs: 0, previousEpisodes: [ep(1)], episodeQueue: [ep(3)] }));
+        document.querySelector<HTMLVideoElement>('video')!.currentTime = 600;
+      };
+
+      it('moves Left/Right from the seek bar to previous, play/pause and next', () => {
+        start();
+        player.handleAction('up');
+        expect(ring()).toBe('osd:playpause');
+
+        player.handleAction('right');
+        expect(ring()).toBe('osd:next');
+        expect(scrubbing()).toBe(false);
+        player.handleAction('left');
+        player.handleAction('left');
+        expect(ring()).toBe('osd:prev');
+        player.handleAction('left');
+        expect(ring()).toBe('osd:prev');
+        expect(scrubbing()).toBe(false);
+        expect(document.querySelector<HTMLVideoElement>('video')!.currentTime).toBe(600);
+      });
+
+      it('plays the next episode on OK and keeps the ring on the button row', () => {
+        start();
+        player.handleAction('down');
+        player.handleAction('right');
+        player.handleAction('select');
+        expect(playing()).toMatchObject({ itemId: 'e3' });
+        // e3 ends the series: its next is disabled, so the ring falls back to play/pause.
+        expect(ring()).toBe('osd:playpause');
+      });
+
+      it('keeps Right on the buttons when the episode has no length to seek', () => {
+        start();
+        const video = document.querySelector<HTMLVideoElement>('video')!;
+        Object.defineProperty(video, 'duration', { value: NaN, configurable: true });
+        player.handleAction('up');
+        expect(player.vodRightOpensMenu()).toBe(false);
+        player.handleAction('down');
+        expect(player.vodRightOpensMenu()).toBe(true);
+      });
+
+      it('drops the button ring when the next-episode countdown takes the OSD', () => {
+        start();
+        player.handleAction('up');
+        expect(ring()).toBe('osd:playpause');
+        const video = document.querySelector<HTMLVideoElement>('video')!;
+        video.dispatchEvent(new Event('ended'));
+        expect(ring()).toBeNull();
+        expect(Focus.owner()?.id).not.toBe('player.osd_controls');
+      });
+
+      it('gives Left/Right back to seeking after Up, Down or Back', () => {
+        start();
+        player.handleAction('up');
+        player.handleAction('up');
+        expect(ring()).toBeNull();
+        player.handleAction('right');
+        expect(scrubbing()).toBe(true);
+        expect(player.cancelScrub()).toBe(true);
+
+        player.handleAction('down');
+        expect(ring()).toBe('osd:playpause');
+        expect(player.hideOsdForBack()).toBe(true);
+        expect(ring()).toBeNull();
+        expect(playing()).toMatchObject({ itemId: 'e2' });
+        player.handleAction('left');
+        expect(scrubbing()).toBe(true);
+      });
+    });
+
     it('starts the next episode at once while its countdown runs, but never steps back from it', () => {
       vi.useFakeTimers();
       try {

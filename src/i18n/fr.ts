@@ -457,6 +457,7 @@ export const FR_MESSAGES = {
   'settings.overlayGlass': 'Style de superposition du lecteur',
   'settings.overlayDark': 'Sombre',
   'settings.overlayFrosted': 'Dépoli',
+  'settings.overlayTransparent': 'Transparent',
   'settings.overlayHint': 'Le style sombre est plus lisible sur la vidéo. Le style dépoli convient mieux aux thèmes clairs.',
   'settings.guideLayout': 'Affichage du guide',
   'settings.guideLayoutSchedule': 'Par chaîne',

@@ -469,6 +469,7 @@ export const UK_MESSAGES = {
   'settings.overlayGlass': 'Стиль екранних елементів програвача',
   'settings.overlayDark': 'Темний',
   'settings.overlayFrosted': 'Матовий',
+  'settings.overlayTransparent': 'Прозорий',
   'settings.overlayHint': 'Темний стиль легше читати поверх відео. Матовий найкраще підходить для світлих тем.',
   'settings.guideLayout': 'Вигляд телепрограми',
   'settings.guideLayoutSchedule': 'Програма каналу',

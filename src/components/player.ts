@@ -55,6 +55,7 @@ import { isWebOS } from '../utils/platform';
 import { VodReconnect, type VodOutage } from './vod-reconnect';
 import { reconnectDelayMs } from './reconnect-backoff';
 import { InputMode } from '../navigation/input-mode';
+import { Focus, type FocusScope } from '../navigation/focus-scope';
 import { KeyHandler } from '../navigation/key-handler';
 import { probeMedia } from '../services/media-probe';
 import { ChannelHealthService } from '../services/channel-health';
@@ -95,6 +96,12 @@ function secondsBucket(seconds: number): string {
 
 // True on the TV's webOS WebView; false in desktop preview / tests.
 const STREAMING_MIMES = new Set(['application/vnd.apple.mpegurl', 'application/dash+xml']);
+
+type OsdControl = 'osd:prev' | 'osd:playpause' | 'osd:next' | 'osd:resync';
+const OSD_CONTROLS: readonly string[] = ['osd:prev', 'osd:playpause', 'osd:next', 'osd:resync'];
+function isOsdControl(key: string | null): key is OsdControl {
+  return key !== null && OSD_CONTROLS.indexOf(key) >= 0;
+}
 
 export class Player {
   private container: HTMLElement;
@@ -183,6 +190,10 @@ export class Player {
   private errorAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
   private errorRetryPending = false;
   private readonly vodRetry = new VodReconnect();
+  // The OSD button that holds the keys in a movie or episode, after Up or
+  // Down left the seek bar for the button row; null while Left/Right seek.
+  private osdControl: OsdControl | null = null;
+  private osdControlsScope: FocusScope | null = null;
   // Set while a live channel's recovery has failed: it stays until OK retries.
   private liveFailure: LiveFailureKey | null = null;
   // Manual A/V resync (catch-up / VOD): true from the resync seek until playback
@@ -1195,7 +1206,9 @@ export class Player {
   // Right opens the VOD menu unless it can seek (OSD up with a usable
   // duration), or the subtitle search overlay or up-next countdown owns the key.
   vodRightOpensMenu(): boolean {
-    return !this.canSeek() && !this.tracks.isSubtitleSearchOpen() && this.upNextTimer === null
+    // Right on the OSD buttons steps to the next one rather than opening the menu.
+    const onOsdButtons = this.osdControl !== null && this.osd.isVisible();
+    return !this.canSeek() && !onOsdButtons && !this.tracks.isSubtitleSearchOpen() && this.upNextTimer === null
       && this.skipTimer === null;
   }
 
@@ -1205,6 +1218,8 @@ export class Player {
   // error message would only re-show, and a cursor still on screen re-reveals
   // it, so Back stops right away then.
   hideOsdForBack(): boolean {
+    // Back from the OSD buttons returns to the seek bar first.
+    if (this.osdControl !== null && this.osd.isVisible()) return this.leaveOsdControls();
     if (!this.userPaused || !this.videoEl?.paused || !this.osd.isVisible()
         || this.osd.showsMessage() || this.tracks.isSubtitleSearchOpen()
         || this.upNextTimer !== null || InputMode.keyAfterPointer) return false;
@@ -1377,10 +1392,12 @@ export class Player {
   private handleVodAction(action: Action): void {
     if (this.tracks.handleAction(action)) return;
     if (this.upNextTimer) {
+      this.leaveOsdControls();
       if (action === 'select' || action === 'play') this.playNextItem();
       else if (action === 'back' || action === 'stop') this.cancelNextItem();
       return;
     }
+    if (this.osdControl && this.handleOsdControlAction(action)) return;
     switch (action) {
       case 'back':
       case 'stop': {
@@ -1421,9 +1438,117 @@ export class Player {
         // A wheel flick sends several notches; only a deliberate key skips.
         if (!KeyHandler.isWheelAction()) this.skipEpisode(action === 'channel_up' ? 1 : -1);
         break;
+      case 'up':
+      case 'down':
+        this.enterOsdControls();
+        break;
       default:
-        break; // up/down are no-ops (no channels in VOD)
+        break;
     }
+  }
+
+  // Up or Down moves the keys from the seek bar to the OSD buttons (previous,
+  // play/pause, next, resync), so Left/Right step between them instead of
+  // seeking and OK presses one. Up, Down or Back hands the keys back.
+  private enterOsdControls(): void {
+    if (this.livePreviewMode) return;
+    this.osd.show();
+    const keys = this.osdControlKeys();
+    if (keys.length === 0) return;
+    this.osdControl = keys.indexOf('osd:playpause') >= 0 ? 'osd:playpause' : keys[0];
+    if (!this.osdControlsScope) {
+      this.osdControlsScope = Focus.register({
+        id: 'player.osd_controls',
+        root: () => this.osdRoot(),
+        defaultKey: () => this.osdControl,
+        // It only paints the ring: the player view still routes the keys.
+        when: () => this.osdControl !== null && this.osd.isVisible(),
+      });
+    }
+    Focus.push(this.osdControlsScope);
+    this.paintOsdControl();
+  }
+
+  private leaveOsdControls(): boolean {
+    if (this.osdControl === null) return false;
+    this.osdControl = null;
+    if (this.osdControlsScope) Focus.pop(this.osdControlsScope);
+    return true;
+  }
+
+  // False hands the key on to the seek-bar handling.
+  private handleOsdControlAction(action: Action): boolean {
+    if (!this.osd.isVisible()) {
+      this.leaveOsdControls();
+      return false;
+    }
+    switch (action) {
+      case 'left':
+      case 'right': {
+        this.osd.resetTimer();
+        const keys = this.osdControlKeys();
+        const at = this.osdControl ? keys.indexOf(this.osdControl) : -1;
+        const from = at >= 0 ? at : Math.max(0, keys.indexOf('osd:playpause'));
+        const to = keys[Math.max(0, Math.min(keys.length - 1, from + (action === 'right' ? 1 : -1)))];
+        if (to) {
+          this.osdControl = to;
+          this.paintOsdControl();
+        }
+        return true;
+      }
+      case 'select':
+        this.pressOsdControl();
+        return true;
+      case 'up':
+      case 'down':
+        this.leaveOsdControls();
+        this.osd.resetTimer();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private pressOsdControl(): void {
+    const key = this.osdControl;
+    if (key === 'osd:prev' || key === 'osd:next') {
+      this.skipEpisode(key === 'osd:next' ? 1 : -1);
+    } else if (key === 'osd:playpause') {
+      if (!this.holdVodReconnect(!!this.videoEl?.paused)) this.pauseToggle();
+    } else if (key === 'osd:resync') {
+      this.resyncAV();
+    }
+    if (this.osdControl === null) return;
+    this.osd.show();
+    // At the end of the series the skip just pressed turns disabled.
+    const keys = this.osdControlKeys();
+    if (keys.length === 0) { this.leaveOsdControls(); return; }
+    if (this.osdControl && keys.indexOf(this.osdControl) < 0) {
+      this.osdControl = keys.indexOf('osd:playpause') >= 0 ? 'osd:playpause' : keys[0];
+    }
+    this.paintOsdControl();
+  }
+
+  private paintOsdControl(): void {
+    this.osdControlsScope?.focus(this.osdControl, 'key');
+    Focus.flush();
+  }
+
+  private osdRoot(): HTMLElement | null {
+    return this.container.querySelector<HTMLElement>('#player-osd');
+  }
+
+  // The OSD buttons that can take the keys, in their order on screen.
+  private osdControlKeys(): OsdControl[] {
+    const root = this.osdRoot();
+    if (!root) return [];
+    const keys: OsdControl[] = [];
+    const els = root.querySelectorAll<HTMLButtonElement>('[data-key^="osd:"]');
+    for (let i = 0; i < els.length; i++) {
+      const key = els[i].getAttribute('data-key');
+      if (!els[i].disabled && isOsdControl(key)) keys.push(key);
+    }
+    return keys;
   }
 
   closeSubtitleSearch(): void {
@@ -1538,6 +1663,7 @@ export class Player {
   }
 
   stop(): void {
+    this.leaveOsdControls();
     // Before the live-preview flag clears, which decides whether it may save.
     this.saveChannelResume();
     this.aspectSession++;

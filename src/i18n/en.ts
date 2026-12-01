@@ -458,6 +458,7 @@ export const EN_MESSAGES = {
   'settings.overlayGlass': 'Player overlay style',
   'settings.overlayDark': 'Dark',
   'settings.overlayFrosted': 'Frosted',
+  'settings.overlayTransparent': 'Transparent',
   'settings.overlayHint': 'Dark is easier to read over video. Frosted works best with light themes.',
   'settings.guideLayout': 'Program guide layout',
   'settings.guideLayoutSchedule': 'Channel schedule',

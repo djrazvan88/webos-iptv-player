@@ -457,6 +457,7 @@ export const PT_BR_MESSAGES = {
   'settings.overlayGlass': 'Estilo da sobreposição do player',
   'settings.overlayDark': 'Escuro',
   'settings.overlayFrosted': 'Fosco',
+  'settings.overlayTransparent': 'Transparente',
   'settings.overlayHint': 'O estilo escuro facilita a leitura sobre o vídeo. O fosco funciona melhor com temas claros.',
   'settings.guideLayout': 'Visualização do guia',
   'settings.guideLayoutSchedule': 'Programação do canal',

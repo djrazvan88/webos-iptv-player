@@ -263,6 +263,25 @@
   background: var(--overlay-chip);
 }
 
+/* Transparent — the OSD drops its panel for a dark scrim rising from the
+   bottom edge, so the picture stays in view; the other overlays stay dark. */
+[data-overlay="transparent"] .player-osd {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 96px 72px 32px;
+  border: none;
+  border-radius: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.8) 0%, rgba(0, 0, 0, 0.55) 55%, rgba(0, 0, 0, 0) 100%);
+  backdrop-filter: none;
+  box-shadow: none;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+}
+
+[data-overlay="transparent"] .osd-progress {
+  background-color: rgba(255, 255, 255, 0.24);
+}
+
 .osd-progress-row {
   display: flex;
   align-items: center;
@@ -428,6 +447,15 @@
   width: 28px;
   height: 28px;
   display: block;
+}
+
+/* Up/Down hands the keys to the OSD buttons of a movie or episode
+   (player.osd_controls): the one holding them gets the shared ring. */
+.osd-dvr-btn.focused,
+.osd-resync-btn.focused {
+  border-radius: 50%;
+  background: var(--overlay-chip);
+  box-shadow: 0 0 0 3px var(--focus-ring), 0 0 16px var(--focus-glow);
 }
 
 /* Episode skips flank play/pause; at either end of the series one stays,

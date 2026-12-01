@@ -42,16 +42,18 @@ export function isValidTheme(id: string | null | undefined): id is string {
 
 // Player overlay glass style (OSD / sidebar / menu). 'dark' = dark-glass on every
 // theme (default, universally readable over video); 'frosted' = a light-glass
-// variant. See css/player.css.
-export type OverlayStyle = 'dark' | 'frosted';
+// variant; 'transparent' = the OSD drops its panel for a scrim rising from the
+// bottom edge, the other overlays stay dark. See css/player.css.
+export type OverlayStyle = 'dark' | 'frosted' | 'transparent';
 export const DEFAULT_OVERLAY: OverlayStyle = 'dark';
 export const OVERLAY_STYLES: { value: OverlayStyle; label: string }[] = [
   { value: 'dark', label: 'Dark' },
   { value: 'frosted', label: 'Frosted' },
+  { value: 'transparent', label: 'Transparent' },
 ];
 
 export function isValidOverlayStyle(v: string | null | undefined): v is OverlayStyle {
-  return v === 'dark' || v === 'frosted';
+  return v === 'dark' || v === 'frosted' || v === 'transparent';
 }
 
 // App-wide text size, as a percentage id. The scale factors live in

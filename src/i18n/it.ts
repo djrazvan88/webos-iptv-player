@@ -455,6 +455,7 @@ export const IT_MESSAGES = {
   'settings.overlayGlass': 'Stile dei controlli del player',
   'settings.overlayDark': 'Scuro',
   'settings.overlayFrosted': 'Satinato',
+  'settings.overlayTransparent': 'Trasparente',
   'settings.overlayHint': 'Lo stile scuro è più leggibile sul video. Quello satinato è ideale per i temi chiari.',
   'settings.guideLayout': 'Vista della Guida TV',
   'settings.guideLayoutSchedule': 'Palinsesto del canale',

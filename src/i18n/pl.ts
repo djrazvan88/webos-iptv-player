@@ -468,6 +468,7 @@ export const PL_MESSAGES = {
   'settings.overlayGlass': 'Styl panelu odtwarzacza',
   'settings.overlayDark': 'Ciemny',
   'settings.overlayFrosted': 'Matowy',
+  'settings.overlayTransparent': 'Przezroczysty',
   'settings.overlayHint': 'Ciemny jest czytelniejszy na obrazie. Matowy najlepiej pasuje do jasnych motywów.',
   'settings.guideLayout': 'Widok Programu TV',
   'settings.guideLayoutSchedule': 'Program kanału',

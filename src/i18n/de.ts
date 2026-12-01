@@ -456,6 +456,7 @@ export const DE_MESSAGES = {
   'settings.overlayGlass': 'Stil der Player-Einblendung',
   'settings.overlayDark': 'Dunkel',
   'settings.overlayFrosted': 'Mattiert',
+  'settings.overlayTransparent': 'Transparent',
   'settings.overlayHint': 'Dunkel ist über Videos leichter lesbar. Mattiert eignet sich am besten für helle Designs.',
   'settings.guideLayout': 'Ansicht der Programmübersicht',
   'settings.guideLayoutSchedule': 'Senderprogramm',

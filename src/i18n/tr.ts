@@ -450,6 +450,7 @@ export const TR_MESSAGES = {
   'settings.overlayGlass': 'Oynatıcı katmanı stili',
   'settings.overlayDark': 'Koyu',
   'settings.overlayFrosted': 'Buzlu',
+  'settings.overlayTransparent': 'Şeffaf',
   'settings.overlayHint': 'Koyu stil video üzerinde daha kolay okunur. Buzlu stil açık temalarda daha iyi görünür.',
   'settings.guideLayout': 'TV rehberi görünümü',
   'settings.guideLayoutSchedule': 'Kanal yayın akışı',

@@ -53,6 +53,9 @@ const KNOWN_FAILING: Known[] = [];
 // Surfaces no screen opens: a `todo` a screen should cover, or covered
 // `elsewhere`.
 const SWEEP_GAPS: Partial<Record<SurfaceId, Gap>> = {
+  'player.osd_controls': { elsewhere: 'Up/Down from a playing episode, walked in e2e/series.spec.ts' },
+  'player.menu:sleep': { todo: 'the fork\'s sleep timer submenu' },
+  'prompt.sleep': { todo: 'the fork\'s sleep timer prompt' },
   'tabbar:tabs': { elsewhere: 'every screen reaches it with Up, and e2e/tab-bar.spec.ts walks it' },
   'view.player': { elsewhere: 'the player has no focus ring; arrows switch channels or open the sidebar and menu, walked in e2e/player.spec.ts' },
 };

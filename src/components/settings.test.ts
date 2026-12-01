@@ -1448,6 +1448,15 @@ describe('Settings theme picker', () => {
     expect(container.querySelector('#overlay-style .toggle-option.active')!.getAttribute('data-value')).toBe('frosted');
   });
 
+  it('offers a transparent player overlay and saves it', () => {
+    settings.render();
+    expect(container.querySelector('#overlay-style .toggle-option[data-value="transparent"]')?.textContent?.trim())
+      .toBe('Transparent');
+    click('#overlay-style .toggle-option[data-value="transparent"]');
+    click('#save-settings');
+    expect(storageMock.setOverlayStyle).toHaveBeenCalledWith('transparent');
+  });
+
   it('labels the theme swatches as a child setting', () => {
     settings.render();
     expect(container.querySelector('#settings-appearance .settings-item-title')?.textContent)

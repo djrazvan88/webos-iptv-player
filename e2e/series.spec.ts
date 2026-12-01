@@ -579,6 +579,34 @@ test('CH+ and CH- step through a series\' episodes, as the OSD skips do', async 
   await expect(title).toContainText('S1 E2');
 });
 
+test('Up hands Left/Right to the OSD buttons, OK presses the one ringed, and Down hands them back', async ({ page }) => {
+  await seedSeries(page);
+  await neuterVideo(page);
+  await routeThreeEpisodes(page);
+  await page.goto('/');
+  await playSecondEpisode(page);
+
+  const osd = page.locator('#player-osd');
+  const title = osd.locator('.osd-vod-detail');
+  const next = osd.locator('[data-skip-episode="1"]');
+  const playPause = osd.locator('[data-playpause]');
+  await expect(title).toContainText('S1 E2');
+
+  await page.keyboard.press('ArrowUp');
+  await expect(playPause).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowRight');
+  await expect(next).toHaveClass(/\bfocused\b/);
+  await expect(osd.locator('.osd-scrub-time')).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(title).toContainText('S1 E3');
+  // The last episode's next is disabled, so the ring falls back to play/pause.
+  await expect(playPause).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  await expect(osd.locator('.focused')).toHaveCount(0);
+  await page.keyboard.press('ArrowLeft');
+  await expect(osd.locator('.osd-scrub-time')).toHaveCount(1);
+});
+
 test('Up Next sets the next episode\'s still beside its text and spaces its actions', async ({ page }) => {
   await seedSeries(page);
   await neuterVideo(page);

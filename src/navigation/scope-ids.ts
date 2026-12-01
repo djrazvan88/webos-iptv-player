@@ -25,6 +25,7 @@ export const SCOPES = {
   'player.menu': [
     'main', 'audio', 'subtitles', 'translate', 'speed', 'aspect', 'quality', 'sleep',
   ],
+  'player.osd_controls': [],
   'player.sidebar': [],
   'player.subtitle_offset': [],
   'player.subtitle_search': [],
