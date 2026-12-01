@@ -45,6 +45,37 @@
   };
   window.close = function () { /* su iPad si esce con il tasto Home */ };
 
+  // <video src="http://provider/..."> diretto: iOS lo rifiuta (NotSupportedError, MEDIA_ERR 4), mentre lo
+  // stesso file via proxy si apre (provato su un episodio MP4 H.264). Film, episodi e HLS nativo passano
+  // quindi dal proxy; il getter restituisce l'URL originale, così l'app vede quello che ha impostato.
+  var original = new WeakMap();
+  function mediaSrc(el, v) {
+    var p = px(String(v));
+    if (p !== String(v)) original.set(el, { url: String(v), px: p }); else original.delete(el);
+    return p;
+  }
+  function hookSrc(proto) {
+    var d = Object.getOwnPropertyDescriptor(proto, 'src');
+    if (!d || !d.set) return;
+    Object.defineProperty(proto, 'src', {
+      configurable: true, enumerable: d.enumerable,
+      get: function () {
+        var cur = d.get.call(this), o = original.get(this);
+        return o && o.px === cur ? o.url : cur;
+      },
+      set: function (v) { d.set.call(this, mediaSrc(this, v)); },
+    });
+  }
+  hookSrc(HTMLMediaElement.prototype);
+  hookSrc(HTMLSourceElement.prototype);
+  var setAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (name, value) {
+    if ((this instanceof HTMLMediaElement || this instanceof HTMLSourceElement) && String(name).toLowerCase() === 'src') {
+      value = mediaSrc(this, value);
+    }
+    return setAttr.call(this, name, value);
+  };
+
   // --- SHA-256 (solo se la pagina non ha crypto.subtle) --------------------------
   if (window.crypto && !window.crypto.subtle) {
     var K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

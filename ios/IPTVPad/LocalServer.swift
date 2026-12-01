@@ -249,8 +249,19 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
         }
     }
 
-    /// Playlist HLS arrivata dopo un redirect: la WebView vede ancora l'URL di partenza, quindi
-    /// gli URI relativi vanno resi assoluti rispetto all'URL finale (come fa la Fire TV).
+    /// http(s)://host[:porta]/percorso?query → http://localhost:47615/__p/<schema>/<host[:porta]>/percorso?query
+    static func proxied(_ url: URL) -> String {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: true), let host = parts.percentEncodedHost
+        else { return url.absoluteString }
+        let port = parts.port.map { ":\($0)" } ?? ""
+        let path = parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath
+        let query = parts.percentEncodedQuery.map { "?" + $0 } ?? ""
+        return "http://\(Self.host):\(Self.port)/__p/\(scheme)/\(host)\(port)\(path)\(query)"
+    }
+
+    /// URI della playlist risolti rispetto all'URL finale (la WebView vede ancora quello di partenza
+    /// dopo un redirect) e instradati dal proxy.
     static func absolutize(_ playlist: String, base: URL) -> String {
         guard let uriAttribute = try? NSRegularExpression(pattern: "URI=\"([^\"]+)\"") else { return playlist }
         return playlist.components(separatedBy: "\n").map { raw -> String in
@@ -262,13 +273,13 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
                 var out = line
                 for match in uriAttribute.matches(in: line, range: NSRange(location: 0, length: original.length)).reversed() {
                     let range = match.range(at: 1)
-                    if let absolute = URL(string: original.substring(with: range), relativeTo: base)?.absoluteString {
-                        out = (out as NSString).replacingCharacters(in: range, with: absolute)
+                    if let absolute = URL(string: original.substring(with: range), relativeTo: base) {
+                        out = (out as NSString).replacingCharacters(in: range, with: proxied(absolute))
                     }
                 }
                 return out
             }
-            return URL(string: trimmed, relativeTo: base)?.absoluteString ?? line
+            return URL(string: trimmed, relativeTo: base).map(proxied) ?? line
         }.joined(separator: "\n")
     }
 }
@@ -436,7 +447,9 @@ final class ProxyExchange {
         let finalURL = r.url ?? target
         let mime = (r.mimeType ?? "").lowercased()
         let hls = mime.contains("mpegurl") || finalURL.path.lowercased().hasSuffix(".m3u8")
-        if hls && finalURL != target && r.statusCode < 300 && !head {
+        // Ogni playlist HLS passa dalla riscrittura: URI relativi resi assoluti rispetto all'URL finale
+        // (dopo un redirect) e poi instradati dal proxy, perché iOS non carica media http diretti.
+        if hls && r.statusCode < 300 && !head {
             rewrite = true
             return
         }
