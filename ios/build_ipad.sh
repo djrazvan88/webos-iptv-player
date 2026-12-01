@@ -37,7 +37,7 @@ echo "== IPTV iPad $APP_VERSION ($APP_BUILD), team $TEAM_ID"
 (cd "$FORK" && node esbuild.config.mjs --preview)
 [ -f "$FORK/dist/js/preview-libs.js" ] || { echo "Manca dist/js/preview-libs.js"; exit 1; }
 rm -rf www && cp -R "$FORK/dist" www
-cp web/ipad-shim.js www/js/
+cp web/ipad-shim.js web/ipad-native.js www/js/
 HB="${HA_BACKUP:-}"; [ $IPA = 1 ] && HB=/nessuno; [ -n "$HB" ] || { [ -f "$FORK/ha-backup.json" ] && HB="$FORK/ha-backup.json" || HB="$FORK/../ha-backup.json"; }
 python3 - www "$HB" <<'P'
 import sys, json
@@ -45,7 +45,7 @@ www, hb = sys.argv[1], sys.argv[2]
 h = open(www + '/index.html').read()
 meta = '<meta name="viewport" content="width=1920, height=1080, initial-scale=1.0">'
 assert meta in h, 'viewport di index.html cambiato: aggiornare build_ipad.sh'
-h = h.replace(meta, meta + '\n  <script src="js/ipad-shim.js"></script>', 1)
+h = h.replace(meta, meta + '\n  <script src="js/ipad-shim.js"></script>\n  <script src="js/ipad-native.js"></script>', 1)
 h = h.replace('<title>webOS IPTV Player</title>', '<title>IPTV</title>')
 open(www + '/index.html', 'w').write(h)
 try:
@@ -58,8 +58,10 @@ except Exception as e:
 P
 
 xcodegen generate --quiet
+command -v pod >/dev/null || { echo "Manca CocoaPods (serve per VLCKit): brew install cocoapods"; exit 1; }
+pod install --silent
 if [ $IPA = 1 ]; then
-  xcodebuild -project IPTVPad.xcodeproj -scheme IPTVPad -configuration Release \
+  xcodebuild -workspace IPTVPad.xcworkspace -scheme IPTVPad -configuration Release \
     -destination 'generic/platform=iOS' -derivedDataPath build \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build -quiet
   rm -rf dist/Payload && mkdir -p dist/Payload
@@ -68,7 +70,7 @@ if [ $IPA = 1 ]; then
   echo "== IPA: $(pwd)/dist/IPTVPad-$APP_VERSION.ipa"
   exit 0
 fi
-xcodebuild -project IPTVPad.xcodeproj -scheme IPTVPad -configuration Release \
+xcodebuild -workspace IPTVPad.xcworkspace -scheme IPTVPad -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath build \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
   DEVELOPMENT_TEAM="$TEAM_ID" build -quiet

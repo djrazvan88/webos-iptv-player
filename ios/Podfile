@@ -1,0 +1,17 @@
+# VLCKit per i file che il player di iOS non apre (MKV, AVI, …): vedi IPTVPad/NativePlayer.swift.
+# build_ipad.sh lancia "pod install" dopo "xcodegen generate".
+platform :ios, '16.0'
+project 'IPTVPad.xcodeproj'
+
+target 'IPTVPad' do
+  use_frameworks!
+  pod 'MobileVLCKit', '~> 3.6'
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+    end
+  end
+end

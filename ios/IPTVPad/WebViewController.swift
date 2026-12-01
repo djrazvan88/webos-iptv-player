@@ -4,6 +4,7 @@ import WebKit
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private var web: WKWebView!
     private var retries = 0
+    private let native = NativePlayer()
 
     override func loadView() {
         let config = WKWebViewConfiguration()
@@ -14,11 +15,13 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.websiteDataStore = .default()   // localStorage e IndexedDB restano tra un avvio e l'altro
         // In modalità desktop l'iPad ignora il viewport della pagina, che scala l'interfaccia a 1920 px.
         config.defaultWebpagePreferences.preferredContentMode = .mobile
+        config.userContentController.add(native, name: "vlc")   // web/ipad-native.js
 
         web = WKWebView(frame: .zero, configuration: config)
+        // trasparente: sotto c'è la vista di VLC quando un file passa dal player nativo
         web.isOpaque = false
-        web.backgroundColor = .black
-        web.scrollView.backgroundColor = .black
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.scrollView.bounces = false
         web.scrollView.isScrollEnabled = false   // la pagina è fissa; le liste scorrono da sole
@@ -27,7 +30,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         web.navigationDelegate = self
         web.uiDelegate = self
         if #available(iOS 16.4, *) { web.isInspectable = true }   // Safari sul Mac → Sviluppo → iPad
-        view = web
+        let container = UIView()
+        container.backgroundColor = .black
+        container.addSubview(native.videoView)
+        web.frame = container.bounds
+        web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(web)
+        native.web = web
+        view = container
     }
 
     override func viewDidLoad() {

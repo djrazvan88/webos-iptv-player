@@ -12,11 +12,14 @@ quindi un solo sorgente e versioni allineate con LG e Fire.
 - `web/ipad-shim.js` — scala 1920×1080 sulla larghezza dell'iPad; fascia comandi nello spazio libero in basso
   (frecce, OK, Indietro, CH+/CH−, tasti colore, ripetizione tenendo premuto); trascinamento sulla barra di
   avanzamento; SHA-256 per il PIN se manca `crypto.subtle`.
+- `IPTVPad/NativePlayer.swift` + `web/ipad-native.js` — VLCKit (CocoaPods `MobileVLCKit`) per i file che il player
+  di iOS non apre (MKV, AVI, WMV, FLV, MPEG, …): il `<video>` dell'app diventa virtuale e VLC disegna sotto la
+  WKWebView trasparente, nello stesso rettangolo (stesso schema della Fire TV con ExoPlayer).
 - Il resto si usa col dito: tocco su voci e pulsanti, scorrimento delle liste.
 
 ## Requisiti (una volta)
 - Xcode con il tuo Apple ID in Impostazioni → Account (Apple Developer Program: firma valida un anno)
-- `brew install xcodegen`
+- `brew install xcodegen cocoapods` (solo per compilare sul Mac; di solito compila la CI GitHub)
 - iPad collegato col cavo la prima volta: sblocca, "Autorizza questo computer", poi sull'iPad
   Impostazioni → Privacy e sicurezza → Modalità sviluppatore → attiva (riavvio). Dopo, anche in Wi-Fi.
 

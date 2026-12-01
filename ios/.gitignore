@@ -2,3 +2,6 @@ www/
 build/
 *.xcodeproj/
 dist/
+Pods/
+Podfile.lock
+*.xcworkspace/
