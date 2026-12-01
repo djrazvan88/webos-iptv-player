@@ -1,0 +1,59 @@
+name: Build iPad
+
+# IPA senza firma dell'edizione iPad (ios/): la firma la mette Sideloadly con l'Apple ID di chi installa.
+# Pubblicata nella pre-release "ipad-latest" (sovrascritta a ogni build) e, sui tag v*, anche nella release del tag.
+# Non contiene ha-backup.json: l'indirizzo del backup su Home Assistant lo aggiunge prepara_ipa_ipad.sh sul Mac.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          brew install xcodegen
+
+      - name: Build IPA (unsigned)
+        run: bash ios/build_ipad.sh --ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipad-ipa
+          path: ios/dist/*.ipa
+
+      - name: Publish to ipad-latest
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IPA=$(ls ios/dist/*.ipa)
+          cp "$IPA" ios/dist/IPTVPad.ipa
+          gh release view ipad-latest >/dev/null 2>&1 || \
+            gh release create ipad-latest --prerelease --title "iPad (ultima build)" \
+              --notes "IPA senza firma dell'edizione iPad: si installa con Sideloadly." --target "$GITHUB_SHA"
+          gh release upload ipad-latest ios/dist/IPTVPad.ipa "$IPA" --clobber
+
+      - name: Attach to tag release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ios/dist/*.ipa

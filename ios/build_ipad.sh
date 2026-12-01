@@ -3,7 +3,8 @@
 #  1) interfaccia: build normale del fork (dist) + web/ipad-shim.js + ha-backup.json (solo restoreUrl)
 #  2) progetto Xcode generato con XcodeGen (project.yml), firma automatica con il tuo team Apple Developer
 #  3) installazione sull'iPad collegato (cavo o stessa rete) con devicectl, poi avvio
-# Uso: cd ~/Documents/Smarthome/lg-webos/webos-iptv-player/ios && bash build_ipad.sh [--no-install]
+# Uso: cd ~/Documents/Smarthome/lg-webos/webos-iptv-player/ios && bash build_ipad.sh [--no-install | --ipa]
+#      --ipa: IPA senza firma in ios/dist/ (la usa la CI; la firma la mette Sideloadly), senza ha-backup.json
 # Variabili: TEAM_ID (altrimenti letto dal certificato "Apple Development"), IPAD (identificativo devicectl),
 #            HA_BACKUP (default ../ha-backup.json, poi ../../ha-backup.json)
 set -e
@@ -17,11 +18,14 @@ if ! xcodebuild -version >/dev/null 2>&1; then
   exit 1
 fi
 xcodebuild -version | head -1
+IPA=0; [ "$1" = "--ipa" ] && IPA=1
 
+if [ $IPA = 1 ]; then TEAM_ID=""; else
 TEAM_ID="${TEAM_ID:-$(security find-certificate -c "Apple Development" -p 2>/dev/null \
   | openssl x509 -noout -subject -nameopt multiline 2>/dev/null \
   | awk -F'= ' '/organizationalUnitName/{print $2; exit}')}"
 [ -n "$TEAM_ID" ] || { echo "Team Apple non trovato: Xcode → Impostazioni → Account → aggiungi il tuo Apple ID (oppure TEAM_ID=XXXXXXXXXX bash build_ipad.sh)"; exit 1; }
+fi
 APP_VERSION=$(node -p "require('$FORK/package.json').version")
 APP_BUILD=$(git -C "$FORK" rev-list --count HEAD)
 export TEAM_ID APP_VERSION APP_BUILD
@@ -31,7 +35,7 @@ echo "== IPTV iPad $APP_VERSION ($APP_BUILD), team $TEAM_ID"
 (cd "$FORK" && node esbuild.config.mjs)
 rm -rf www && cp -R "$FORK/dist" www
 cp web/ipad-shim.js www/js/
-HB="${HA_BACKUP:-}"; [ -n "$HB" ] || { [ -f "$FORK/ha-backup.json" ] && HB="$FORK/ha-backup.json" || HB="$FORK/../ha-backup.json"; }
+HB="${HA_BACKUP:-}"; [ $IPA = 1 ] && HB=/nessuno; [ -n "$HB" ] || { [ -f "$FORK/ha-backup.json" ] && HB="$FORK/ha-backup.json" || HB="$FORK/../ha-backup.json"; }
 python3 - www "$HB" <<'P'
 import sys, json
 www, hb = sys.argv[1], sys.argv[2]
@@ -51,6 +55,16 @@ except Exception as e:
 P
 
 xcodegen generate --quiet
+if [ $IPA = 1 ]; then
+  xcodebuild -project IPTVPad.xcodeproj -scheme IPTVPad -configuration Release \
+    -destination 'generic/platform=iOS' -derivedDataPath build \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build -quiet
+  rm -rf dist/Payload && mkdir -p dist/Payload
+  cp -R build/Build/Products/Release-iphoneos/IPTVPad.app dist/Payload/
+  (cd dist && rm -f "IPTVPad-$APP_VERSION.ipa" && zip -qry "IPTVPad-$APP_VERSION.ipa" Payload && rm -rf Payload)
+  echo "== IPA: $(pwd)/dist/IPTVPad-$APP_VERSION.ipa"
+  exit 0
+fi
 xcodebuild -project IPTVPad.xcodeproj -scheme IPTVPad -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath build \
   -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
