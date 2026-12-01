@@ -24,6 +24,8 @@ export interface Channel {
   httpHeaders?: Record<string, string>;
   /** The raw `|Name=value` header suffix split off `url`; part of the identity. */
   urlSuffix?: string;
+  /** The suffix's separator when the playlist percent-encoded it (`%7C`). */
+  urlSuffixSeparator?: '%7C' | '%7c';
   /** Optional logical channel number declared by the source. */
   channelNumber?: number;
   /** EPG shift in hours declared by tvg-shift/timeshift. */
@@ -79,6 +81,8 @@ export interface LivePlaybackSnapshot {
   channel: Channel;
   muted: boolean;
   status: LivePlaybackStatus;
+  /** What a failed channel says, set while status is 'error' after recovery gave up. */
+  failure: string | null;
 }
 
 export type ChannelHealthStatus = 'healthy' | 'suspect' | 'unavailable';
@@ -107,11 +111,7 @@ export interface EpgSource {
   offsetMinutes?: number;
 }
 
-export interface ManualEpgSource {
-  url: string;
-  /** Empty means the source applies to every playlist. */
-  playlistIds: string[];
-}
+export type { ManualEpgSource } from '../shared/setup';
 
 export interface ParsedPlaylist {
   channels: Channel[];
@@ -587,6 +587,8 @@ export interface VodInfo {
   imdbId: string;
   tmdbId: string;
   year: number;
+  // A YouTube video ID; absent from details cached before trailers existed.
+  trailer?: string;
 }
 
 export interface SeriesCategory {
@@ -632,6 +634,7 @@ export interface SeriesInfo {
   imdbId: string;
   tmdbId: string;
   year: number;
+  trailer?: string;
   seasons: number[];
   episodesBySeason: Record<number, Episode[]>;
 }

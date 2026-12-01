@@ -1,10 +1,24 @@
-import { fakeAiConfig, test, expect, routeLiveManifest, routeFakeAi, enterTab, liveLoaded, type Page } from './helpers';
+import { test, expect, routeLiveManifest, type Page } from './helpers';
 import { E2E_ENV } from '../playwright.config';
 import { seedXtream } from './fixtures/xtream';
+import type { SurfaceId } from '../src/navigation/scope-ids';
 import { channelPlaylist, guide } from './fixtures/live';
 import {
-  KEYS, DIRECTIONS, seededRandom, installNavBox, hover, type Direction, type NavBoxWindow,
+  KEYS, DIRECTIONS, SURFACE_IDS, seededRandom, type Gap, installNavBox, type Direction, type NavBoxWindow,
 } from './navigation-helpers';
+import {
+  type Box, type Item, type Focus, type ProbeScreen, type Probe, type ProbeWindow, type Screen,
+  probeOf, readFocus, opened,
+} from './sweep/shared';
+import { tabbarScreens } from './sweep/tabbar';
+import { liveScreens } from './sweep/live';
+import { guideScreens } from './sweep/guide';
+import { catalogScreens } from './sweep/catalog';
+import { searchScreens } from './sweep/search';
+import { playerScreens } from './sweep/player';
+import { settingsScreens } from './sweep/settings';
+import { parentalScreens } from './sweep/parental';
+import { reminderScreens } from './sweep/reminders';
 
 // Generic D-pad invariants on every main screen, with no rules of the
 // screen's own (navigation-catalog-detail.spec.ts has those for the detail screens):
@@ -36,47 +50,12 @@ interface Known {
 
 const KNOWN_FAILING: Known[] = [];
 
-interface Box { top: number; bottom: number; left: number; right: number }
-
-interface Item {
-  id: string; label: string; box: Box; column: string; group: string;
-  // Why it is not on screen; empty when it is.
-  hidden: string;
-  // Its nearest nav container, and whether SpatialNav could move to it
-  // (laid out and visible, if maybe scrolled away or covered).
-  container: string; navigable: boolean;
-  // What it belongs to, by the screen's `tags`.
-  tag: string;
-}
-
-interface Focus {
-  kind: 'item' | 'tab' | 'none' | 'other';
-  item: Item | null;
-  owner: string;
-}
-
-interface ProbeScreen {
-  root: string; focusables: string; columns: Array<[string, string]>;
-  // A surface that paints its own cells (the guide's timeline): `cells` are
-  // its pooled cell nodes, named by their text, or by the `cellRow` beside
-  // them when empty; `ring` is the one element that rings the focused cell;
-  // and the pointer reaches a cell by moving over `surface`.
-  cells?: string; cellRow?: string; ring?: string; surface?: string;
-  // [selector, attribute]: the attribute of the first ancestor-or-self an
-  // element has matching the selector, tried in order, is its tag.
-  tags: Array<[string, string]>;
-}
-
-interface Probe {
-  scan(s: ProbeScreen): Item[];
-  focus(s: ProbeScreen): Focus;
-  after(s: ProbeScreen, from: string): Promise<{ focus: Focus; from: Box | null }>;
-  place(s: ProbeScreen, id: string, other: string | null): Promise<string>;
-  // Notes where every scroller in the screen is, for place to go back to.
-  home(s: ProbeScreen): void;
-}
-
-type ProbeWindow = Window & { __navProbe: Probe };
+// Surfaces no screen opens: a `todo` a screen should cover, or covered
+// `elsewhere`.
+const SWEEP_GAPS: Partial<Record<SurfaceId, Gap>> = {
+  'tabbar:tabs': { elsewhere: 'every screen reaches it with Up, and e2e/tab-bar.spec.ts walks it' },
+  'view.player': { elsewhere: 'the player has no focus ring; arrows switch channels or open the sidebar and menu, walked in e2e/player.spec.ts' },
+};
 
 // Installed before the app loads, so every probe is one page round trip.
 function installProbe(): void {
@@ -179,11 +158,14 @@ function installProbe(): void {
   const focus = (s: ProbeScreen): Focus => {
     const owner = document.querySelector('[data-ring-owner]');
     const ownerName = owner ? owner.getAttribute('data-focus-scope') || owner.id || owner.className : 'none';
-    if (owner && (owner.closest('#tab-bar, .tab-bar') || owner.querySelector('.tab-bar-inner'))) {
+    const { root, els, idOf } = elements(s);
+    const inside = s.inTabBar
+      ? !!root && ownerName === s.scope
+      : !!root && !!owner && (owner === root || root.contains(owner) || owner.contains(root));
+    if (!inside && owner && (owner.closest('#tab-bar, .tab-bar') || owner.querySelector('.tab-bar-inner'))) {
       return { kind: 'tab', item: null, owner: ownerName };
     }
-    const { root, els, idOf } = elements(s);
-    if (!root || !owner || !(owner === root || root.contains(owner) || owner.contains(root))) {
+    if (!root || !inside) {
       return { kind: 'other', item: null, owner: ownerName };
     }
     let el: Element | null = null;
@@ -265,14 +247,18 @@ function installProbe(): void {
     },
     async place(s, id, other) {
       const active = document.activeElement as HTMLElement | null;
-      // A field with the caret only notes what the pointer hovers.
-      if (active && active.tagName === 'INPUT' && document.querySelector(s.root)?.contains(active)) active.blur();
+      let target = find(s, id);
+      // A field with the caret only notes what the pointer hovers; keep it
+      // focused when it is itself the target.
+      if (active && active.tagName === 'INPUT' && active !== target && document.querySelector(s.root)?.contains(active)) {
+        active.blur();
+      }
       const away = other !== null ? find(s, other) : null;
       if (away) {
         hover(away, s);
         await settle();
       }
-      let target = find(s, id);
+      target = find(s, id);
       // A virtual list scrolled away has dropped it: scroll back, as a wheel
       // would, to where the screen started.
       for (let i = 0; i < 4 && !target && homes.length; i++) {
@@ -321,578 +307,19 @@ async function seed(page: Page): Promise<void> {
 }
 
 // --- Screens
-
-interface Cross {
-  from: string; direction: Direction; to: string; why: string;
-  // The target must share the source's tag, when the source has one.
-  sameTag?: boolean;
-}
-
-interface Screen extends ProbeScreen {
-  name: string;
-  // Seeds more than the shared accounts, after them.
-  seed?(page: Page): Promise<void>;
-  open(page: Page): Promise<void>;
-  // Side-by-side columns, where Left and Right legitimately change line.
-  cross: Cross[];
-  // Rules of the screen's own, checked in a test of their own.
-  check?(page: Page): Promise<void>;
-  // D explores what keys scroll into view too, once nothing on screen at the
-  // start has keys left: a key leads off screen before the way back.
-  followScroll?: boolean;
-  // Keys that close the screen by design (the player menu), and how to tell
-  // it closed; after one does, `open` shows it again. A key that leaves the
-  // screen open but loses focus is still judged.
-  closedBy?: { keys: Direction[]; closed(page: Page): Promise<boolean> };
-}
-
-const probeOf = (s: Screen): ProbeScreen => ({
-  root: s.root, focusables: s.focusables, columns: s.columns, tags: s.tags,
-  cells: s.cells, cellRow: s.cellRow, ring: s.ring, surface: s.surface,
-});
-
-const readFocus = (page: Page, s: Screen) =>
-  page.evaluate((p) => (window as unknown as ProbeWindow).__navProbe.focus(p), probeOf(s));
-
-// Wait until the screen owns the keys with a ring, spending the first key on
-// showing a ring a pointer tab click deferred.
-async function ownKeys(page: Page, s: Screen): Promise<void> {
-  await expect.poll(async () => (await readFocus(page, s)).kind !== 'other', { timeout: 10_000 }).toBe(true);
-  const deferred = await page.evaluate(() => document.querySelector('[data-ring-owner]')?.getAttribute('data-ring-owner'));
-  const first = await readFocus(page, s);
-  if (deferred === 'deferred' || first.kind !== 'item') await page.keyboard.press('ArrowDown');
-  await expect.poll(async () => (await readFocus(page, s)).kind, { timeout: 5000 }).toBe('item');
-}
-
-async function openTab(page: Page, section: 'epg' | 'settings' | 'movies' | 'series' | 'search'): Promise<void> {
-  await page.goto('/');
-  await liveLoaded(page);
-  await enterTab(page, section);
-}
-
-// M3U playlists in place of the Xtream account, each the first `per` of the
-// shared channels, and the shared guide as a manual source.
-async function seedM3u(page: Page, playlists: number, per: number): Promise<void> {
-  const playlist = channelPlaylist(per, { name: (i) => `${i % 20 === 1 ? 'One' : 'Ch'} ${i}` });
-  await page.route('**/list*.m3u', (r) => r.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: playlist }));
-  const xmltv = guide(12, { title: (c, i) => `${i % 4 ? 'Show' : 'One'} ${c}-${i}` });
-  await page.route('**/guide.xml', (r) => r.fulfill({ status: 200, contentType: 'application/xml', body: xmltv }));
-  await page.addInitScript((n) => {
-    localStorage.setItem('iptv_playlists', JSON.stringify(Array.from({ length: n }, (_, i) =>
-      ({ id: `p${i + 1}`, name: `List ${i + 1}`, url: `http://host/list${i + 1}.m3u` }))));
-    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/guide.xml', playlistIds: [] }]));
-  }, playlists);
-}
-
-// Three series categories of 30, so rails fill the screen. Series One stays
-// first in Cat B.
-async function seedSeries(page: Page): Promise<void> {
-  const categories = ['2', '3', '4'];
-  await page.route('**/player_api.php*', (route) => {
-    const url = new URL(route.request().url());
-    const action = url.searchParams.get('action');
-    const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
-    if (action === 'get_series_categories') {
-      return json(categories.map((id) => ({ category_id: id, category_name: `Cat ${'ABCD'[Number(id) - 1]}` })));
-    }
-    if (action !== 'get_series') return route.fallback();
-    const asked = url.searchParams.get('category_id');
-    return json((asked ? [asked] : categories).flatMap((id) => Array.from({ length: 30 }, (_, i) => (
-      id === '2' && i === 0 ? { series_id: 20, name: 'Series One', cover: '', category_id: '2' }
-        : { series_id: Number(id) * 1000 + i, name: `Series ${id}-${String(i)}`, cover: '', category_id: id }))));
-  });
-}
-
-const SETTINGS: Omit<Screen, 'name' | 'open'> = {
-  root: '#view-settings',
-  focusables: '[data-focusable]',
-  columns: [['categories', '.settings-sidebar'], ['actions', '.settings-actions'], ['pane', '.settings-scroll']],
-  tags: [['[data-settings-category]', 'data-settings-category'], ['[data-settings-target]', 'data-settings-target']],
-  cross: [
-    { from: 'categories', direction: 'right', to: 'pane', sameTag: true, why: 'Right enters the category shown' },
-    { from: 'pane', direction: 'left', to: 'categories', sameTag: true, why: 'Left returns to the category of the control' },
-    { from: 'actions', direction: 'left', to: 'categories', why: 'Left from Cancel returns to the category, as from the pane' },
-  ],
-  // Right from a category scrolled down to its end enters its first control,
-  // above the pane's top.
-  followScroll: true,
-};
-
-// Each category after General scrolled to the top of the pane, so its own
-// controls are what is on screen.
-const SETTINGS_CATEGORIES = ['sources', 'guide', 'appearance', 'playback', 'subtitles', 'ai', 'advanced', 'data'];
-
-const LIVE: Omit<Screen, 'name' | 'open'> = {
-  root: '#view-channels',
-  focusables: '[data-focusable]',
-  columns: [['groups', '.sidebar'], ['channels', '.channel-main']],
-  tags: [],
-  cross: [
-    { from: 'groups', direction: 'right', to: 'channels', why: 'Right enters the channel list where it was left' },
-    { from: 'channels', direction: 'left', to: 'groups', why: 'Left returns to the group shown' },
-  ],
-};
-
-const MANY_GROUPS = 45;
-// The group a Live many groups screen selects, below the group list's
-// rendered window once that is scrolled back to the top.
-const FAR_GROUP = 'Group 40';
-
-const ringOn = (page: Page, selector: string) => page.evaluate((sel) =>
-  !!document.querySelector(`#view-channels ${sel}`)?.classList.contains('focused'), selector);
-
-async function inGroupList(page: Page, selector: string): Promise<boolean> {
-  return page.locator('#view-channels .group-list').evaluate((list, sel) => {
-    const el = list.querySelector(sel);
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const l = list.getBoundingClientRect();
-    return r.height > 0 && r.top >= l.top - 1 && r.bottom <= l.bottom + 1;
-  }, selector);
-}
-
-const SEARCH: Omit<Screen, 'name' | 'open'> = {
-  root: '#view-search',
-  focusables: '[data-focusable]',
-  columns: [],
-  tags: [],
-  cross: [],
-};
-
-async function searchFor(page: Page, query: string): Promise<void> {
-  await openTab(page, 'search');
-  await page.locator('.tab-bar-search-input').fill(query);
-}
-
-// Down from the box while a query or a source is still in flight races the
-// re-rank that replaces the results, and can leave the focus nowhere.
-async function leaveSearchBox(page: Page): Promise<void> {
-  await expect(page.locator('#view-search .search-view[data-search-pending="false"][data-search-partial="false"]'))
-    .toHaveCount(1);
-  await page.locator('.tab-bar-search-input').press('ArrowDown');
-}
-
-// A fake AI server whose filter searches the keyword alone, so AI search
-// shows its filter above every kind of result.
-async function seedAiSearch(page: Page): Promise<void> {
-  await page.addInitScript((config) => {
-    localStorage.setItem('iptv_llm', config);
-  }, fakeAiConfig());
-  await page.route('http://ai.test/v1/chat/completions', (route) => {
-    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
-    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
-    const filter = {
-      types: [], keywords: ['one'], groups: [], categories: [], genres: [], time: 'any', from_hour: -1, to_hour: -1,
-    };
-    return route.fulfill({ status: 200, headers: cors, contentType: 'application/json',
-      body: JSON.stringify({ choices: [{ message: { content: JSON.stringify(filter) } }] }) });
-  });
-}
+// Ordered so Playwright's count-based 4-way --shard splits the heaviest
+// families (player, settings) evenly across shards.
 
 const SCREENS: Screen[] = [
-  {
-    ...LIVE,
-    name: 'Live',
-    async open(page) {
-      await page.goto('/');
-      await liveLoaded(page);
-      await expect(page.locator('#view-channels .channel-item').first()).toBeVisible();
-    },
-  },
-  {
-    ...LIVE,
-    name: 'Live many groups',
-    followScroll: true,
-    async seed(page) {
-      const playlist = channelPlaylist(200, {
-        name: (i) => `Ch ${i}`,
-        group: (i) => `Group ${String((i - 1) % MANY_GROUPS + 1).padStart(2, '0')}`,
-      });
-      await page.route('**/get.php*', (r) => r.fulfill({
-        status: 200, contentType: 'application/x-mpegurl', body: playlist,
-      }));
-    },
-    async open(page) {
-      await page.goto('/');
-      await liveLoaded(page);
-      const list = page.locator('#view-channels .group-list');
-      const far = page.locator(`#view-channels .group-item[data-group="source:${FAR_GROUP}"]`);
-      // Scrolled down to it, as a wheel would, and picked by OK, so no
-      // pointer stays over the list to hover what scrolls under it.
-      await expect.poll(async () => {
-        await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-        return far.count();
-      }).toBe(1);
-      await hover(far);
-      await expect(far).toHaveClass(/\bfocused\b/);
-      await page.keyboard.press('Enter');
-      await expect(far).toHaveClass(/\bactive\b/);
-      await expect(page.locator('#view-channels .channel-item').first()).toBeVisible();
-      await hover(page.locator('#view-channels .channel-main [data-list-position="0"]'));
-      await expect.poll(async () => {
-        await list.evaluate((el) => { el.scrollTop = 0; });
-        return far.count();
-      }).toBe(0);
-    },
-    async check(page) {
-      const list = page.locator('#view-channels .group-list');
-      const group = (n: number) => `.group-item[data-group="source:Group ${String(n)}"]`;
-      const far = group(Number(FAR_GROUP.slice(-2)));
-      const fromEdit = async () => {
-        await expect.poll(async () => {
-          await list.evaluate((el) => { el.scrollTop = 0; });
-          return page.locator(`#view-channels ${far}`).count();
-        }).toBe(0);
-        await hover(page.locator('#view-channels [data-edit-channels]'));
-        await expect.poll(() => ringOn(page, '[data-edit-channels]')).toBe(true);
-      };
-      await fromEdit();
-      await page.keyboard.press('ArrowDown');
-      await expect.poll(() => ringOn(page, far)).toBe(true);
-      await expect.poll(() => inGroupList(page, far)).toBe(true);
-      // Keys straight after the reveal, while its scroll is still settling.
-      await fromEdit();
-      for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowDown');
-      const next = Number(FAR_GROUP.slice(-2)) + 2;
-      await expect.poll(() => ringOn(page, group(next)), `Down to Group ${String(next)}`).toBe(true);
-      await expect.poll(() => inGroupList(page, group(next))).toBe(true);
-      // One group a key on to the real last group, which Down keeps.
-      for (let n = next + 1; n <= MANY_GROUPS; n++) {
-        await page.keyboard.press('ArrowDown');
-        await expect.poll(() => ringOn(page, group(n)), `Down to Group ${String(n)}`).toBe(true);
-      }
-      const last = group(MANY_GROUPS);
-      for (let i = 0; i < 2; i++) {
-        await page.keyboard.press('ArrowDown');
-        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-        expect(await ringOn(page, last), 'Down at the last group').toBe(true);
-      }
-      await expect.poll(() => inGroupList(page, last)).toBe(true);
-      await expect(page.locator('#view-channels .focused')).toHaveCount(1);
-    },
-  },
-  {
-    ...LIVE,
-    name: 'Live playlist tabs',
-    seed: (page) => seedM3u(page, 3, 70),
-    async open(page) {
-      await page.goto('/');
-      await liveLoaded(page);
-      await expect(page.locator('#view-channels .playlist-tab')).toHaveCount(4);
-      await expect(page.locator('#view-channels .channel-item').first()).toBeVisible();
-    },
-  },
-  {
-    name: 'Guide',
-    root: '#view-epg',
-    // The guide lights its own rows: no [data-focusable] there.
-    focusables: '[data-hover-target], .epg-search-wrap, [data-epg-reminders]',
-    columns: [['menu', '.epg-group-menu'], ['channels', '.epg-channels-pane'], ['programs', '.epg-right-pane']],
-    tags: [],
-    cross: [
-      { from: 'channels', direction: 'left', to: 'menu', why: 'Left opens the group menu over the channels' },
-      { from: 'menu', direction: 'left', to: 'channels', why: 'Left closes the group menu' },
-      { from: 'channels', direction: 'right', to: 'programs', why: 'Right enters the programs of the channel' },
-      { from: 'programs', direction: 'left', to: 'channels', why: 'Left returns to the channel' },
-    ],
-    async open(page) {
-      await openTab(page, 'epg');
-      await expect(page.locator('#view-epg .epg-programme-item').first()).toBeVisible();
-    },
-  },
-  {
-    ...SETTINGS,
-    name: 'Settings',
-    async open(page) {
-      await openTab(page, 'settings');
-      await expect(page.locator('#view-settings .settings-nav-item').first()).toBeVisible();
-    },
-  },
-  ...SETTINGS_CATEGORIES.map((category): Screen => ({
-    ...SETTINGS,
-    name: `Settings ${category}`,
-    async open(page) {
-      await openTab(page, 'settings');
-      const item = page.locator(`#view-settings .settings-nav-item[data-settings-target="${category}"]`);
-      await item.click();
-      await expect(item).toHaveClass(/\bactive\b/);
-      const pane = page.locator('#view-settings .settings-scroll');
-      // Scrolled until the category heads the pane, or the pane can go no further.
-      await expect.poll(() => pane.evaluate((el, id) => {
-        const section = document.getElementById(`settings-${id}`)!;
-        const atTop = Math.abs(section.getBoundingClientRect().top - el.getBoundingClientRect().top) <= 2;
-        return atTop || el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-      }, category)).toBe(true);
-      // The last category on to the end of the pane, as a wheel would, so
-      // its last line shows above the actions bar.
-      if (category === SETTINGS_CATEGORIES[SETTINGS_CATEGORIES.length - 1]) {
-        await pane.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-        await expect.poll(() => pane.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 2)).toBe(true);
-      }
-    },
-  })),
-  {
-    name: 'Player translation language',
-    root: '#player-menu',
-    focusables: '.menu-item',
-    columns: [],
-    tags: [],
-    cross: [],
-    // Left and Right close the player menu.
-    closedBy: {
-      keys: ['left', 'right'],
-      closed: (page) => page.locator('#player-menu').evaluate((el) => !el.classList.contains('visible')),
-    },
-    async seed(page) {
-      await routeFakeAi(page, () => ({}));
-    },
-    async open(page) {
-      const menu = page.locator('#player-menu');
-      if (!await page.locator('#view-player').isVisible()) {
-        await openTab(page, 'movies');
-        await hover(page.locator('#view-movies .catalog-tile[data-item-id="10"]').first());
-        await page.keyboard.press('Enter');
-        await expect(page.locator('#view-movies .detail-plot')).toBeVisible();
-        await hover(page.locator('#view-movies [data-action="play"]'));
-        await page.keyboard.press('Enter');
-        await expect(page.locator('#player-osd .osd-channel-name')).toBeVisible();
-      }
-      const openSubtitles = async () => {
-        await page.mouse.move(960, 540);
-        await page.mouse.move(1900, 540);
-        await expect(menu).toBeVisible();
-        await hover(menu.locator('[data-menu-action="__subs_open__"]'));
-        await page.keyboard.press('Enter');
-      };
-      await openSubtitles();
-      const sub = menu.locator('.menu-item[data-menu-action="__subs_track__"]:not([data-track-index="-1"])').first();
-      if (!(await sub.textContent())?.includes('✓')) {
-        await hover(sub);
-        await page.keyboard.press('Enter');
-        await openSubtitles();
-      }
-      await hover(menu.locator('[data-menu-action="__subs_translate_open__"]'));
-      await page.keyboard.press('Enter');
-      await expect(menu.locator('[data-menu-action="__subs_translate_pick__"]').first()).toBeVisible();
-      // Done sliding in, so every row is where the probe measures it.
-      await expect.poll(() => menu.evaluate((el) => getComputedStyle(el).transform))
-        .toMatch(/^(none|matrix\(1, 0, 0, 1, 0, 0\))$/);
-    },
-  },
-  {
-    name: 'Parental suggestion review',
-    root: '.suggestion-review',
-    focusables: '[data-focusable]',
-    columns: [['actions', '.suggestion-review-actions'], ['list', '.suggestion-review-list']],
-    tags: [],
-    cross: [],
-    followScroll: true,
-    async seed(page) {
-      // Every group flagged, half of them high-confidence, so the list scrolls.
-      await routeFakeAi(page, (user) => ({
-        flagged: (JSON.parse(user) as { items: Array<{ i: number }> }).items.map((item) => ({
-          i: item.i, verdict: item.i % 3 ? 'mature' : 'adult', confidence: item.i % 2 ? 'low' : 'high',
-        })),
-      }));
-    },
-    async open(page) {
-      await openTab(page, 'settings');
-      await page.locator('#manage-parental-controls').click();
-      const prompt = page.locator('.parental-pin-prompt .parental-pin-input');
-      await prompt.fill('1234');
-      await expect(page.locator('.parental-pin-prompt h2')).toContainText('Confirm');
-      await prompt.fill('1234');
-      await page.locator('#view-parental-controls [data-parental-ai]').click();
-      await page.locator('.confirmation-prompt [data-confirm-action="confirm"]').click();
-      await page.mouse.move(1, 1);
-      await expect(page.locator('.suggestion-review .focused')).toHaveCount(1);
-    },
-  },
-  {
-    name: 'AI program genres prompt',
-    root: '.confirmation-prompt',
-    focusables: '[data-focusable]',
-    columns: [],
-    tags: [],
-    cross: [],
-    async seed(page) {
-      await routeFakeAi(page, () => ({ items: [] }));
-    },
-    async open(page) {
-      await openTab(page, 'settings');
-      await page.locator('#view-settings .settings-nav-item[data-settings-target="ai"]').click();
-      await page.locator('#ai-program-genres .toggle-option[data-value="on"]').click();
-      await expect(page.locator('.confirmation-prompt .confirmation-title')).toHaveText('AI program genres');
-      await expect(page.locator('.confirmation-prompt [data-confirm-action="confirm"]')).toBeEnabled();
-      await page.mouse.move(1, 1);
-      await expect(page.locator('.confirmation-prompt .focused')).toHaveCount(1);
-    },
-  },
-  {
-    name: 'Guide timeline',
-    root: '#view-epg',
-    // The timeline paints its own cells and one ring over the focused one.
-    focusables: '[data-hover-target]:not(.epg-tl-surface), .epg-search-wrap, [data-epg-reminders], .tl-cell',
-    cells: '.tl-cell',
-    cellRow: '.tl-name',
-    ring: '.epg-tl-focus',
-    surface: '.epg-tl-surface',
-    columns: [['menu', '.epg-group-menu'], ['timeline', '.epg-tl']],
-    tags: [],
-    cross: [],
-    async seed(page) {
-      await page.addInitScript(() => localStorage.setItem('iptv_guide_layout', JSON.stringify('timeline')));
-    },
-    async open(page) {
-      await openTab(page, 'epg');
-      await expect(page.locator('#view-epg .epg-tl-surface .tl-cell').first()).toBeVisible();
-    },
-  },
-  {
-    name: 'Theme editor',
-    root: '.theme-editor-host',
-    focusables: '[data-focusable]',
-    columns: [['heading', '.theme-editor-heading'], ['list', '.theme-editor-list']],
-    tags: [],
-    cross: [],
-    followScroll: true,
-    async open(page) {
-      await openTab(page, 'settings');
-      await page.locator('#view-settings .settings-nav-item[data-settings-target="appearance"]').click();
-      await page.locator('[data-theme-new]').click();
-      await page.mouse.move(1, 1);
-      await expect(page.locator('.theme-editor [data-color-seed="accent"]')).toHaveClass(/focused/);
-    },
-  },
-  {
-    name: 'Theme color picker',
-    root: '.theme-color-picker',
-    focusables: '[data-focusable]',
-    columns: [['palette', '.theme-picker-grid'], ['fine', '.theme-picker-dialog']],
-    tags: [],
-    cross: [],
-    async open(page) {
-      await openTab(page, 'settings');
-      await page.locator('#view-settings .settings-nav-item[data-settings-target="appearance"]').click();
-      await page.locator('[data-theme-new]').click();
-      await page.mouse.move(1, 1);
-      await page.keyboard.press('Enter');
-      await expect(page.locator('.theme-color-picker .theme-picker-cell').first()).toHaveClass(/focused/);
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Search',
-    async open(page) {
-      await searchFor(page, 'one');
-      const view = page.locator('#view-search');
-      await expect(view.locator('.search-channel-tile').first()).toBeVisible();
-      await expect(view.locator('.search-program-row').first()).toBeVisible();
-      await expect(view.locator('.catalog-tile[data-stream-id="10"]')).toHaveCount(1);
-      await expect(view.locator('.catalog-tile[data-series-id="20"]')).toHaveCount(1);
-      await leaveSearchBox(page);
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Search AI search',
-    seed: seedAiSearch,
-    async open(page) {
-      await searchFor(page, 'one tonight');
-      const view = page.locator('#view-search');
-      const ask = view.locator('.search-ask-action');
-      await expect(ask).toBeVisible();
-      await page.locator('.tab-bar-search-input').press('ArrowDown');
-      await expect(ask).toHaveClass(/focused/);
-      await page.keyboard.press('Enter');
-      await expect(view.locator('.search-ask-summary')).toBeVisible();
-      await expect(view.locator('.search-channel-tile').first()).toBeVisible();
-      await expect(view.locator('.search-program-row').first()).toBeVisible();
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Search with AI search offered',
-    seed: seedAiSearch,
-    async open(page) {
-      await searchFor(page, 'one');
-      const view = page.locator('#view-search');
-      await expect(view.locator('.search-ask-action')).toBeVisible();
-      await expect(view.locator('.search-channel-tile').first()).toBeVisible();
-      await expect(view.locator('.search-program-row').first()).toBeVisible();
-      await leaveSearchBox(page);
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Search M3U',
-    seed: (page) => seedM3u(page, 1, 200),
-    async open(page) {
-      await searchFor(page, 'one');
-      const view = page.locator('#view-search');
-      await expect(view.locator('.search-channel-rail .search-channel-tile').first()).toBeVisible();
-      await expect(view.locator('.search-program-row').first()).toBeVisible();
-      await leaveSearchBox(page);
-    },
-  },
-  {
-    name: 'Search Recent searches',
-    root: '.search-history-dropdown',
-    focusables: '[data-focusable]',
-    columns: [['clear', '.search-history-clear'], ['searches', '.search-history-tiles']],
-    tags: [],
-    cross: [
-      { from: 'searches', direction: 'right', to: 'clear', why: 'Right from the end of the top line reaches Clear above it' },
-      { from: 'clear', direction: 'left', to: 'searches', why: 'Left from Clear returns to the end of the top line' },
-    ],
-    async seed(page) {
-      await page.addInitScript(() => {
-        localStorage.setItem('iptv_search_history', JSON.stringify(
-          ['one', 'Ch 2', 'Show 3', 'Movie', 'Series', 'Alpha', 'Bravo', 'Charlie', 'Ch 40', 'One 21']));
-      });
-    },
-    async open(page) {
-      await openTab(page, 'search');
-      const tiles = page.locator('.search-history-dropdown .search-history-tile');
-      await expect(tiles.first()).toBeVisible();
-      await page.locator('.tab-bar-search-input').press('ArrowDown');
-      await expect(tiles.first()).toHaveClass(/focused/);
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Movies',
-    root: '#view-movies',
-    async open(page) {
-      await openTab(page, 'movies');
-      await expect(page.locator('#view-movies .catalog-see-all[data-category-id="2"]')).toHaveCount(1);
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Movies See all',
-    root: '#view-movies',
-    async open(page) {
-      await openTab(page, 'movies');
-      const seeAll = page.locator('#view-movies .catalog-see-all[data-category-id="1"]');
-      await expect(seeAll).toHaveCount(1);
-      await ownKeys(page, this);
-      await hover(seeAll);
-      await page.keyboard.press('Enter');
-      await expect(page.locator('#view-movies .catalog-grid-title')).toHaveText('Cat A');
-      await expect(page.locator('#view-movies .catalog-grid .catalog-tile').first()).toBeVisible();
-    },
-  },
-  {
-    ...SEARCH,
-    name: 'Series',
-    root: '#view-series',
-    seed: seedSeries,
-    async open(page) {
-      await openTab(page, 'series');
-      await expect(page.locator('#view-series .catalog-tile[data-item-id="20"]').first()).toBeVisible();
-    },
-  },
+  ...settingsScreens,
+  ...parentalScreens,
+  ...liveScreens,
+  ...reminderScreens,
+  ...playerScreens,
+  ...tabbarScreens,
+  ...searchScreens,
+  ...catalogScreens,
+  ...guideScreens,
 ];
 
 // --- Checking one key
@@ -927,15 +354,9 @@ function judge(s: Screen, from: Item, direction: Direction, pre: Item[], focus: 
   const cy = (b: Box) => (b.top + b.bottom) / 2;
   if (to.id === from.id) {
     if (lineInvariant !== 'B') return { violations, allowed };
-    // As the key found it: anything navigable on the line that way, within
-    // the source's own nav container, is where Left or Right should have
-    // gone. A screen that moves its own focus (the guide) has none.
-    const source = pre.find((i) => i.id === from.id) ?? from;
-    const S = source.box;
-    const ahead = source.container && pre.find((i) => i.id !== source.id && i.navigable && i.container === source.container
-      && Math.min(S.bottom, i.box.bottom) - Math.max(S.top, i.box.top) > 0.5
-      && (direction === 'right' ? cx(i.box) - cx(S) > 5 : cx(S) - cx(i.box) > 5));
-    if (ahead) fail('B', `stayed, with ${ahead.label} on its line that way (${fmt(S)} to ${fmt(ahead.box)})`);
+    // Anything on the line that way is where Left or Right should have gone.
+    const ahead = aheadOnLine(from, direction, pre);
+    if (ahead) fail('B', `stayed, with ${ahead.label} on its line that way (${fmt(ahead.from)} to ${fmt(ahead.box)})`);
     return { violations, allowed };
   }
   // Both boxes as the key found them, so a pane scrolling its new focus into
@@ -961,8 +382,25 @@ function judge(s: Screen, from: Item, direction: Direction, pre: Item[], focus: 
   if (!rule) fail(lineInvariant, `-> ${to.label} [${to.column}], ${wrong}`);
   else if (rule.sameTag && from.tag && to.tag !== from.tag) {
     fail(lineInvariant, `-> ${to.label} [${to.column}], which is ${to.tag || 'untagged'}, not ${from.tag}`);
+  } else if (rule.fromEdge && aheadOnLine(from, direction, pre)) {
+    const ahead = aheadOnLine(from, direction, pre)!;
+    fail(lineInvariant, `-> ${to.label} [${to.column}], past ${ahead.label} on its line that way`);
   } else allowed.push(`${from.label} ${direction} -> ${to.label} (${rule.from} -> ${rule.to})`);
   return { violations, allowed };
+}
+
+// As the key found it: anything navigable on the source's line that way,
+// within the source's own nav container. A screen that moves its own focus
+// (the guide) has none.
+function aheadOnLine(from: Item, direction: Direction, pre: Item[]): { label: string; box: Box; from: Box } | null {
+  if (direction !== 'left' && direction !== 'right') return null;
+  const source = pre.find((i) => i.id === from.id) ?? from;
+  const S = source.box;
+  const cx = (b: Box) => (b.left + b.right) / 2;
+  const ahead = source.container ? pre.find((i) => i.id !== source.id && i.navigable && i.container === source.container
+    && Math.min(S.bottom, i.box.bottom) - Math.max(S.top, i.box.top) > 0.5
+    && (direction === 'right' ? cx(i.box) - cx(S) > 5 : cx(S) - cx(i.box) > 5)) : undefined;
+  return ahead ? { label: ahead.label, box: ahead.box, from: S } : null;
 }
 
 interface Run {
@@ -986,8 +424,8 @@ async function step(page: Page, s: Screen, from: Item, direction: Direction, run
   const { focus, from: fromAfter } = await page.evaluate(([q, id]) =>
     (window as unknown as ProbeWindow).__navProbe.after(q, id), [p, from.id] as const);
   run.pairs++;
-  if (focus.kind !== 'item' && focus.kind !== 'tab' && s.closedBy?.keys.includes(direction)
-    && await s.closedBy.closed(page)) {
+  if (focus.kind !== 'item' && (focus.kind !== 'tab' || s.inTabBar)
+    && s.closedBy?.keys.includes(direction) && await s.closedBy.closed(page)) {
     run.allowed.add(`${from.label} ${direction} closes the screen`);
     if (!run.edges.has(from.id)) run.edges.set(from.id, new Map());
     run.edges.get(from.id)!.set(direction, '<closed>');
@@ -1125,6 +563,12 @@ const CAP = 40;
 const SEARCH_PRESSES = 400;
 const WALK_PRESSES = 150;
 
+test('every focus scope is swept or says why not', () => {
+  const swept = new Set(SCREENS.map((s) => s.scope));
+  expect(SURFACE_IDS.filter((id) => swept.has(id) === id in SWEEP_GAPS), 'list each in a SCREENS scope or SWEEP_GAPS, not both')
+    .toEqual([]);
+});
+
 for (const s of SCREENS) {
   test.describe(s.name, () => {
     test(`every arrow key from what ${s.name} shows, and arrow keys reach all of it`, { tag: '@sweep' }, async ({ page }) => {
@@ -1132,8 +576,7 @@ for (const s of SCREENS) {
       const errors = watchErrors(page);
       await seed(page);
       await s.seed?.(page);
-      await s.open(page);
-      await ownKeys(page, s);
+      await opened(page, s);
       await page.evaluate((q) => (window as unknown as ProbeWindow).__navProbe.home(q), probeOf(s));
       const visible = await onScreen(page, s);
       const start = (await readFocus(page, s)).item!;
@@ -1235,22 +678,20 @@ for (const s of SCREENS) {
         const errors = watchErrors(page);
         await seed(page);
         await s.seed?.(page);
-        await s.open(page);
-        await ownKeys(page, s);
+        await opened(page, s);
         await s.check!(page);
         expect(errors, `${s.name}: page and console errors`).toEqual([]);
       });
     }
 
-    test(`a seeded keyboard-only walk on ${s.name}`, { tag: '@sweep' }, async ({ page }, testInfo) => {
-      // The per-key sweep covers the legacy engine; the walk adds no engine-specific path.
-      test.skip(testInfo.project.name === 'chromium-53-simulation', 'walks run in chromium only');
+    // The per-key sweep covers the legacy engine; the walk adds no
+    // engine-specific path, so chromium-53-simulation drops @walk.
+    test(`a seeded keyboard-only walk on ${s.name}`, { tag: ['@sweep', '@walk'] }, async ({ page }) => {
       test.setTimeout(240_000);
       const errors = watchErrors(page);
       await seed(page);
       await s.seed?.(page);
-      await s.open(page);
-      await ownKeys(page, s);
+      await opened(page, s);
       const run = newRun();
       const random = seededRandom(11);
       for (let i = 0; i < WALK_PRESSES; i++) {

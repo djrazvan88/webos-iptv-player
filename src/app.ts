@@ -22,6 +22,10 @@ import {
   flushCacheWrites,
 } from './services/idb-cache';
 import { SetupClient } from './services/setup-client';
+import { CompanionClient } from './services/companion/companion-client';
+import { COMPANION_ASK_FEATURE } from './services/companion/companion-intent';
+import { LlmService } from './services/llm/llm-service';
+import type { CompanionSection, NavSection } from '../shared/companion';
 import { SearchIndexPrewarmer } from './services/search-index-store';
 import { CATALOG_STORE, EPG_STORE } from './services/idb-schema';
 import type { SearchPrewarmSource } from './workers/tasks';
@@ -75,6 +79,8 @@ import type {
   ChannelScope,
   EpgSource,
   PlaylistEntry,
+  SeriesItem,
+  VodItem,
 } from './types';
 import { getLocale, initLocale, resolveLocale, setLocale, t, tp } from './i18n';
 
@@ -131,6 +137,7 @@ class App {
   private historyDropdown!: SearchHistoryDropdown;
   private movies!: Movies;
   private series!: Series;
+  private companion: CompanionClient | null = null;
   private lastSearchQuery = '';
   private enterChannelsAfterUploadSync = false;
   private remindersInitialized = false;
@@ -159,6 +166,8 @@ class App {
     log.info('Initializing app');
     await StorageService.init();
     ParentalControlService.reload();
+    // The phone shows the recent and favorite channels as soon as they change.
+    StorageService.setChannelListsChangedHandler(() => this.companion?.notify());
     StorageService.setPlaylistsReplacedHandler((previous, next) =>
       ParentalControlService.reviewChangedSources(previous, next));
     ParentalControlService.setChallengeHandler(request =>
@@ -215,6 +224,7 @@ class App {
     }, () => {
       this.livePreview?.refresh();
       this.menu.refresh();
+      this.companion?.notify();
     },
     () => this.livePreview?.canResumePlayback() ?? true,
     (channel, action, preview, ask = true) => {
@@ -456,11 +466,13 @@ class App {
       FocusRing.reveal('key', action);
       FocusRing.sync();
       Focus.input();
+      this.companion?.notify();
     });
+    this.companion = this.createCompanion();
     this.initFocusScopes();
     FocusRing.install(() => {
       const owner = Focus.owner();
-      return { root: owner?.root() ?? null, modal: !!owner?.modal, id: owner?.id };
+      return { root: owner?.root() ?? null, modal: !!owner?.modal, id: () => owner?.surface };
     });
     KeyHandler.setChannelCount(() => PlaylistService.channels.length);
 
@@ -569,6 +581,7 @@ class App {
    */
   private stopBundledService(): void {
     this.cancelServiceEventsSubscription();
+    this.companion?.stop();
     if (!isLunaAvailable()) {
       setServicePort(null);
       return;
@@ -777,6 +790,11 @@ class App {
             void this.queueDeviceSetupSync();
             return;
           }
+          if (resp && typeof resp === 'object' &&
+              (resp as { event?: unknown }).event === 'companion-request') {
+            void this.companion?.processRequests();
+            return;
+          }
           void this.settings.refreshUploads()
             .then(() => this.loadChannelsAfterFirstUpload())
             .catch(err => log.error('Upload event refresh failed:', err));
@@ -870,15 +888,22 @@ class App {
       EpgService.refresh(() => this.refreshEpgDependentViews())
         .then((complete) => {
           this.refreshEpgDependentViews();
-          this.scheduleEpgRefresh(
-            true,
-            complete ? undefined : StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
+          this.scheduleEpgRefreshAfter(complete);
         }, (err) => {
           log.error('EPG refresh failed:', err);
-          this.scheduleEpgRefresh(true, StorageService.getEpgRefreshIntervalMs() ?? undefined);
+          this.scheduleEpgRefreshAfter(false);
         });
     }, delayMs);
+  }
+
+  // After a refresh ran, timed by when each source is next due, so a trimmed
+  // guide is fetched again before it runs out.
+  private scheduleEpgRefreshAfter(complete: boolean): void {
+    const intervalMs = StorageService.getEpgRefreshIntervalMs();
+    this.scheduleEpgRefresh(
+      true,
+      intervalMs === null ? undefined : EpgService.getRefreshDelayAfterMs(intervalMs, complete),
+    );
   }
 
   private stopPlaylistRefresh(): void {
@@ -1203,18 +1228,12 @@ class App {
   private startEpgRefresh(force: boolean): void {
     if (force) {
       EpgService.refresh(() => this.refreshEpgDependentViews(), true)
-        .then(() => {
+        .then((complete) => {
           this.refreshEpgDependentViews();
-          this.scheduleEpgRefresh(
-            true,
-            StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
+          this.scheduleEpgRefreshAfter(complete);
         }, (err) => {
           log.error('EPG load failed:', err);
-          this.scheduleEpgRefresh(
-            true,
-            StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
+          this.scheduleEpgRefreshAfter(false);
         });
     } else if (StorageService.getEpgRefreshIntervalMs() === null) {
       EpgService.refresh(() => this.refreshEpgDependentViews())
@@ -1308,6 +1327,7 @@ class App {
     if (section && !this.tabBar.searchOpen) this.tabBar.setActive(section);
     this.livePreview?.refresh();
     if (name === 'channels') this.showLiveCategoryNotices();
+    this.companion?.notify();
   }
 
   // Map a tab-bar section to its view and show it (Live = the channels view).
@@ -1672,6 +1692,119 @@ class App {
     if (concealmentChanged) this.livePreview?.refresh();
   }
 
+  // The phone remote acts through the same paths as the TV's own remote.
+  private createCompanion(): CompanionClient {
+    return new CompanionClient({
+      press: action => KeyHandler.press(action),
+      // The player itself: in the live preview the view, not the player, gets the keys.
+      setPaused: paused => this.player.handleAction(paused ? 'pause' : 'play'),
+      busy: () => !!Focus.owner()?.modal || this.channelList.isEditing
+        || this.isCurrentView('parental-controls'),
+      section: () => this.companionSection(),
+      openSection: section => this.openCompanionSection(section),
+      playChannel: (index) => {
+        this.tabBar.blur();
+        this.playChannel(index);
+      },
+      playCatchup: (index, catchup) => {
+        this.tabBar.blur();
+        this.playChannel(index, catchup);
+      },
+      stepChannel: (up) => {
+        this.tabBar.blur();
+        if (up) this.player.channelUp();
+        else this.player.channelDown();
+      },
+      setFavorite: (channel, on) => {
+        if (StorageService.getFavorites().includes(channelKey(channel)) !== on) this.toggleChannelFavorite(channel);
+      },
+      skipEpisode: next => this.player.skipEpisode(next ? 1 : -1),
+      seekState: () => this.player.seekState(),
+      setWatchlist: (account, kind, item, on) => this.setWatchlistFromPhone(account, kind, item, on),
+      seekTo: position => this.player.seekFromPhone(position),
+      account: () => this.activeXtreamAccount(),
+      openMovie: (account, vod) => {
+        this.showCatalogFromPhone('movies');
+        this.movies.openAndPlay(account, vod, () => this.switchSection('movies'), () => this.isCurrentView('movies'))
+          .catch((err) => log.error(
+            'Open movie failed',
+            'event=xtream.view.open.failed',
+            'operation=movie_phone',
+            err,
+          ));
+      },
+      openSeries: (account, item) => {
+        this.showCatalogFromPhone('series');
+        this.series.openItem(account, item, () => this.switchSection('series'))
+          .catch((err) => log.error(
+            'Open series failed',
+            'event=xtream.view.open.failed',
+            'operation=series_phone',
+            err,
+          ));
+      },
+      playing: () => this.player.playingSummary(),
+      previousChannel: () => this.player.previousLiveChannelKey(),
+      audioTracks: () => this.player.getAudioTracks(),
+      selectAudioTrack: index => this.player.selectAudioTrack(index),
+      subtitleTracks: () => this.player.getSubtitleTracks(),
+      selectSubtitleTrack: index => this.player.selectSubtitleTrack(index),
+      aiReady: () => LlmService.isReady(COMPANION_ASK_FEATURE),
+      reminderToast: set => showToast(t(set ? 'epg.reminderSet' : 'epg.reminderRemoved')),
+    });
+  }
+
+  private companionSection(): CompanionSection | null {
+    const view = this.viewStack[this.viewStack.length - 1];
+    if (view === 'player') return null;
+    return sectionForView(view);
+  }
+
+  // As the title's own Watchlist button does, toast and all.
+  private setWatchlistFromPhone(
+    account: PlaylistEntry,
+    kind: 'movie' | 'series',
+    item: VodItem | SeriesItem,
+    on: boolean,
+  ): 'added' | 'removed' | 'full' | 'same' {
+    const listKind = kind === 'movie' ? 'vod' : 'series';
+    const id = kind === 'movie' ? (item as VodItem).streamId : (item as SeriesItem).seriesId;
+    if (StorageService.isWatchlisted(account.id, listKind, id) === on) return 'same';
+    const result = StorageService.toggleWatchlist({
+      accountId: account.id,
+      kind: listKind,
+      itemId: id,
+      name: item.name,
+      poster: item.poster,
+      rating: item.rating,
+      categoryId: item.categoryId,
+      ...(kind === 'movie' ? { containerExtension: (item as VodItem).containerExtension } : {}),
+      addedAt: Date.now(),
+    });
+    showToast(t(result === 'full' ? 'catalog.watchlistFull'
+      : result === 'added' ? 'catalog.watchlistAdded' : 'catalog.watchlistRemoved'));
+    const view = kind === 'movie' ? this.movies : this.series;
+    if (this.isCurrentView(kind === 'movie' ? 'movies' : 'series')) view.refreshPlaybackState();
+    return result;
+  }
+
+  private openCompanionSection(section: NavSection | 'settings'): void {
+    this.tabBar.blur();
+    this.enterSection(section, 'key');
+  }
+
+  // A title the phone opens leaves whatever showed, as a section switch does.
+  private showCatalogFromPhone(section: 'movies' | 'series'): void {
+    this.tabBar.blur();
+    if (this.channelList.isEditing) this.channelList.exitEditMode();
+    if (section !== 'movies') this.movies.deactivate();
+    if (section !== 'series') this.series.deactivate();
+    this.search.deactivate();
+    this.player.stop();
+    this.tabBar.setActive(section);
+    this.showView(section);
+  }
+
   private playChannel(index: number, catchup?: CatchupInfo, scope: ChannelScope | null = null): void {
     this.player.play(index, catchup, scope, false);
   }
@@ -1858,8 +1991,7 @@ class App {
   // subtitle search's keys); below them the shown view owns the keys.
   private initFocusScopes(): void {
     const current = () => this.viewStack[this.viewStack.length - 1];
-    const views = new Map<ViewName, FocusScope>();
-    const own: Partial<Record<ViewName, FocusScope>> = {
+    const views: Record<ViewName, FocusScope> = {
       epg: this.epgGrid.focusScope,
       channels: this.channelList.focusScope,
       settings: this.settings.focusScope,
@@ -1868,12 +2000,9 @@ class App {
       series: this.series.focusScope,
       search: this.search.focusScope,
       reminders: this.reminderManager.focusScope,
+      player: Focus.register({ id: 'view.player', root: this.views.player, leaveFor: { up: 'tabbar' } }),
     };
-    for (const name of Object.keys(this.views) as ViewName[]) {
-      views.set(name, own[name]
-        ?? Focus.register({ id: `view.${name}`, root: this.views[name], leaveFor: { up: 'tabbar' } }));
-    }
-    Focus.setBase(() => views.get(current()) ?? null);
+    Focus.setBase(() => views[current()] ?? null);
     Focus.install();
   }
 
@@ -2308,6 +2437,13 @@ class App {
       void SetupClient.publishState();
     }
     if (action === 'reload') {
+      // A phone change can reload under the player or a pending unlock:
+      // a hidden player keeps its audio, and its panels or the unlock would
+      // come back over the reloaded list.
+      this.parentalPinPrompt.dismiss();
+      this.sidebar.hide();
+      this.menu.hide();
+      this.player.stop();
       this.search.invalidateCatalog();
       await Promise.all([clearCachedPlaylist(), clearCachedCatalog()]);
       this.showView('channels');

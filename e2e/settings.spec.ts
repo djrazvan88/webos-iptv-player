@@ -22,6 +22,35 @@ test.describe('Settings navigation', () => {
     await expect(page.locator('.playlist-url').first()).toHaveValue(PLAYLIST_URL);
   });
 
+  test('SubDL key input focus ring clears the settings scroll container edges', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('#view-settings')).toBeVisible();
+
+    await page.locator('[data-settings-target="subtitles"]').click();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#subdl-key')).toHaveClass(/focused/);
+
+    const clearance = await page.evaluate(() => {
+      const scroll = document.querySelector<HTMLElement>('.settings-scroll')!;
+      const input = document.querySelector<HTMLElement>('#subdl-key')!;
+      const s = scroll.getBoundingClientRect();
+      const i = input.getBoundingClientRect();
+      return {
+        left: i.left - s.left,
+        right: s.right - i.right,
+        top: i.top - s.top,
+        bottom: s.bottom - i.bottom,
+      };
+    });
+
+    // Focus glow is 20px outside the input border box; every side must clear it.
+    expect(clearance.left).toBeGreaterThanOrEqual(20);
+    expect(clearance.right).toBeGreaterThanOrEqual(20);
+    expect(clearance.top).toBeGreaterThanOrEqual(20);
+    expect(clearance.bottom).toBeGreaterThanOrEqual(20);
+  });
+
   test('an open dropdown closes on an outside click or Back before leaving Settings', async ({ page }) => {
     await page.goto('/');
     const dropdown = page.locator('#app-language');
@@ -643,7 +672,7 @@ test.describe('Settings navigation', () => {
   });
 
   test('keeps every localized sidebar label on one line', async ({ page }) => {
-    const locales = ['en', 'de', 'es', 'fr', 'it', 'pt-BR', 'ru', 'uk', 'zh-CN'];
+    const locales = ['en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'uk', 'zh-CN'];
     await page.goto('/');
 
     for (const locale of locales) {
@@ -670,6 +699,106 @@ test.describe('Settings navigation', () => {
       expect(result.bad, locale).toEqual([]);
       expect(result.width, locale).toBeGreaterThanOrEqual(252);
       expect(result.width, locale).toBeLessThanOrEqual(328);
+    }
+  });
+
+  test('keeps every localized sidebar label inside the sidebar at text sizes 80 and 150', async ({ page }) => {
+    const locales = ['en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'uk', 'zh-CN'];
+    await page.route('http://127.0.0.1:9999/info', (r) => r.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ip: '192.168.100.200',
+        port: 9999,
+        setupUrl: 'http://192.168.100.200:9999/?token=abc123',
+        manualUrl: 'http://192.168.100.200:9999',
+        pairingCode: '1234',
+      }),
+    }));
+    await page.route('http://127.0.0.1:9999/uploads', (r) => r.fulfill({
+      status: 200, contentType: 'application/json', body: '[]',
+    }));
+    await page.route('http://127.0.0.1:9999/setup-state', (r) => r.fulfill({
+      status: 200, contentType: 'application/json', body: '{"updated":true}',
+    }));
+    await page.addInitScript(() => {
+      class FakePalmServiceBridge {
+        onservicecallback: ((message: string) => void) | null = null;
+        call(uri: string): void {
+          const method = uri.slice(uri.lastIndexOf('/') + 1);
+          const response = method === 'start'
+            ? { running: true, port: 9999 }
+            : method === 'serviceEvents'
+              ? { subscribed: true }
+              : { returnValue: false, errorText: 'unmocked: ' + method };
+          setTimeout(() => this.onservicecallback?.(JSON.stringify(response)), 0);
+        }
+        cancel(): void { this.onservicecallback = null; }
+      }
+      (window as unknown as { PalmServiceBridge?: unknown }).PalmServiceBridge = FakePalmServiceBridge;
+    });
+    await page.goto('/');
+
+    for (const size of ['80', '150'] as const) {
+      for (const locale of locales) {
+        const tag = `${locale}@${size}`;
+        await page.evaluate(([loc, sz]) => {
+          localStorage.setItem('iptv_locale', JSON.stringify(loc));
+          localStorage.setItem('iptv_text_size', JSON.stringify(sz));
+        }, [locale, size]);
+        await page.reload();
+        await expect(page.locator('html')).toHaveAttribute('lang', locale);
+        await expect(page.locator('#setup-info .setup-url')).toBeVisible();
+
+        const result = await page.locator('#view-settings').evaluate((view) => {
+          const sidebar = view.querySelector<HTMLElement>('.settings-sidebar')!;
+          const title = sidebar.querySelector<HTMLElement>('.settings-title')!;
+          const bad = Array.from(sidebar.querySelectorAll<HTMLElement>(
+            '.settings-nav-item, .settings-nav-help-row'))
+            .filter((item) => {
+              const label = item.lastElementChild;
+              if (!label) return true;
+              const range = document.createRange();
+              range.selectNodeContents(label);
+              const innerRight = item.getBoundingClientRect().right
+                - parseFloat(getComputedStyle(item).paddingRight);
+              return range.getClientRects().length !== 1
+                || item.scrollWidth > item.clientWidth
+                || label.getBoundingClientRect().right > innerRight + 0.5;
+            })
+            .map((item) => item.textContent?.trim() ?? '');
+          const dropdown = view.querySelector<HTMLElement>('#app-language')!.getBoundingClientRect();
+          const device = view.querySelector<HTMLElement>('.settings-general-device')!;
+          const deviceRight = device.getBoundingClientRect().right;
+          const setupUrl = device.querySelector<HTMLElement>('.setup-url')!;
+          const urlRange = document.createRange();
+          urlRange.selectNodeContents(setupUrl);
+          const deviceOverflow = Array.from(device.querySelectorAll<HTMLElement>(
+            '.setup-qr, .setup-url, .setup-pairing-code'))
+            .filter((el) => el.getBoundingClientRect().right > deviceRight + 0.5)
+            .map((el) => el.className);
+          const preview = view.querySelector<HTMLElement>('.theme-swatch-preview')!;
+          const previewInnerRight = preview.getBoundingClientRect().right
+            - parseFloat(getComputedStyle(preview).paddingRight);
+          const lastTab = preview.querySelector<HTMLElement>('.tsp-tab:last-child')!;
+          const swatchTabOverflow = Math.round(lastTab.getBoundingClientRect().right - previewInnerRight);
+          return {
+            bad,
+            titleOverflow: title.scrollWidth - title.clientWidth,
+            dropdownOverlap: Math.round(dropdown.right - device.getBoundingClientRect().left),
+            deviceOverflow,
+            urlLines: urlRange.getClientRects().length,
+            swatchTabOverflow,
+          };
+        });
+
+        expect(result.bad, tag).toEqual([]);
+        expect(result.titleOverflow, tag).toBeLessThanOrEqual(0);
+        expect(result.dropdownOverlap, tag).toBeLessThanOrEqual(0);
+        expect(result.deviceOverflow, tag).toEqual([]);
+        expect(result.urlLines, tag).toBe(1);
+        expect(result.swatchTabOverflow, tag).toBeLessThanOrEqual(0);
+      }
     }
   });
 
@@ -1774,7 +1903,7 @@ test.describe('Settings upload', () => {
         body: JSON.stringify({
           ip: '192.168.1.2',
           port: 9999,
-          setupUrl: 'http://192.168.1.2:9999/setup?token=abc123',
+          setupUrl: 'http://192.168.1.2:9999/?token=abc123',
           manualUrl: 'http://192.168.1.2:9999',
           pairingCode: '1234',
         }),
@@ -1966,7 +2095,7 @@ test.describe('Settings phone setup card', () => {
       body: JSON.stringify({
         ip: '10.0.0.2',
         port: 8890,
-        setupUrl: 'http://10.0.0.2:8890/setup',
+        setupUrl: 'http://10.0.0.2:8890/?token=abc123',
         manualUrl: 'http://10.0.0.2:8890',
         pairingCode: '123456',
       }),

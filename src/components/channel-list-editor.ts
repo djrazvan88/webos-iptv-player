@@ -21,6 +21,7 @@ import { WorkerMappingSearch } from '../workers/mapping-search-client';
 import { isIndexRetryPending } from '../workers/index-retry';
 import { createLogger } from '../utils/logger';
 import { Focus } from '../navigation/focus-scope';
+import type { ScopeMode } from '../navigation/scope-ids';
 import { LlmError } from '../services/llm/client';
 import { LlmService } from '../services/llm/llm-service';
 import { EPG_MATCH_CANDIDATES, EPG_MATCH_FEATURE, suggestGuideMatches } from '../services/epg-ai-match';
@@ -123,20 +124,32 @@ export class ChannelListEditor {
     this.container.addEventListener('nav:hover', (event: Event) => {
       const target = event.target;
       const active = document.activeElement;
-      if (!this.epgPickerFor || !this.epgKeyboardVisible
+      if (!this.epgPickerFor
           || !(target instanceof HTMLElement)
           || target.dataset.epgPosition === undefined
           || !(active instanceof HTMLInputElement)
           || !active.classList.contains('epg-mapping-search')) return;
-      this.updateEpgPointerHover(target);
-      event.stopImmediatePropagation();
+      if (this.epgKeyboardVisible) {
+        this.updateEpgPointerHover(target);
+        event.stopImmediatePropagation();
+      } else {
+        // Drop the search caret before SpatialNav rings the hovered option.
+        active.blur();
+      }
     }, true);
-    // An open text field keeps every key, so a hover outside it must not
-    // light another control while the field keeps its caret.
+    // An open text field or picker keeps every key, so a hover outside it
+    // must not light a control behind it.
     this.container.addEventListener('nav:hover', (event: Event) => {
-      if ((!this.renaming && !this.newGroupOpen) || !(event.target instanceof Node)) return;
-      const input = this.container.querySelector<HTMLElement>('.edit-text-input');
-      const region = input?.closest<HTMLElement>('.group-picker, [data-focusable]') ?? input;
+      if (!(event.target instanceof Node)) return;
+      let region: HTMLElement | null;
+      if (this.renaming || this.newGroupOpen) {
+        const input = this.container.querySelector<HTMLElement>('.edit-text-input');
+        region = input?.closest<HTMLElement>('.group-picker, [data-focusable]') ?? input;
+      } else if (this.groupPickerFor || this.epgPickerFor || this.epgOffsetFor) {
+        region = this.container.querySelector<HTMLElement>('.group-picker');
+      } else {
+        return;
+      }
       if (region?.contains(event.target)) return;
       event.stopImmediatePropagation();
     }, true);
@@ -278,6 +291,17 @@ export class ChannelListEditor {
     return this.favoriteSelection !== null;
   }
 
+  // The list's mode, which its focus scope reports.
+  get mode(): ScopeMode<'live.channels'> {
+    // In the order renderGroupPicker draws them.
+    if (this.epgOffsetFor !== null) return 'guide-offset';
+    if (this.epgPickerFor !== null) return 'guide-picker';
+    if (this.newGroupOpen) return 'new-group';
+    if (this.groupPickerFor !== null) return 'group-picker';
+    if (this.renaming !== null) return 'rename';
+    return this.favoriteSelection !== null ? 'favorites' : this.editing ? 'edit' : 'browse';
+  }
+
   get hasGrabbed(): boolean {
     return this.grabbed !== null;
   }
@@ -377,6 +401,7 @@ export class ChannelListEditor {
       return true;
     }
     if (this.epgPickerFor) {
+      const key = this.epgPickerFor;
       this.epgPickerFor = null;
       this.epgPickerChannel = null;
       this.epgQuery = '';
@@ -386,16 +411,21 @@ export class ChannelListEditor {
       this.epgFocusPosition = -1;
       this.epgKeyboardVisible = false;
       this.epgVirtualizer.setScrollOffset(0);
+      this.refocus = this.refocusKeyFor({ kind: 'channel', key });
       this.options.render();
       return true;
     }
     if (this.epgOffsetFor) {
+      const key = this.epgOffsetFor;
       this.epgOffsetFor = null;
+      this.refocus = this.refocusKeyFor({ kind: 'channel', key });
       this.options.render();
       return true;
     }
     if (this.groupPickerFor) {
+      const key = this.groupPickerFor;
       this.groupPickerFor = null;
+      this.refocus = this.refocusKeyFor({ kind: 'channel', key });
       this.options.render();
       return true;
     }
@@ -510,7 +540,10 @@ export class ChannelListEditor {
       return this.container.querySelector<HTMLElement>('.epg-mapping-search');
     }
     if (this.groupPickerFor) {
-      return this.container.querySelector<HTMLElement>('.group-picker [data-focusable]');
+      // The new-group field is the picker's only control while it is open.
+      return this.container.querySelector<HTMLElement>(this.newGroupOpen
+        ? '.group-picker .edit-text-input'
+        : '.group-picker [data-focusable]');
     }
     return null;
   }
@@ -644,7 +677,7 @@ export class ChannelListEditor {
       <div class="group-picker" data-nav-container>
         <div class="group-picker-title">${t('channel.editMoveToGroup')}</div>
         ${this.newGroupOpen
-          ? html`<input class="edit-text-input" data-key="new-group" type="text"
+          ? html`<input class="edit-text-input" data-key="new-group" data-focusable type="text"
                         placeholder="${t('channel.editNewGroupName')}">`
           : html`
             <div class="group-picker-list">
@@ -1587,7 +1620,8 @@ export class ChannelListEditor {
   private renderEditHints(): Safe {
     const grabbed = !!this.grabbed;
     return html`
-      <div class="edit-hints">
+      <div class="edit-hints"
+           data-nav-container data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
         ${okHint(grabbed ? t('channel.editDrop') : t('channel.editGrab'))}
         ${keyHint('green', t('channel.editHide'), 'edit:green', { 'data-edit-action': 'green' })}
         ${keyHint('blue', t('channel.editRename'), 'edit:blue', { 'data-edit-action': 'blue' })}
@@ -1617,7 +1651,8 @@ export class ChannelListEditor {
       ? t('channel.favoriteDeselectAll')
       : t('channel.favoriteSelectAll');
     return html`
-      <div class="edit-hints favorite-hints">
+      <div class="edit-hints favorite-hints"
+           data-nav-container data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
         ${okHint(t('channel.favoriteSelect'))}
         ${keyHint('blue', selectAllLabel, 'favorite:blue', { 'data-favorite-action': 'blue' })}
         ${keyHint('red', t('channel.favoriteRemoveSelected', { count: selected }), 'favorite:red',
@@ -1629,7 +1664,8 @@ export class ChannelListEditor {
 
   private renderFavoriteManageHint(): Safe {
     return html`
-      <div class="edit-hints favorite-manage-hint">
+      <div class="edit-hints favorite-manage-hint"
+           data-nav-container data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
         <button class="edit-hint edit-action" data-key="favorite:manage"
                 data-focusable data-favorite-manage>
           ${t('channel.favoriteManage')}

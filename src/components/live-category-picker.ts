@@ -3,6 +3,8 @@ import { html, raw, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, Tier, type FocusScope } from '../navigation/focus-scope';
+import { isHovered } from '../navigation/focus-ring';
+import { InputMode } from '../navigation/input-mode';
 import { t } from '../i18n';
 import { createLogger } from '../utils/logger';
 import type { XtreamLiveCategory } from '../services/xtream-client';
@@ -102,6 +104,7 @@ export class LiveCategoryPicker {
   });
   private readonly scrollGuard = new VirtualScrollGuard();
   private scrollFrame: number | null = null;
+  private footerReturnEntry: number | null = null;
 
   get visible(): boolean {
     return this.el !== null && !this.el.classList.contains('hidden');
@@ -128,6 +131,7 @@ export class LiveCategoryPicker {
     this.controller?.abort();
     this.controller = null;
     this.options = null;
+    this.footerReturnEntry = null;
     if (this.scope) Focus.pop(this.scope);
     this.el?.classList.add('hidden');
   }
@@ -135,7 +139,7 @@ export class LiveCategoryPicker {
   handleAction(action: Action): void {
     if (!this.visible || !this.nav) return;
     if (this.switcher?.menuOpen) {
-      if (action === 'yellow') this.switcher.closeMenu();
+      if (action === 'yellow') this.switcher.closeMenu('key');
       else this.switcher.handleAction(action);
       return;
     }
@@ -146,9 +150,14 @@ export class LiveCategoryPicker {
         this.done();
         return;
       case 'up':
-      case 'down':
-        if (!this.moveInList(action === 'up' ? -1 : 1)) this.nav.move(action);
+      case 'down': {
+        if (action === 'up' && this.focusRowAboveFooter()) return;
+        const from = this.focusedEntry();
+        if (this.moveInList(action === 'up' ? -1 : 1)) return;
+        this.nav.move(action);
+        this.footerReturnEntry = from !== null && this.inFooter() ? from : null;
         return;
+      }
       case 'left':
       case 'right':
         this.restoreDetachedEntry();
@@ -206,7 +215,16 @@ export class LiveCategoryPicker {
       when: () => !!this.switcher?.menuOpen,
       onAction: (action) => this.handleAction(action),
     });
+    // The open menu lights its own row, so its avatar stays dark under the
+    // pointer rather than show a second ring.
+    el.addEventListener('nav:hover', (event: Event) => {
+      if (this.switcher?.menuOpen && event.target instanceof Element
+          && event.target.hasAttribute('data-live-category-avatar')) event.stopImmediatePropagation();
+    }, true);
     this.nav = new SpatialNav(el, undefined, { scope });
+    el.addEventListener('nav:hover', () => {
+      this.footerReturnEntry = null;
+    });
     el.addEventListener('click', (event: MouseEvent) => {
       const clicked = event.target as HTMLElement;
       // The account switcher handles its own slot, and a click elsewhere
@@ -214,6 +232,7 @@ export class LiveCategoryPicker {
       if (this.switcher?.menuOpen || clicked.closest('[data-live-category-avatar]')) return;
       const target = clicked.closest<HTMLElement>('[data-focusable]');
       if (!target || !this.nav) return;
+      this.footerReturnEntry = null;
       this.nav.focus(target, 'pointer');
       this.activate(target);
     });
@@ -351,7 +370,17 @@ export class LiveCategoryPicker {
       this.switcher = new AccountSwitcher(slot, {
         onSelect: id => this.switchAccount(id),
         onMenuOpen: () => { if (this.menuScope) Focus.push(this.menuScope); },
-        onMenuClose: () => { if (this.menuScope) Focus.pop(this.menuScope); },
+        onMenuClose: (reason, hit) => {
+          if (this.menuScope) Focus.pop(this.menuScope);
+          if (!this.visible || reason === 'host') return;
+          if (reason === 'choose' && this.state !== 'ready') return;
+          const avatar = reason === 'toggle' ? hit?.closest('.account-avatar') : null;
+          if (reason === 'key' || InputMode.current === 'keys') {
+            this.nav?.focus(slot, 'key');
+          } else if (avatar && isHovered(avatar)) {
+            this.nav?.focus(slot, 'pointer');
+          }
+        },
         onMenuHover: () => this.nav?.focus(slot, 'pointer'),
       });
       this.switcher.init();
@@ -421,7 +450,7 @@ export class LiveCategoryPicker {
     }
     return html`
       <div class="live-category-list" data-nav-container data-nav-enter="last-focused"
-           data-live-category-list>
+           data-nav-leave-left="" data-nav-leave-right="" data-live-category-list>
         <div class="live-category-spacer" data-key="live-category-spacer"
              style="height:${this.virtualizer.getTotalSize(this.entries.length)}px">${items}</div>
       </div>`;
@@ -469,6 +498,28 @@ export class LiveCategoryPicker {
     return false;
   }
 
+  private inFooter(): boolean {
+    return !!this.nav?.focused?.closest('.live-category-hints');
+  }
+
+  // Rows mounted below the list's scrolled edge lie geometrically above the
+  // footer, so Up returns to the row Down left, else the lowest row in view.
+  private focusRowAboveFooter(): boolean {
+    const list = this.listElement();
+    if (!this.inFooter() || !list) return false;
+    const view = list.getBoundingClientRect();
+    const rows = Array.from(list.querySelectorAll<HTMLElement>('[data-entry]')).filter((row) => {
+      const box = row.getBoundingClientRect();
+      return box.height > 0 && box.top >= view.top - 1 && box.bottom <= view.bottom + 1;
+    });
+    const back = this.footerReturnEntry;
+    this.footerReturnEntry = null;
+    const target = rows.find((row) => row.dataset.entry === String(back)) ?? rows[rows.length - 1];
+    if (!target) return false;
+    this.nav?.focus(target);
+    return true;
+  }
+
   private restoreDetachedEntry(): void {
     const index = this.detached() ? this.focusedEntry() : null;
     if (index !== null && index < this.entries.length) this.focusEntry(index);
@@ -491,7 +542,8 @@ export class LiveCategoryPicker {
       <div class="live-category-view">
         <header class="live-category-header">
           <div class="live-category-heading"><h2>${t('liveCategories.title')}</h2></div>
-          <div class="live-category-account" data-nav-container>
+          <div class="live-category-account" data-nav-container
+               data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-up="">
             <span class="live-category-account-name">${options.accountName}</span>
             <div class="live-category-account-slot ${switchable ? '' : 'hidden'}"
                  data-key="live-category-account-slot" data-morph-preserve
@@ -499,7 +551,9 @@ export class LiveCategoryPicker {
           </div>
         </header>
         ${ready ? html`
-          <div class="live-category-toolbar" data-nav-container>
+          <div class="live-category-toolbar" data-nav-container
+               data-nav-leave-left="" data-nav-leave-right=""
+               data-nav-leave-up="${switchable ? '.live-category-account-slot' : ''}">
             <div class="live-category-auto">
               <div>
                 <div class="live-category-auto-label">${t('liveCategories.autoShowNew')}</div>
@@ -513,7 +567,8 @@ export class LiveCategoryPicker {
             })}</span></div>
           </div>` : ''}
         <div class="live-category-body">${this.renderList()}</div>
-        <div class="edit-hints live-category-hints">
+        <div class="edit-hints live-category-hints" data-nav-container
+             data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
           ${ready ? html`
             ${okHint(t('channel.favoriteSelect'))}
             ${keyHint('red', t('channel.favoriteSelectAll'), 'live-categories:red',

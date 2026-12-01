@@ -34,6 +34,7 @@ describe('StorageService', () => {
       expect(StorageService.getLiveReconnectAttempts()).toBe(attempts);
     }
     expect(() => StorageService.setLiveReconnectAttempts(6)).toThrow(RangeError);
+    expect(() => StorageService.setLiveReconnectAttempts(-2)).toThrow(RangeError);
     expect(() => StorageService.setLiveReconnectAttempts(NaN)).toThrow(RangeError);
     StorageService.set('live_reconnect_attempts', '5');
     expect(StorageService.getLiveReconnectAttempts())
@@ -219,6 +220,17 @@ describe('StorageService', () => {
       .toThrow(RangeError);
     StorageService.set('animation_mode', 'invalid');
     expect(StorageService.getAnimationMode()).toBe('reduced');
+  });
+
+  it('reports every change to the live history or the favorites', () => {
+    const changed = vi.fn<() => void>();
+    StorageService.setChannelListsChangedHandler(changed);
+    StorageService.touchRecentlyWatchedLive('ch1');
+    StorageService.toggleFavorite('ch1');
+    StorageService.setFavorites([]);
+    StorageService.clearRecentlyWatched();
+    expect(changed).toHaveBeenCalledTimes(4);
+    StorageService.setChannelListsChangedHandler(() => {});
   });
 
   it('reports each source change with the list it replaced', () => {

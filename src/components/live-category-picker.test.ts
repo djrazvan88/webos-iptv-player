@@ -8,6 +8,7 @@ import {
   type LiveCategoryPickerOptions,
 } from './live-category-picker';
 import { Focus } from '../navigation/focus-scope';
+import { FocusRing } from '../navigation/focus-ring';
 
 const { toastMock } = vi.hoisted(() => ({ toastMock: vi.fn() }));
 vi.mock('./toast', () => ({ showToast: toastMock }));
@@ -249,10 +250,131 @@ describe('LiveCategoryPicker', () => {
     it('closes an open menu with Back instead of closing the picker', async () => {
       await open({ accounts: ACCOUNTS, onSwitch: vi.fn() });
       clickAvatar();
+      // Leaving by pointer conceals the picker's ring; closing by key restores it.
+      root().dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
       picker.handleAction('back');
+      Focus.flush();
       expect(root().querySelector('.account-menu')).toBeNull();
       expect(picker.visible).toBe(true);
       expect(options.onDone).not.toHaveBeenCalled();
+      expect(slot().querySelector('.account-avatar')?.classList.contains('focused')).toBe(true);
+
+      // Yellow closes the menu the same way.
+      clickAvatar();
+      root().dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+      picker.handleAction('yellow');
+      Focus.flush();
+      expect(root().querySelector('.account-menu')).toBeNull();
+      expect(slot().querySelector('.account-avatar')?.classList.contains('focused')).toBe(true);
+    });
+
+    it('re-lights the avatar when a pointer click on it closes the menu while hovered', async () => {
+      await open({ accounts: ACCOUNTS, onSwitch: vi.fn() });
+      const avatar = slot().querySelector<HTMLElement>('.account-avatar')!;
+      FocusRing.hover(slot());
+      try {
+        clickAvatar();
+        root().dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+        clickAvatar();
+        Focus.flush();
+        expect(root().querySelector('.account-menu')).toBeNull();
+        expect(avatar.classList.contains('focused')).toBe(true);
+      } finally {
+        FocusRing.unhover(slot());
+      }
+    });
+
+    // Regression: the pointer on the avatar lit it beside the open menu's row.
+    it('keeps the avatar dark under the pointer while its menu is open', async () => {
+      await open({ accounts: ACCOUNTS, onSwitch: vi.fn() });
+      Focus.install();
+      try {
+        clickAvatar();
+        expect(Focus.owner()?.id).toBe('prompt.live_categories.accounts');
+        slot().dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+        Focus.flush();
+        expect(slot().querySelector('.account-avatar')!.classList.contains('focused')).toBe(false);
+        expect(slot().querySelector('[data-key="acc:a1"]')!.classList.contains('focused')).toBe(true);
+      } finally {
+        Focus.uninstall();
+      }
+    });
+  });
+
+  describe('D-pad lines', () => {
+    const FOUR = [...CATEGORIES, { id: 'c4', name: 'Delta', parentId: '0' }];
+    const place = (el: Element, left: number, top: number, width: number, height: number): void => {
+      (el as HTMLElement).getBoundingClientRect = () => ({
+        x: left, y: top, left, top, right: left + width, bottom: top + height, width, height,
+        toJSON: () => ({}),
+      });
+    };
+    const focusedKey = () => {
+      Focus.flush();
+      return root().querySelector<HTMLElement>('.focused')?.dataset.key;
+    };
+    // jsdom has no layout: the list shows c1 and c2, c3 is mounted below
+    // its edge beside the footer, and c4 lower still.
+    const layout = (): void => {
+      place(root().querySelector('[data-live-category-list]')!, 54, 180, 1100, 150);
+      place(root().querySelector('[data-key="auto-show-new"]')!, 54, 120, 80, 40);
+      ['c1', 'c2', 'c3', 'c4'].forEach((id, i) =>
+        place(row(id), 54, [200, 264, 332, 400][i], 1100, 58));
+      Array.from(root().querySelectorAll('.live-category-hints [data-focusable]'))
+        .forEach((el, i) => place(el, 54 + i * 200, 350, 160, 40));
+    };
+    const focus = (el: HTMLElement): void => {
+      (picker as unknown as { nav: { focus(el: HTMLElement): void } }).nav.focus(el);
+    };
+
+    it('keeps Left and Right on a row and the toggle', async () => {
+      await open({ loadCategories: vi.fn(async () => FOUR) });
+      layout();
+      focus(row('c1'));
+      picker.handleAction('left');
+      expect(focusedKey()).toBe('all:c1');
+      picker.handleAction('right');
+      expect(focusedKey()).toBe('all:c1');
+      focus(root().querySelector<HTMLElement>('[data-key="auto-show-new"]')!);
+      picker.handleAction('right');
+      expect(focusedKey()).toBe('auto-show-new');
+    });
+
+    it('keeps Down in the footer and takes Up to a row in view', async () => {
+      await open({ loadCategories: vi.fn(async () => FOUR) });
+      layout();
+      focus(root().querySelector<HTMLElement>('[data-key="live-categories:done"]')!);
+      picker.handleAction('down');
+      expect(focusedKey()).toBe('live-categories:done');
+      picker.handleAction('right');
+      expect(focusedKey()).toBe('live-categories:done');
+      picker.handleAction('up');
+      expect(focusedKey()).toBe('all:c2');
+    });
+
+    it('returns Up from the footer to the row Down left, and clears it on hover', async () => {
+      await open({ loadCategories: vi.fn(async () => FOUR) });
+      // Keep all four rows inside the list viewport so Down from c4 enters the footer.
+      place(root().querySelector('[data-live-category-list]')!, 54, 180, 1100, 290);
+      ['c1', 'c2', 'c3', 'c4'].forEach((id, i) =>
+        place(row(id), 54, 190 + i * 64, 1100, 58));
+      Array.from(root().querySelectorAll('.live-category-hints [data-focusable]'))
+        .forEach((el, i) => place(el, 54 + i * 200, 500, 160, 40));
+
+      focus(row('c4'));
+      picker.handleAction('down');
+      expect(focusedKey()).toMatch(/^live-categories:/);
+      picker.handleAction('right');
+      picker.handleAction('up');
+      expect(focusedKey()).toBe('all:c4');
+
+      // Re-enter the footer from c4, then move c4 below the viewport and hover a hint.
+      picker.handleAction('down');
+      place(row('c4'), 54, 520, 1100, 58);
+      root().querySelector<HTMLElement>('[data-key="live-categories:done"]')!
+        .dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      picker.handleAction('up');
+      expect(focusedKey()).toBe('all:c3');
     });
   });
 

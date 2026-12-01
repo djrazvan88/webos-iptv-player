@@ -5,6 +5,7 @@
  */
 
 import * as http from 'http';
+import type * as net from 'net';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -21,13 +22,28 @@ import {
   SetupActionStore,
 } from '../setup/actions';
 import { parseSetupState, SetupStateStore } from '../setup/state';
+import type { ServiceInfo } from '../shared/setup';
 import { isValidUploadId, UploadStore } from '../upload/store';
+import { ROUTES } from '../shared/routes';
+import { uploadIdFromUrl, uploadPath, type UploadListItem } from '../shared/upload';
+import {
+  CompanionBridge,
+  MAX_STATE_BYTES,
+  parseCompanionCommand,
+  type RelayedCommand,
+} from '../companion/bridge';
+import { createVolumeControl, type VolumeControl } from '../companion/audio';
+import { isVolumeAction } from '../shared/volume';
 import { createLogger } from '../logger';
 
 const log = createLogger('lan');
 const uploadLog = createLogger('upload');
+const companionLog = createLogger('companion');
 
-export type ServiceChangeEvent = 'uploads-changed' | 'setup-changed';
+export type ServiceChangeEvent = 'uploads-changed' | 'setup-changed' | 'companion-request';
+
+const COMPANION_COMMAND_BYTES = 4 * 1024;
+const COMPANION_REPLY_BYTES = 256 * 1024;
 
 const PAIRING_MAX_FAILURES = 5;
 const PAIRING_LOCK_MS = 60 * 1000;
@@ -80,13 +96,13 @@ function readBody(req: http.IncomingMessage, limitBytes = 16 * 1024 * 1024): Pro
   });
 }
 
-// The setup page HTML lives in the sibling setup module so it can be
-// edited as real HTML. The file is copied into the build output by build.sh.
-let _setupPageCache: string | null = null;
-function setupPageHtml(): string {
-  if (_setupPageCache !== null) return _setupPageCache;
-  _setupPageCache = fs.readFileSync(path.join(__dirname, '../setup/setup-page.html'), 'utf-8');
-  return _setupPageCache;
+// The phone page: bundled-service/src/phone-page, which
+// scripts/build-phone-page.mjs builds into one file beside this module.
+let _phonePageCache: string | null = null;
+function phonePageHtml(): string {
+  if (_phonePageCache !== null) return _phonePageCache;
+  _phonePageCache = fs.readFileSync(path.join(__dirname, '../phone-page/index.html'), 'utf-8');
+  return _phonePageCache;
 }
 
 /**
@@ -102,20 +118,174 @@ function setupPageHtml(): string {
  * (POST /setup-actions). Use it to fan out a push notification to subscribers
  * through the `serviceEvents` channel.
  */
+export interface SetupCredentials {
+  token: string;
+  pairingCode: string;
+}
+
+/** A setup token and pairing code, kept by the service for its life. */
+export function newSetupCredentials(): SetupCredentials {
+  return {
+    token: randomBytes(6).toString('hex'),
+    pairingCode: padStart(String(secureRandomInt(10000)), 4, '0'),
+  };
+}
+
 export function startServer(
   port: number,
   dataDir: string,
   onChange?: (event: ServiceChangeEvent) => void,
   setupActions = new SetupActionStore(),
   setupState = new SetupStateStore(),
+  companion = new CompanionBridge(),
+  volume: VolumeControl = createVolumeControl(null),
+  credentials: SetupCredentials = newSetupCredentials(),
 ): Promise<{ server: http.Server; port: number }> {
   let boundPort = port;
-  const setupToken = randomBytes(6).toString('hex');
-  const pairingCode = padStart(String(secureRandomInt(10000)), 4, '0');
+  const setupToken = credentials.token;
+  const pairingCode = credentials.pairingCode;
   const pairingAttempts = Object.create(null) as {
     [client: string]: { failures: number; blockedUntil: number } | undefined;
   };
   const uploads = new UploadStore(dataDir);
+
+  // Queues a command for the TV app and answers the phone with the app's reply.
+  function relayToTv(res: http.ServerResponse, command: RelayedCommand): void {
+    let open = true;
+    const id = companion.submit(command, (status, body) => {
+      if (!open) return;
+      open = false;
+      sendJson(res, status, body);
+    });
+    if (id === null) {
+      sendJson(res, 429, { ok: false, error: 'busy' });
+      return;
+    }
+    // The response's close: since Node 16 the request's fires once its body is read.
+    res.on('close', () => {
+      if (!open) return;
+      open = false;
+      companion.cancel(id);
+    });
+    try { onChange?.('companion-request'); } catch (cbErr) {
+      log.error('onChange callback threw:', cbErr);
+    }
+  }
+
+  function handleVolume(res: http.ServerResponse, command: RelayedCommand): void {
+    const action = command.action;
+    if (action !== 'status' && !isVolumeAction(action)) {
+      sendJson(res, 400, { ok: false, error: 'Invalid volume action' });
+      return;
+    }
+    // The phone may leave while the service tries; its press then goes nowhere.
+    let gone = false;
+    res.on('close', () => { gone = true; });
+    const answer = (status: { available: boolean }): void => {
+      if (gone) return;
+      if (status.available) {
+        sendJson(res, 200, { ok: true, volume: status });
+        return;
+      }
+      // The service's handle was refused; the app may still reach the audio service.
+      companionLog.info('volume relayed to app action=' + String(action));
+      relayToTv(res, command);
+    };
+    if (action === 'status') volume.status(answer);
+    else if (isVolumeAction(action)) volume.apply(action, answer);
+  }
+
+  async function handleCompanion(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    query: (name: string) => string | null,
+  ): Promise<void> {
+    // The TV's side: loopback only, like the setup state and action queue.
+    if (pathname === ROUTES.companionState && req.method === 'PUT') {
+      if (!isLoopback(req)) {
+        sendJson(res, 403, { error: 'Local access only' });
+        return;
+      }
+      try {
+        const version = companion.setState(JSON.parse(await readBody(req, MAX_STATE_BYTES)));
+        sendJson(res, 200, { version: version });
+      } catch (e) {
+        sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+    if (pathname === ROUTES.companionRequests && req.method === 'GET') {
+      if (!isLoopback(req)) {
+        sendJson(res, 403, { error: 'Local access only' });
+        return;
+      }
+      sendJson(res, 200, companion.take());
+      return;
+    }
+    if (pathname.indexOf(ROUTES.companionRequests + '/') === 0 && req.method === 'GET') {
+      if (!isLoopback(req)) {
+        sendJson(res, 403, { error: 'Local access only' });
+        return;
+      }
+      const id = Number(pathname.slice((ROUTES.companionRequests + '/').length));
+      sendJson(res, isSafeInteger(id) && companion.isWaiting(id) ? 200 : 404, { id: id });
+      return;
+    }
+    if (pathname.indexOf(ROUTES.companionRequests + '/') === 0 && req.method === 'POST') {
+      if (!isLoopback(req)) {
+        sendJson(res, 403, { error: 'Local access only' });
+        return;
+      }
+      const id = Number(pathname.slice((ROUTES.companionRequests + '/').length));
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req, COMPANION_REPLY_BYTES));
+      } catch {
+        sendJson(res, 400, { error: 'Invalid reply' });
+        return;
+      }
+      const delivered = isSafeInteger(id) && companion.reply(id, body);
+      sendJson(res, delivered ? 200 : 404, { delivered: delivered, id: id });
+      return;
+    }
+
+    // The phone's side: the setup token.
+    if (query('token') !== setupToken) {
+      sendJson(res, 403, { error: 'Invalid setup token' });
+      return;
+    }
+    if (pathname === ROUTES.companionState && req.method === 'GET') {
+      // No `since` is a first read, answered at once.
+      const raw = query('since');
+      const since = raw ? Number(raw) : -1;
+      let open = true;
+      const drop = companion.waitState(isSafeInteger(since) ? since : -1, (status, body) => {
+        if (!open) return;
+        open = false;
+        sendJson(res, status, body);
+      });
+      res.on('close', () => {
+        if (!open) return;
+        open = false;
+        drop();
+      });
+      return;
+    }
+    if (pathname === ROUTES.companionCommand && req.method === 'POST') {
+      let command: RelayedCommand;
+      try {
+        command = parseCompanionCommand(JSON.parse(await readBody(req, COMPANION_COMMAND_BYTES)));
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        return;
+      }
+      if (command.type === 'volume') handleVolume(res, command);
+      else relayToTv(res, command);
+      return;
+    }
+    send(res, 404, 'text/plain; charset=utf-8', 'Not found');
+  }
 
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const urlObj = parseUrl(req.url || '/', 'http://' + (req.headers.host || 'localhost'));
@@ -124,24 +294,25 @@ export function startServer(
     const host = req.headers.host || ('localhost:' + boundPort);
 
     try {
-      if (pathname === '/info') {
+      if (pathname === ROUTES.info) {
         if (!isLoopback(req)) {
           sendJson(res, 403, { error: 'Local access only' });
           return;
         }
         const ip = getLanIp();
         const hostPort = host.indexOf(':') >= 0 ? host.split(':')[1] : String(boundPort);
-        sendJson(res, 200, {
+        const info: ServiceInfo = {
           ip,
           port: parseInt(hostPort, 10) || boundPort,
-          setupUrl: 'http://' + ip + ':' + hostPort + '/setup?token=' + setupToken,
+          setupUrl: 'http://' + ip + ':' + hostPort + '/?token=' + setupToken,
           manualUrl: 'http://' + ip + ':' + hostPort,
           pairingCode,
           dataDir,
-        });
-      } else if ((pathname === '/' || pathname === '/setup') && req.method === 'GET') {
-        send(res, 200, 'text/html; charset=utf-8', setupPageHtml());
-      } else if (pathname === '/pair' && req.method === 'POST') {
+        };
+        sendJson(res, 200, info);
+      } else if (pathname === '/' && req.method === 'GET') {
+        send(res, 200, 'text/html; charset=utf-8', phonePageHtml());
+      } else if (pathname === ROUTES.pair && req.method === 'POST') {
         const client = req.socket.remoteAddress || 'unknown';
         const now = Date.now();
         let current = pairingAttempts[client];
@@ -176,7 +347,7 @@ export function startServer(
         }
         delete pairingAttempts[client];
         sendJson(res, 200, { token: setupToken });
-      } else if (pathname === '/setup-state' && req.method === 'PUT') {
+      } else if (pathname === ROUTES.setupState && req.method === 'PUT') {
         if (!isLoopback(req)) {
           sendJson(res, 403, { error: 'Local access only' });
           return;
@@ -187,13 +358,13 @@ export function startServer(
         } catch (e) {
           sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
         }
-      } else if (pathname === '/setup-state' && req.method === 'GET') {
+      } else if (pathname === ROUTES.setupState && req.method === 'GET') {
         if (query('token') !== setupToken) {
           sendJson(res, 403, { error: 'Invalid setup token' });
           return;
         }
         sendJson(res, 200, setupState.get());
-      } else if (pathname === '/setup-actions' && req.method === 'POST') {
+      } else if (pathname === ROUTES.setupActions && req.method === 'POST') {
         if (query('token') !== setupToken) {
           sendJson(res, 403, { error: 'Invalid setup token' });
           return;
@@ -207,30 +378,32 @@ export function startServer(
         } catch (e) {
           sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
         }
-      } else if (pathname === '/setup-actions' && req.method === 'GET') {
+      } else if (pathname === ROUTES.setupActions && req.method === 'GET') {
         if (!isLoopback(req)) {
           sendJson(res, 403, { error: 'Local access only' });
           return;
         }
         sendJson(res, 200, setupActions.list());
-      } else if (pathname.indexOf('/setup-actions/') === 0 && req.method === 'GET') {
+      } else if (pathname.indexOf(ROUTES.setupActions + '/') === 0 && req.method === 'GET') {
         if (query('token') !== setupToken) {
           sendJson(res, 403, { error: 'Invalid setup token' });
           return;
         }
-        const id = Number(pathname.slice('/setup-actions/'.length));
+        const id = Number(pathname.slice((ROUTES.setupActions + '/').length));
         const pending = isSafeInteger(id) &&
           setupActions.list().some(action => action.id === id);
         sendJson(res, 200, { id, pending });
-      } else if (pathname.indexOf('/setup-actions/') === 0 && req.method === 'DELETE') {
+      } else if (pathname.indexOf(ROUTES.setupActions + '/') === 0 && req.method === 'DELETE') {
         if (!isLoopback(req)) {
           sendJson(res, 403, { error: 'Local access only' });
           return;
         }
-        const id = Number(pathname.slice('/setup-actions/'.length));
+        const id = Number(pathname.slice((ROUTES.setupActions + '/').length));
         const deleted = isSafeInteger(id) && setupActions.remove(id);
         sendJson(res, deleted ? 200 : 404, { deleted, id });
-      } else if (pathname === '/uploads' && req.method === 'POST') {
+      } else if (pathname.indexOf('/companion/') === 0) {
+        await handleCompanion(req, res, pathname, query);
+      } else if (pathname === ROUTES.uploads && req.method === 'POST') {
         if (query('token') !== setupToken) {
           sendJson(res, 403, { error: 'Invalid setup token' });
           return;
@@ -244,17 +417,17 @@ export function startServer(
         } catch (e) {
           sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
         }
-      } else if (pathname === '/uploads') {
+      } else if (pathname === ROUTES.uploads) {
         const base = 'http://' + host;
-        const items = uploads.list().map((m) => ({
+        const items: UploadListItem[] = uploads.list().map((m) => ({
           ...m,
-          url: base + '/uploads/' + encodeURIComponent(m.id) + '.m3u',
+          url: base + uploadPath(m.id),
         }));
         sendJson(res, 200, items);
-      } else if (pathname.indexOf('/uploads/') === 0) {
+      } else if (pathname.indexOf(ROUTES.uploads + '/') === 0) {
         let id: string;
         try {
-          id = decodeURIComponent(pathname.slice('/uploads/'.length)).replace(/\.m3u$/i, '');
+          id = uploadIdFromUrl(pathname);
         } catch {
           sendJson(res, 400, { error: 'Invalid upload id' });
           return;
@@ -280,7 +453,7 @@ export function startServer(
         }
       } else {
         send(res, 404, 'text/plain; charset=utf-8',
-          'Not found. Use /setup, /setup-actions, /uploads, or /info');
+          'Not found. Use /, /setup-actions, /uploads, or /info');
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -295,6 +468,22 @@ export function startServer(
         try { res.writeHead(500); res.end('Internal Server Error'); } catch { /* ignore */ }
       });
     });
+    // A closed server also ends its open connections: a phone's held
+    // long-poll or kept-alive socket must not reach it after stop.
+    const sockets: net.Socket[] = [];
+    server.on('connection', (socket: net.Socket) => {
+      sockets.push(socket);
+      socket.on('close', () => {
+        const index = sockets.indexOf(socket);
+        if (index >= 0) sockets.splice(index, 1);
+      });
+    });
+    const close = server.close.bind(server);
+    server.close = (callback?: (err?: Error) => void): http.Server => {
+      close(callback);
+      sockets.slice().forEach(socket => socket.destroy());
+      return server;
+    };
     const onError = (err: NodeJS.ErrnoException): void => {
       server.removeListener('listening', onListening);
       reject(err);
@@ -305,7 +494,7 @@ export function startServer(
       const actualPort = addr && typeof addr === 'object' ? addr.port : port;
       boundPort = actualPort;
       log.info('listening on http://0.0.0.0:' + actualPort);
-      log.info('setup page: http://' + getLanIp() + ':' + actualPort + '/setup');
+      log.info('phone page: http://' + getLanIp() + ':' + actualPort + '/');
       // Permanent error handler so post-listen errors don't crash the process.
       server.on('error', (e) => log.error('server error:', e));
       resolve({ server, port: actualPort });

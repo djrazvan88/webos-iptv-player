@@ -47,6 +47,10 @@ html.q-no-flex-gap .detail-btn > .detail-btn-progress { margin-left: 0; }
 html.q-no-flex-gap .detail-actions > .detail-icon-row,
 html.q-no-flex-gap .series-seasons > .detail-icon-row { margin-right: 0; }
 
+/* Equal season columns end each line with a known season, which takes no gap
+   margin, so its line ends where the modern engine's does. */
+html.q-no-flex-gap .series-seasons > .series-season-btn.season-line-end { margin-right: 0; }
+
 /*
  * The quirk class makes each generated margin more specific than the
  * component rule that pushes a child to the end with `margin-left: auto`.
@@ -56,6 +60,7 @@ html.q-no-flex-gap .epg-page-info,
 html.q-no-flex-gap .epg-tl-hint,
 html.q-no-flex-gap .osd-translate,
 html.q-no-flex-gap .catalog-collection-actions > .catalog-collection-clear,
+html.q-no-flex-gap .btn.catalog-all-categories > .catalog-all-categories-count,
 html.q-no-flex-gap .live-category-account,
 html.q-no-flex-gap .live-category-row strong,
 html.q-no-flex-gap .live-preview-clock,
@@ -79,13 +84,6 @@ html.q-no-flex-gap .player-menu .menu-item-value { padding-left: 26px; }
  * overhang, so here the margin can be taken back without overflow.
  */
 html.q-no-flex-gap .xtream-fields { margin-right: -16px; }
-
-/*
- * The All categories rail shares .catalog-rail-track but is a block, not a
- * flex row: its generated scroll-end spacer would become an inline line box
- * and overflow the rail's fixed height.
- */
-html.q-scroll-end-padding .catalog-category-rail::after { content: none; }
 
 @supports not (backdrop-filter: blur(1px)) {
   .player-sidebar { background: rgb(20, 20, 35); }

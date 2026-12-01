@@ -211,7 +211,7 @@ for (const drm of [
     });
   }
 
-  test(`${drm.label}: rejected license advances to a clear channel without stale DRM`, async ({ page }) => {
+  test(`${drm.label}: rejected license stops on the channel; the next one plays without stale DRM`, async ({ page }) => {
     const diagnostics = await captureDiagnostics(page);
     await installShakaStub(page, { webOS: true, licenseNetwork: true, delayedDestroy: true });
     let licenses = 0;
@@ -220,6 +220,8 @@ for (const drm of [
       return route.fulfill({ status: 403, body: 'denied' });
     });
     await startDash(page, playlist + '\n#EXTINF:-1 tvg-id="ch2",Track 2\nhttp://host/b.mpd');
+    await expect(page.locator('#player-osd .osd-message')).toContainText('error', { ignoreCase: true });
+    await page.keyboard.press('ArrowUp');
     await expect(page.locator('#player-osd .osd-channel-name')).toHaveText('Track 2');
     await expect(page.locator('#video-player source')).toHaveCount(0);
     expect(await page.evaluate(() => (window as unknown as {
@@ -368,6 +370,30 @@ test('ClearKey: Kodi JSON keys override manifest DRM and drive the webOS Shaka p
   }).__shakaE2E.settings.drm);
   expect(config).toEqual({ preferredKeySystems: ['org.w3.clearkey'], servers: {}, clearKeys: keys });
   await expect(page.locator('#video-player source')).toHaveCount(0);
+});
+
+test('ClearKey: a pipe header suffix reaches the MPD but never the license (webOS route)', async ({ page }) => {
+  await installShakaStub(page, { webOS: true });
+  const mpdTokens: Array<string | undefined> = [];
+  page.on('request', request => {
+    if (request.url() === DASH_URL && request.method() === 'GET') {
+      mpdTokens.push(request.headers()['x-some-token']);
+    }
+  });
+  await startDash(page, DASH_M3U.replace(DASH_URL,
+    `#KODIPROP:inputstream.adaptive.drm_legacy=org.w3.clearkey|${KID}:ffeeddccbbaa99887766554433221100\n`
+    + `${DASH_URL}|X-Some-Token=abc123`));
+  await expectDrmPills(page, 'ClearKey');
+  const state = await page.evaluate(() => (window as unknown as {
+    __shakaE2E: {
+      loadedUrl: string; manifestHeaders: Record<string, string>; licenseHeaders: Record<string, string>;
+    };
+  }).__shakaE2E);
+  expect(state.loadedUrl).toBe(DASH_URL);
+  expect(state.manifestHeaders).toEqual({ 'X-Some-Token': 'abc123' });
+  expect(state.licenseHeaders).toEqual({});
+  // The app's own MPD read carries it too.
+  expect(mpdTokens).toContain('abc123');
 });
 
 test('configures Widevine and forwards license headers to Shaka', async ({ page }) => {
@@ -605,7 +631,7 @@ test.describe('PlayReady native webOS contract (no browser decryption)', () => {
   }
 
   for (const contentId of ['msg-1', 'msg-2']) {
-    test(`correlates rights errors with ${contentId} and clears DRM on channel fallback`, async ({ page }) => {
+    test(`correlates rights errors with ${contentId} and clears DRM on the next channel`, async ({ page }) => {
       await installPlayReadyLuna(page);
       const errors: string[] = [];
       page.on('console', message => {
@@ -622,6 +648,7 @@ test.describe('PlayReady native webOS contract (no browser decryption)', () => {
         __playReadyE2EControl: { rights(contentId: string): void };
       }).__playReadyE2EControl.rights(contentId), contentId);
       await expect(page.locator('#player-osd')).toContainText('error', { ignoreCase: true });
+      await page.keyboard.press('ArrowUp');
       await expect(page.locator('#video-player source')).toHaveAttribute('src', 'http://host/b.mpd');
       expect(errors).toHaveLength(1);
       expect((await playReadyProbe(page)).cancelledRights).toBe(1);

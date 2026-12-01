@@ -21,7 +21,9 @@ import { resolveDataDir } from './upload/store';
 import { registerReminderService } from './reminder/service';
 import { registerManifestFetchService } from './fetch/service';
 import { registerProxyService, startProxyStandalone } from './proxy/service';
-import { anonymousLunaCall, registerAspectService } from './aspect/service';
+import { registerAspectService } from './aspect/service';
+import { anonymousLunaCall } from './palmbus';
+import { createVolumeControl } from './companion/audio';
 import { installServiceLog, serviceLogDir } from './service-log';
 import { createLogger } from './logger';
 
@@ -60,11 +62,12 @@ if (Service) {
   try {
     const service = new Service(SERVICE_ID);
     log.info('registered with Luna as ' + SERVICE_ID);
-    registerLanService(service, DATA_DIR);
+    const lunaCall = anonymousLunaCall();
+    registerLanService(service, DATA_DIR, createVolumeControl(lunaCall));
     registerReminderService(service);
     registerManifestFetchService(service, APP_ID);
     registerProxyService(service, APP_ID);
-    registerAspectService(service, APP_ID, anonymousLunaCall());
+    registerAspectService(service, APP_ID, lunaCall);
   } catch (e) {
     log.error('failed to register Luna service:', e);
     throw e;

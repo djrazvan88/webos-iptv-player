@@ -131,7 +131,15 @@ var state = {
 
 startServer(0, dataDir).then(function (bound) {
   server = bound.server;
-  return request(bound.port, 'GET', '/info').then(function (response) {
+  // The phone page as built: one file, its styles and script inlined.
+  return request(bound.port, 'GET', '/').then(function (pageResponse) {
+    var page = pageResponse.body;
+    if (pageResponse.status !== 200 || page.indexOf('<style>') < 0 ||
+        page.indexOf('<script src=') >= 0 || page.indexOf('id="app-tabs"') < 0) {
+      throw new Error('GET / did not serve the built phone page: HTTP ' + pageResponse.status);
+    }
+    return request(bound.port, 'GET', '/info');
+  }).then(function (response) {
     var info = expectStatus(response, 200, '/info');
     return request(
       bound.port,
@@ -209,6 +217,8 @@ startServer(0, dataDir).then(function (bound) {
     });
   });
 }).then(function () {
+  return companionSmoke();
+}).then(function () {
   return manifestFetchSmoke();
 }).then(function () {
   return proxySmoke();
@@ -218,10 +228,62 @@ startServer(0, dataDir).then(function (bound) {
   finish();
 }, finish);
 
+// The phone remote relay: a held phone command, taken and answered by the
+// TV over loopback, and the state long-poll, on a server of its own.
+function companionSmoke() {
+  var events = [];
+  return startServer(0, dataDir, function (event) { events.push(event); }).then(function (bound) {
+    var port = bound.port;
+    var close = function (error) {
+      return new Promise(function (resolve, reject) {
+        bound.server.close(function () {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    };
+    return request(port, 'GET', '/info').then(function (response) {
+      var token = /token=([a-f0-9]+)/.exec(expectStatus(response, 200, '/info').setupUrl)[1];
+      var phone = request(
+        port,
+        'POST',
+        '/companion/command?token=' + token,
+        JSON.stringify({ type: 'key', action: 'up' })
+      );
+      return new Promise(function (resolve) { setTimeout(resolve, 50); }).then(function () {
+        if (events.indexOf('companion-request') < 0) throw new Error('Companion request was not pushed');
+        return request(port, 'GET', '/companion/requests');
+      }).then(function (queueResponse) {
+        var queued = expectStatus(queueResponse, 200, 'GET /companion/requests');
+        if (queued.length !== 1 || queued[0].command.action !== 'up') {
+          throw new Error('Companion queue validation failed');
+        }
+        return request(port, 'POST', '/companion/requests/' + queued[0].id, JSON.stringify({ ok: true }));
+      }).then(function (replyResponse) {
+        expectStatus(replyResponse, 200, 'POST /companion/requests/:id');
+        return phone;
+      }).then(function (phoneResponse) {
+        if (expectStatus(phoneResponse, 200, 'POST /companion/command').ok !== true) {
+          throw new Error('Companion reply was not relayed');
+        }
+        return request(port, 'PUT', '/companion/state', JSON.stringify({ section: 'live' }));
+      }).then(function (putResponse) {
+        expectStatus(putResponse, 200, 'PUT /companion/state');
+        return request(port, 'GET', '/companion/state?token=' + token);
+      }).then(function (stateResponse) {
+        if (expectStatus(stateResponse, 200, 'GET /companion/state').state.section !== 'live') {
+          throw new Error('Companion state readback failed');
+        }
+      });
+    }).then(function () { return close(); }, close);
+  });
+}
+
 // setAspectRatio through its Luna registration, with an anonymous palmbus
 // handle stand-in: one request per call on one reused handle.
 function aspectSmoke() {
   var aspect = require(path.join(buildDir, 'aspect', 'service'));
+  var palmbus = require(path.join(buildDir, 'palmbus'));
   var sent = [];
   var handles = 0;
   function Handle() { handles++; }
@@ -237,7 +299,7 @@ function aspectSmoke() {
   var handler = null;
   aspect.registerAspectService({
     register: function (name, h) { if (name === 'setAspectRatio') handler = h; },
-  }, 'com.example.app', aspect.anonymousLunaCall({ Handle: Handle }));
+  }, 'com.example.app', palmbus.anonymousLunaCall({ Handle: Handle }));
   if (!handler) throw new Error('setAspectRatio was not registered');
   var replies = [];
   ['allDirZoom', 'original', 'stretch'].forEach(function (value) {
@@ -250,11 +312,11 @@ function aspectSmoke() {
       !replies[0].returnValue || !replies[1].returnValue || replies[2].errorCode !== 'bad_value') {
     throw new Error('setAspectRatio: ' + JSON.stringify({ handles: handles, sent: sent, replies: replies }));
   }
-  aspectFallbackSmoke(aspect);
+  aspectFallbackSmoke(aspect, palmbus);
 }
 
 // A settingsservice refusal moves to videooutput for the app's own media.
-function aspectFallbackSmoke(aspect) {
+function aspectFallbackSmoke(aspect, palmbus) {
   var sent = [];
   var bodies = {
     'luna://com.webos.settingsservice/setSystemSettings': '{"returnValue":false,"errorText":"Access denied"}',
@@ -275,7 +337,7 @@ function aspectFallbackSmoke(aspect) {
   var handler = null;
   aspect.registerAspectService({
     register: function (name, h) { if (name === 'setAspectRatio') handler = h; },
-  }, 'com.example.app', aspect.anonymousLunaCall({ Handle: Handle }));
+  }, 'com.example.app', palmbus.anonymousLunaCall({ Handle: Handle }));
   var replies = [];
   handler({ sender: 'com.example.app', payload: { value: 'allDirZoom', mediaId: 'm1' },
     respond: function (r) { replies.push(r); } });

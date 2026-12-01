@@ -15,8 +15,8 @@ on newer TVs and supplies focused fallbacks for Node 0.12.
 ```
 ┌──────────────────┐  Luna  ┌─────────────────────────────┐  HTTP  ┌──────────────────┐
 │ App (browser)    │◀──────▶│  Bundled service            │◀──────▶│  Phone / laptop  │
-│  src/app.ts      │        │  com.lennylxx.iptv.service  │  LAN   │  setup page      │
-│  LAN clients     │        │  lan/ + setup/ + upload/    │        │  (/setup)        │
+│  src/app.ts      │        │  com.lennylxx.iptv.service  │  LAN   │  phone page      │
+│  LAN clients     │        │  lan/ + setup/ + upload/    │        │  (/)             │
 └──────────────────┘        └─────────────────────────────┘        └──────────────────┘
             ▲                             │
             └─────── serviceEvents ───────┘    push notification on every change
@@ -38,7 +38,7 @@ Luna (called by the app's LAN/reminder/manifest clients and by Activity Manager)
 | `start` | no | Bind the HTTP server; returns the bound port. Idempotent. |
 | `stop` | no | Close the HTTP server and release the keepAlive activity. |
 | `heartbeat` | no | Liveness probe; returns `{running, port}`. |
-| `serviceEvents` | **yes** | Push channel for `uploads-changed` and `setup-changed` events. |
+| `serviceEvents` | **yes** | Push channel for `uploads-changed`, `setup-changed`, and `companion-request` events. |
 | `getDevMode` | no | Report whether Developer Mode is available for interactive reminder alerts. |
 | `fireReminderAlert` | no | Raise the Developer Mode reminder alert requested by Activity Manager. |
 | `fetchManifest` | no | GET a stream's master playlist or MPD with the channel's HTTP headers; app-only. |
@@ -52,11 +52,11 @@ HTTP (called by phones, and by the app for reconcile):
 | Route | Method | Purpose |
 |---|---|---|
 | `/info` | GET | Loopback-only metadata, including setup URLs and the pairing code. |
-| `/` or `/setup` | GET | Public setup page; asks for the TV pairing code. |
-| `/setup?token=…` | GET | QR entry that opens the same page already authorized. |
+| `/` | GET | Public phone page (Remote, Search, and Setup tabs); asks for the TV pairing code. |
+| `/?token=…` | GET | QR entry that opens the same page already authorized. |
 | `/pair` | POST | Rate-limited exchange of the four-digit code for the setup token. |
 | `/setup-state` | PUT | Loopback-only sanitized source state, including enabled flags, published by the TV. |
-| `/setup-state?token=…` | GET | Sanitized source, online-subtitle, and AI state for the setup page. |
+| `/setup-state?token=…` | GET | Sanitized source, online-subtitle, and AI state for the phone page's Setup tab. |
 | `/setup-actions?token=…` | POST | Validate and queue a source, online-subtitle, or AI change. |
 | `/setup-actions` | GET | Loopback-only list consumed by the TV app. |
 | `/setup-actions/:id` | DELETE | Loopback-only acknowledgement from the TV app. |
@@ -65,6 +65,12 @@ HTTP (called by phones, and by the app for reconcile):
 | `/uploads?name=foo.m3u&token=…` | POST | Save a playlist; fires `serviceEvents`. |
 | `/uploads/:id[.m3u]` | GET | Serve a stored playlist. |
 | `/uploads/:id?token=…` | DELETE | Remove an upload; loopback callers do not need the token. |
+| `/companion/command?token=…` | POST | A phone remote command; held until the TV app replies (see [Phone remote](#phone-remote)). |
+| `/companion/state?token=…[&since=N]` | GET | The TV's remote state; with `since`, held until it changes. |
+| `/companion/state` | PUT | Loopback-only remote state published by the TV app. |
+| `/companion/requests` | GET | Loopback-only queued phone commands, handed to the TV app once. |
+| `/companion/requests/:id` | GET | Loopback-only check that a phone still waits on a command, so the app drops one it gave up on. |
+| `/companion/requests/:id` | POST | Loopback-only reply that answers the waiting phone. |
 
 ## Manifest fetch
 
@@ -356,6 +362,147 @@ clipped to the 1920x1080 canvas); reply: `{ "returnValue": true,
 `settings_failed`, `video_pending`, or `video_failed`. A reply from the
 videooutput route, success or failure, carries `backend: "videooutput"`.
 
+## Phone remote
+
+The phone page (`bundled-service/src/phone-page/`, which
+`scripts/build-phone-page.mjs` builds into one HTML file for the service)
+turns a phone into a remote for the TV.
+
+### Tabs
+
+- **Remote**, **Search**, and **Setup**.
+- The page opens on the tab used last (a cookie), and on Setup the first
+  time, since the TV's QR code sits in its setup settings.
+- A sideways swipe moves to the next or previous tab, except when it
+  starts:
+  - within 24px of the screen's side, where Safari's back and forward
+    swipes begin;
+  - on a key that presses on touch-down;
+  - on a form field;
+  - in a sideways scroller.
+
+### Search and AI requests
+
+- **Without AI**, the empty Search tab says what AI requests need, above
+  its channels:
+  - with no AI server in the setup state, a link that opens the Setup
+    tab's AI group;
+  - with one, a note to turn on "Use AI features" on the TV.
+- **With AI**, it offers a few example requests (one tap asks) above the
+  channels, and the conversation adds on below them.
+- **Conversation.** Each request and what came of it stays for the page's
+  life, the last 20 of them. A request sent while one is answered waits
+  its turn, since the TV cancels an earlier request for a newer one.
+
+What a request can do:
+
+| Request | What the TV does |
+| --- | --- |
+| Play a channel, program, movie, or series | Tunes or opens it (see "Channel matching" below). |
+| Switch by number ("channel 5") | Tunes the channel at that place in the list. |
+| What's on now, how long is left, what's next | Answers from its own guide; the AI only recognizes the question, and nothing about what plays goes to it. |
+| Remind me of a program | Sets a reminder for the next airing found, with Undo. |
+| Search | Lists channels, programs, movies, and series. Programs of the channels it names by their whole name come from those channels ("what's on Alpha tonight"), ranked as any search, and a reminder is set only for a program it names there; for a past time, aired programs are listed too, with catch-up where they have it. |
+| Next or previous channel | Steps as the remote's channel keys do. |
+| Go back | Tunes the channel on before the latest switch. |
+| Volume up or down, mute, unmute | Changes the TV's sound. |
+| Audio track, subtitles | Switches them on what plays, with Undo. |
+| Pause, resume | Controls what plays. |
+| Open the guide or Settings | Opens that section. |
+| Skip ahead or back ("back 30 seconds") | Moves what plays by the length asked, or 30 seconds, within it, with Undo (back to live for a timeshift that was live); waits a moment for one just started to load; says so where it can't be skipped through, or is already at its start or end. |
+| Start over | Plays it from the start, or a timeshift from the start of the program on air as far back as it holds, with Undo. |
+| Back to live | A timeshift goes to its live edge, a catch-up to its channel live, a movie or an episode to the live channel watched last. |
+| Next or previous episode | Steps through the series playing; during the next episode's countdown, starts it at once. |
+| Add a channel to favorites, or remove it | The one it names or numbers, else the channel playing (live or catch-up), with Undo. Channels found only loosely are listed to tune, with a note to name one exactly. |
+| Add a movie or series to the watchlist, or remove it | The one it names, as listed or without a provider's tags, year, and quality, where only one matches (removing, the one on the watchlist); with no name, the movie playing or the series of the episode playing; with Undo. Otherwise titles are listed to open, with a note to name one exactly. A favorite of a movie or series means the watchlist. Needs an Xtream account. |
+| Replay an aired program ("yesterday's news") | Plays the latest aired program it names that catch-up has, from where it was left, trying the next where the archive refuses one; the others are listed, aired ones with their own catch-up button. A weekday or an hour means the latest one so far (the day or week before's, while the one named holds nothing aired yet), and playing something that has aired is a replay. A channel alone plays only a program titled with its name, and a time alone only lists. A few channels' archives are tried before the rest are listed. Says so where catch-up has none of them. |
+| Record | Says the TV can't record, and lists programs to set a reminder for (see below). |
+| Anything else, such as turning the TV off | Says plainly that it can't be done from the phone yet. |
+
+Channel matching:
+
+- A channel tunes when the request names it, give or take spacing, a
+  country tag, or a picture quality, or when it is the one channel found.
+- Channels found only loosely are listed to pick from.
+
+A recording request lists, each a reminder away:
+
+- the programs it names;
+- else the ones next, or at the time it names, on the channel it names or
+  numbers;
+- else those on the channel playing.
+
+### Relay
+
+```
+phone ──POST /companion/command──▶ service ──serviceEvents: companion-request──▶ app
+phone ◀──────── reply ──────────── service ◀──POST /companion/requests/:id───── app
+```
+
+- The phone posts one command per press:
+
+  | Command | What it does |
+  | --- | --- |
+  | `key` | A remote key: the same `Action` the TV remote sends, through `KeyHandler.press`. |
+  | `play-pause` | Pauses or resumes what plays. |
+  | `section` | Opens Live, Guide, Movies, or Series. |
+  | `audio-track`, `subtitle-track` | Switches a track. |
+  | `play-channel` | Tunes a channel by key; a row offered for a list place carries its `index`, which wins while that stream is still there. |
+  | `program` | A future program toggles its reminder; one on air tunes in. |
+  | `unremind` | Removes a reminder; never tunes in. |
+  | `replay` | Plays an aired program as catch-up, once the archive confirms it, from where it was left. |
+  | `favorite` | Adds a channel to favorites or removes it. |
+  | `watchlist` | Adds a movie or series to the watchlist or removes it; only a title that phone was shown, in the same account, and still unguarded. |
+  | `seek` | Seeks to a position: a seek's Undo, refused once something else plays, or a live stream was loaded again. |
+  | `open-title` | A movie plays, a series opens; only a title that phone was shown, in the same account, and still unguarded. |
+  | `search` | A plain search. |
+  | `ask` | An AI request. |
+  | `volume` | Volume and mute. |
+
+- While a prompt, a dropdown, or list editing owns the TV's keys, commands
+  that would change the view, a favorite, or the watchlist are refused,
+  and the phone says so; remote keys still go through.
+- The service checks only the shape (`companion/bridge.ts`); the app
+  decides everything.
+- A command waits 20 seconds for the TV's reply (60 for `ask`), and at
+  most 16 wait at once.
+
+### State
+
+- After any change the phone could show (a key, a view, playback, tracks),
+  the app publishes a snapshot to `PUT /companion/state`, and the phone
+  long-polls it.
+- The snapshot holds what plays and its program, the audio and subtitle
+  tracks, recent and favorite channels, and whether Movies, Series, and AI
+  requests are available.
+- While a phone is in use, the app also refreshes it every minute so the
+  program titles stay current, and sends only a snapshot that changed.
+- An open page says hello every few minutes to stay in use.
+
+### Volume
+
+- The service changes the volume and mute itself through `com.webos.audio`
+  on its anonymous palmbus handle, without waking the app.
+- If the TV refuses that handle, the press goes to the app, which calls the
+  same methods as itself.
+
+### Privacy
+
+- Nothing a phone sees includes a stream URL, a login, or a channel,
+  program, or title that parental controls guard.
+- A guarded channel that plays shows no name.
+- Text from the TV reaches the page only through `textContent`.
+
+### Lifecycle
+
+- The remote works while the app is in the foreground; a stop also ends
+  every open phone connection.
+- When the app returns from the background, the service binds its previous
+  port again with the same setup token, so an open phone page reconnects
+  by itself and says hello again.
+- A new service process starts with a new token, and the phone must scan
+  the TV's QR code again.
+
 ## Event-driven updates
 
 When a phone uploads, deletes, or submits a source change, the TV updates
@@ -377,7 +524,7 @@ Source-enable actions also use this queue for URL, Xtream, and uploaded
 playlists; missing `enabled` fields remain backward-compatible and mean enabled.
 
 The TV also publishes state after service startup and local Settings changes.
-The setup page refreshes the snapshot periodically. Xtream snapshots contain
+The phone page's Setup tab refreshes the snapshot periodically. Xtream snapshots contain
 the account id, display name, server URL, and username, but never the password.
 Online-subtitle snapshots contain only the preferred language and configured
 flags for each provider, plus the OpenSubtitles username. AI snapshots contain
@@ -400,7 +547,8 @@ bundled-service initialization consumes the queue after reconnecting.
 
 ## Setup authorization
 
-Every HTTP bind generates a random 12-character token. `/info` is available
+Each service process generates a random 12-character token and pairing
+code, kept across stop and start. `/info` is available
 only over loopback, so only the TV app can obtain the tokenized setup URL for
 the QR code. It also returns a random four-digit code for computers that open
 the short root URL manually. The public page exchanges that code for the full
@@ -411,8 +559,9 @@ files, read the sanitized setup state, or remotely delete uploads. Publishing
 state and reading or acknowledging queued actions is loopback-only, which
 prevents another LAN client from injecting state or reading Xtream
 credentials. Upload identifiers are validated before file access so requests
-cannot escape the upload directory. A new foreground bind creates a new token,
-pairing code, and URL, invalidating the old values.
+cannot escape the upload directory. A new service process creates a new
+token, pairing code, and URL, invalidating the old values; the process exits
+once it idles after the app leaves the foreground.
 
 ## Foreground / background lifecycle
 
@@ -422,14 +571,18 @@ HTTP listener and releases the `keepAlive` activity — neither the LAN
 port nor the service process lingers while other webOS apps are in use.
 
 When the app is foregrounded (`visibilitychange → visible`) it calls
-Luna `start` again, which re-binds the HTTP server on a new ephemeral
-port and resubscribes to `serviceEvents`. `Settings.refreshSetupInfo()` and
+Luna `start` again, which re-binds the HTTP server, on its previous port
+when that is free and else on a new ephemeral one, and resubscribes to
+`serviceEvents`. `Settings.refreshSetupInfo()` and
 `Settings.refreshUploads()` run so the QR code and upload list reflect the
 new port and current state.
 
 The service process itself stays alive across stop/start cycles — only
 the HTTP server is torn down. Luna respawns the process on cold start
-(first call to `start` after a TV reboot or app uninstall).
+(first call to `start` after a TV reboot or app uninstall). The HTTP
+server binds only on `start`: a process spawned by any other method,
+such as a dev-mode reminder alert at air time with the app closed,
+opens no LAN port.
 
 ## Why this shape?
 

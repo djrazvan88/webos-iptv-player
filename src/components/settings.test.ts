@@ -244,7 +244,7 @@ const {
 
 vi.mock('../services/storage-service', () => ({
   NUMBER_ENTRY_OSD_TIMEOUT_MS_OPTIONS: [1200, 1800, 2500, 3000, 3500],
-  LIVE_RECONNECT_ATTEMPT_OPTIONS: [0, 1, 2, 3, 4, 5],
+  LIVE_RECONNECT_ATTEMPT_OPTIONS: [0, 1, 2, 3, 4, 5, -1],
   PLAYER_OSD_TIMEOUT_MS_OPTIONS: [3000, 5000, 8000, 10000, 12000],
   SCREEN_SAVER_MINUTE_OPTIONS: [0, 2, 5, 10, 15, 30],
   REFRESH_INTERVAL_HOUR_OPTIONS: [0, 1, 3, 6, 12, 24],
@@ -302,6 +302,7 @@ import { ParentalControlService } from '../services/parental-control';
 import { capabilitySignature, defaultLlmConfig } from '../services/llm/config';
 import { LlmError } from '../services/llm/client';
 import { ProgramGenres } from '../services/program-genres';
+import { scopeId } from '../test/scope-id';
 
 let container: HTMLElement;
 let onSave: Mock<ConstructorParameters<typeof Settings>[1]>;
@@ -623,7 +624,9 @@ describe('Settings.render', () => {
     expect(Array.from(container.querySelectorAll<HTMLElement>(
       '#live-reconnect-attempts [data-dropdown-value]',
     )).map(option => option.dataset.dropdownValue))
-      .toEqual(['0', '1', '2', '3', '4', '5']);
+      .toEqual(['0', '1', '2', '3', '4', '5', '-1']);
+    expect(container.querySelector('#live-reconnect-attempts [data-dropdown-value="-1"]')?.textContent?.trim())
+      .toBe('Unlimited');
     expect(items[2].querySelector('.settings-item-title')?.textContent)
       .toBe('HTTP headers');
     expect(Array.from(container.querySelectorAll<HTMLElement>(
@@ -1178,6 +1181,31 @@ describe('Settings.render', () => {
     });
     expect(container.querySelector('.cache-usage-ring-used')
       ?.getAttribute('stroke-dasharray')).toBe('0.0 100');
+  });
+
+  it('scrolls a partially clipped input into view when clicked', () => {
+    settings.render();
+    const main = container.querySelector<HTMLElement>('.settings-scroll')!;
+    const input = container.querySelector<HTMLInputElement>('#subdl-key')!;
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 800 });
+    Object.defineProperty(main, 'scrollHeight', { configurable: true, value: 2000 });
+    main.scrollTop = 200;
+    const original = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function stub(this: Element): DOMRect {
+      if (this === main) return new DOMRect(333, 136, 1527, 812);
+      if (this === input) return new DOMRect(360, 908, 1473, 54);
+      return new DOMRect(0, 0, 0, 0);
+    };
+    try {
+      input.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(main.scrollTop).toBeGreaterThan(200);
+      // Typing or pasting into a scrolled-away input reveals it again.
+      main.scrollTop = 200;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(main.scrollTop).toBeGreaterThan(200);
+    } finally {
+      Element.prototype.getBoundingClientRect = original;
+    }
   });
 });
 
@@ -2815,7 +2843,7 @@ describe('Settings.handleAction', () => {
     const field = container.querySelector<HTMLInputElement>('#subdl-key')!;
     hover(field);
     settings.handleAction('select');
-    const elsewhere = Focus.register({ id: 'test.elsewhere', root: document.body });
+    const elsewhere = Focus.register({ id: scopeId('test.elsewhere'), root: document.body });
     Focus.push(elsewhere);
     Focus.flush();
     expect(document.activeElement).not.toBe(field);
@@ -2831,7 +2859,7 @@ describe('Settings.handleAction', () => {
     const before = settings.focusScope.focusKey;
     hover(swatch);
     themeMock.previewTheme.mockClear();
-    const elsewhere = Focus.register({ id: 'test.elsewhere', root: document.body });
+    const elsewhere = Focus.register({ id: scopeId('test.elsewhere'), root: document.body });
     Focus.push(elsewhere);
     Focus.flush();
     expect(document.activeElement).not.toBe(field);
@@ -3014,6 +3042,99 @@ describe('Settings.handleAction', () => {
       .toBe('subtitles');
   });
 
+  it('leaves room for the focus glow when revealing a control in the settings scroller', () => {
+    settings.render();
+    Focus.setBase(() => settings.focusScope);
+    const main = container.querySelector<HTMLElement>('.settings-scroll')!;
+    const subdl = container.querySelector<HTMLElement>('#subdl-key')!;
+    let scrolled = 0;
+    Object.defineProperty(main, 'scrollTop', {
+      configurable: true, get: () => scrolled, set: (v: number) => { scrolled = v; },
+    });
+    Object.defineProperty(main, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(main, 'clientHeight', { value: 600, configurable: true });
+    main.getBoundingClientRect = () => ({ top: 0, bottom: 600, height: 600 } as DOMRect);
+    subdl.getBoundingClientRect = () => ({
+      top: 570 - scrolled,
+      bottom: 620 - scrolled,
+      height: 50,
+    } as DOMRect);
+
+    settings.focusScope.focus('=subdl-key', 'key');
+    Focus.flush();
+
+    // Scrolled past the input's bottom edge by at least 24px so the 20px glow clears the scroller.
+    expect(scrolled).toBeGreaterThanOrEqual(44);
+    expect(subdl.getBoundingClientRect().bottom).toBeLessThanOrEqual(600 - 24);
+  });
+
+  it('does not log a clipped repair when nudging a control inside the glow margin only', () => {
+    settings.render();
+    Focus.setBase(() => settings.focusScope);
+    const main = container.querySelector<HTMLElement>('.settings-scroll')!;
+    const subdl = container.querySelector<HTMLElement>('#subdl-key')!;
+    let scrolled = 0;
+    Object.defineProperty(main, 'scrollTop', {
+      configurable: true, get: () => scrolled, set: (v: number) => { scrolled = v; },
+    });
+    Object.defineProperty(main, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(main, 'clientHeight', { value: 600, configurable: true });
+    main.getBoundingClientRect = () => ({ top: 0, bottom: 600, height: 600 } as DOMRect);
+    // Fully inside viewport (bottom 590 <= 600) but within the 24px glow margin.
+    subdl.getBoundingClientRect = () => ({
+      top: 540 - scrolled,
+      bottom: 590 - scrolled,
+      height: 50,
+    } as DOMRect);
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      settings.focusScope.focus('=subdl-key', 'key');
+      Focus.flush();
+      expect(scrolled).toBe(14);
+      // Scroll back into the 24px margin (still unclipped) so the second pass reaches the return line.
+      scrolled = 0;
+      settings.focusScope.focus('=subdl-key', 'key');
+      Focus.flush();
+      expect(scrolled).toBe(14);
+      const clippedLogs = logSpy.mock.calls.filter(args => args.join(' ').includes('reason=clipped'));
+      expect(clippedLogs).toHaveLength(0);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('uses instant scroll-behavior=auto when revealing repeated key moves in settings', () => {
+    settings.render();
+    Focus.setBase(() => settings.focusScope);
+    const main = container.querySelector<HTMLElement>('.settings-scroll')!;
+    const subdl = container.querySelector<HTMLElement>('#subdl-key')!;
+    const assrt = container.querySelector<HTMLElement>('#assrt-key')!;
+    let scrolled = 0;
+    const behaviors: string[] = [];
+    Object.defineProperty(main, 'scrollTop', {
+      configurable: true,
+      get: () => scrolled,
+      set: (v: number) => {
+        behaviors.push(main.style.getPropertyValue('scroll-behavior'));
+        scrolled = v;
+      },
+    });
+    Object.defineProperty(main, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(main, 'clientHeight', { value: 600, configurable: true });
+    main.getBoundingClientRect = () => ({ top: 0, bottom: 600, height: 600 } as DOMRect);
+    subdl.getBoundingClientRect = () => ({ top: 610 - scrolled, bottom: 660 - scrolled, height: 50 } as DOMRect);
+    assrt.getBoundingClientRect = () => ({ top: 720 - scrolled, bottom: 770 - scrolled, height: 50 } as DOMRect);
+
+    settings.focusScope.focus('=subdl-key', 'key');
+    Focus.flush();
+    settings.focusScope.focus('=assrt-key', 'key');
+    Focus.flush();
+
+    expect(behaviors).toEqual(['', 'auto']);
+    expect(main.style.getPropertyValue('scroll-behavior')).toBe('');
+  });
+
   it('updates the weak active category when content scrolling reaches the bottom', async () => {
     settings.render();
     const main = container.querySelector<HTMLElement>('.settings-scroll')!;
@@ -3133,7 +3254,7 @@ describe('Settings uploads section', () => {
     setupMock.getInfo.mockResolvedValueOnce({
       ip: '192.168.1.2',
       port: 8890,
-      setupUrl: 'http://192.168.1.2:8890/setup?token=abc123',
+      setupUrl: 'http://192.168.1.2:8890/?token=abc123',
       manualUrl: 'http://192.168.1.2:8890',
       pairingCode: '1234',
     });
@@ -3162,7 +3283,7 @@ describe('Settings uploads section', () => {
     setupMock.getInfo.mockResolvedValueOnce({
       ip: '192.168.1.2',
       port: 8890,
-      setupUrl: 'http://192.168.1.2:8890/setup?token=abc123',
+      setupUrl: 'http://192.168.1.2:8890/?token=abc123',
       manualUrl: 'http://192.168.1.2:8890',
       pairingCode: '1234',
     });
@@ -3370,7 +3491,7 @@ describe('Settings Xtream section', () => {
     const heads = Array.from(container.querySelectorAll('.settings-section-title'))
       .map((h) => h.textContent);
     expect(heads[0]).toBe('Language');
-    expect(heads[1]).toBe('Set up with your phone or computer');
+    expect(heads[1]).toBe('Remote and setup from your phone or computer');
     expect(container.querySelector('#app-language')?.closest('.settings-general-row'))
       .toBe(container.querySelector('#setup-info')?.closest('.settings-general-row'));
     expect(heads.indexOf('Language')).toBeLessThan(heads.indexOf('Xtream Accounts'));

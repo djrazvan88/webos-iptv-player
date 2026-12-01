@@ -1,5 +1,5 @@
 import type { Action, ChannelCycleMode, EpgSource, GuideLayout, ManualEpgSource, NavDirection, PlaylistEntry, TzMode, XtreamLiveCategoryFilter, XtreamLiveCategorySnapshot } from '../types';
-import { $, $$, html, raw, type Safe } from '../utils/dom';
+import { $, $$, html, raw, withInstantScroll, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
@@ -110,6 +110,8 @@ const log = createLogger('Settings');
 const CATEGORY_SCROLL_STABLE_FRAMES = 4;
 const CATEGORY_SCROLL_IDLE_FRAMES = 8;
 const CATEGORY_SCROLL_MAX_FRAMES = 120;
+// Clears the 3px focus ring and 20px outer glow inside `.settings-scroll`.
+const SETTINGS_RING_MARGIN = 24;
 
 type EpgScopePlaylist = Pick<PlaylistEntry, 'id' | 'name' | 'url'>;
 
@@ -623,6 +625,7 @@ export class Settings {
   private notedKey: string | null = null;
   // The control Settings came back to, until its first reveal.
   private landedKey: string | null = null;
+  private lastReveal: { key: string; at: number; hidden: number } | null = null;
   private currentRow: Element | null = null;
   // Pending theme selection (persisted on Save; live-previewed while browsing).
   private selectedTheme = '';
@@ -681,16 +684,18 @@ export class Settings {
     });
     this.focusScope = Focus.register({
       id: 'view.settings',
+      mode: () => container.querySelector('.dropdown.open') ? 'menu' : 'pane',
       root: container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.defaultKey(),
       resolve: (key) => this.resolveKey(key),
-      reveal: (key) => this.revealLanded(key),
+      reveal: (key) => this.revealControl(key),
       // A caret left in a text field keeps the arrow keys from whatever owns
       // them. The control the pointer rests on is no longer picked as it goes:
       // Settings no longer owns the keys, and a swatch would preview its theme.
       onRelease: () => {
         this.notedKey = null;
+        this.lastReveal = null;
         this.caretInput()?.blur();
       },
     });
@@ -722,7 +727,11 @@ export class Settings {
       const back = e.key === 'Escape' || e.keyCode === CONFIG.KEYS.BACK;
       const up = e.key === 'ArrowUp' || e.keyCode === CONFIG.KEYS.UP;
       const down = e.key === 'ArrowDown' || e.keyCode === CONFIG.KEYS.DOWN;
-      if (e.key !== 'Enter' && !up && !down && !back) return;
+      if (e.key !== 'Enter' && !up && !down && !back) {
+        const key = this.keyOf(input);
+        if (key) this.revealControl(key);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       this.notedKey = null;
@@ -753,6 +762,10 @@ export class Settings {
 
     this.container.addEventListener('input', (e: Event) => {
       const input = e.target as HTMLInputElement;
+      if (input.tagName === 'INPUT') {
+        const key = this.keyOf(input);
+        if (key) this.revealControl(key);
+      }
       if (input.id === 'ai-base-url') {
         this.guardAiSecrets(input.value);
         this.forgetStaleDetection();
@@ -1291,7 +1304,10 @@ export class Settings {
                     ${dropdown(
                       'live-reconnect-attempts',
                       LIVE_RECONNECT_ATTEMPT_OPTIONS.map(value => ({
-                        value: String(value), label: String(value),
+                        value: String(value),
+                        label: value === CONFIG.PLAYER.LIVE_RECONNECT_UNLIMITED
+                          ? t('settings.liveReconnectUnlimited')
+                          : String(value),
                       })),
                       String(liveReconnectAttempts),
                     )}
@@ -1880,6 +1896,8 @@ export class Settings {
       });
     } else if (el.tagName === 'INPUT') {
       (el as HTMLInputElement).focus();
+      const key = this.keyOf(el);
+      if (key) this.revealControl(key);
     }
   }
 
@@ -2208,18 +2226,59 @@ export class Settings {
     this.nav.focused = el;
     const key = el ? this.keyOf(el) : this.defaultKey();
     this.landedKey = key;
+    this.lastReveal = null;
     this.focusScope.focus(key, 'resume');
     this.markRow(el);
     this.markCategoryOf(el);
   }
 
   // Scrolling the control Settings came back to into view must not let the
-  // pane's scroll position pick another category.
-  private revealLanded(key: string): false {
-    if (key !== this.landedKey) return false;
-    this.landedKey = null;
-    this.markCategoryOf(this.resolveKey(key));
-    return false;
+  // pane's scroll position pick another category, and scrolling inside the
+  // pane leaves room for the outer focus glow.
+  private revealControl(key: string): boolean | null {
+    const el = this.resolveKey(key);
+    if (key === this.landedKey) {
+      this.landedKey = null;
+      this.markCategoryOf(el);
+    }
+    if (!el || el.closest('.dropdown-menu')) return false;
+    const main = el.closest<HTMLElement>('.settings-scroll');
+    if (!main || main.scrollHeight <= main.clientHeight) return false;
+    const box = el.getBoundingClientRect();
+    const view = main.getBoundingClientRect();
+    if (box.height <= 0 || view.height <= 0) return false;
+    const clipped = Math.max(0, view.top - box.top, box.bottom - view.bottom);
+    let delta = 0;
+    if (box.top < view.top + SETTINGS_RING_MARGIN) {
+      delta = box.top - (view.top + SETTINGS_RING_MARGIN);
+    } else if (box.bottom > view.bottom - SETTINGS_RING_MARGIN) {
+      delta = box.bottom - (view.bottom - SETTINGS_RING_MARGIN);
+    }
+    if (delta === 0) return null;
+    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
+    const next = Math.max(0, Math.min(maxScrollTop, main.scrollTop + delta));
+    const hidden = Math.abs(next - main.scrollTop);
+    if (hidden <= 0.5) return null;
+    const now = Date.now();
+    const last = this.lastReveal;
+    const age = last ? now - last.at : -1;
+    // The same key still sliding in under smooth scrolling: don't interrupt or log.
+    const sliding = !!last && last.key === key && age >= 0 && age < CONFIG.NAVIGATION.REVEAL_SETTLE_MS
+      && hidden < last.hidden;
+    if (sliding) {
+      last.hidden = hidden;
+      return null;
+    }
+    const repeated = !!last && last.key !== key && age >= 0
+      && age <= CONFIG.NAVIGATION.FOCUS_REPEAT_WINDOW_MS;
+    this.lastReveal = { key, at: now, hidden };
+    if (repeated) {
+      withInstantScroll([main], () => { main.scrollTop = next; });
+    } else {
+      main.scrollTop = next;
+    }
+    // Only report a repair when the control itself was clipped, not merely inside the glow margin.
+    return clipped > 0 ? true : null;
   }
 
   // A smooth reveal scroll runs over many frames, so the category stays put

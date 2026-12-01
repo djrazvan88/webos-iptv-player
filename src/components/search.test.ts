@@ -281,12 +281,19 @@ function holdWorkerTask(matches: (task: string, payload: SearchIndexRequest) => 
 
 const openViews: Search[] = [];
 
+// Every view is deactivated after its test: a live one's query timers
+// would reach the shared worker during a later test.
+function mkSearch(handlers: ReturnType<typeof mkHandlers>): Search {
+  const view = new Search(container, handlers);
+  openViews.push(view);
+  return view;
+}
+
 async function openWith(opts: { vod?: unknown[]; series?: unknown[] } = {}) {
   catalogMock.loadAllVodStreams.mockResolvedValue(opts.vod ?? []);
   catalogMock.loadAllSeries.mockResolvedValue(opts.series ?? []);
   const handlers = mkHandlers();
-  const view = new Search(container, handlers);
-  openViews.push(view);
+  const view = mkSearch(handlers);
   await view.open(account);
   await indexReady(view);
   return { view, handlers };
@@ -878,8 +885,7 @@ describe('Search', () => {
     playlistMock.complete = false;
     catalogMock.loadAllVodStreams.mockResolvedValue([]);
     catalogMock.loadAllSeries.mockResolvedValue([]);
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     let refreshing: Promise<void> | null = null;
     // Each channel outlasts a frame's budget, so the first build spans frames.
     epgMock.findChannelId.mockImplementation((channel: { id: string }) => {
@@ -907,8 +913,7 @@ describe('Search', () => {
     let releaseVod!: (movies: unknown[]) => void;
     catalogMock.loadAllVodStreams.mockReturnValue(new Promise(resolve => { releaseVod = resolve; }));
     catalogMock.loadAllSeries.mockResolvedValue([]);
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     await view.open(account);
     await view.setQuery('alpha');
     await vi.waitFor(() => expect(container.textContent).toContain('Alpha One'));
@@ -1596,8 +1601,7 @@ describe('Search', () => {
     let finishVod!: (items: unknown[]) => void;
     catalogMock.loadAllVodStreams.mockReturnValue(new Promise((resolve) => { finishVod = resolve; }));
     catalogMock.loadAllSeries.mockResolvedValue([]);
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     // Channels and programmes reach the worker; the catalog is still loading.
     await view.open(account);
@@ -2038,7 +2042,7 @@ describe('Search', () => {
     catalogMock.loadAllVodStreams.mockReturnValue(new Promise((resolve) => { finishVod = resolve; }));
     catalogMock.loadAllSeries.mockResolvedValue([]);
     const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(account, 'alpha');
     await new Promise((resolve) => setTimeout(resolve, 50));
 
@@ -2077,7 +2081,7 @@ describe('Search', () => {
     const handlers = mkHandlers();
     handlers.onRevealTabBar.mockImplementation(() => box.focus());
     handlers.onReleaseTabBar.mockImplementation(() => box.blur());
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     Focus.setBase(() => view.focusScope);
     await view.open(account, 'alpha');
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2102,8 +2106,7 @@ describe('Search', () => {
     catalogMock.loadAllSeries.mockResolvedValue([]);
     const programmes = holdWorkerTask((task, payload) => task === 'search.index'
       && (payload.chunk?.source === 'programmes' || !!payload.cachedProgrammes));
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     void view.open(account, 'alpha');
 
     await vi.waitFor(() => expect(container.querySelector('.catalog-tile[data-channel-index="0"]')).not.toBeNull());
@@ -2141,8 +2144,7 @@ describe('Search', () => {
       if (task === 'search.query' && queriesAfterLoss >= 0) queriesAfterLoss++;
       return originalRun(task, payload);
     });
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     void view.open(account, 'alpha');
 
     await vi.waitFor(() => expect(catalogMock.loadAllVodStreams).toHaveBeenCalled());
@@ -2174,9 +2176,8 @@ describe('Search', () => {
     const handlers = mkHandlers();
     handlers.onRevealTabBar.mockImplementation(() => box.focus());
     handlers.onReleaseTabBar.mockImplementation(() => box.blur());
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     const refreshed = catalogMock.onCatalogListRefreshed.mock.calls[0][0] as (key: string) => void;
-    openViews.push(view);
     Focus.setBase(() => view.focusScope);
     await view.open(account, 'alpha');
     await vi.waitFor(() => expect(container.querySelector('.catalog-tile[data-channel-index="0"]')).not.toBeNull());
@@ -2208,7 +2209,7 @@ describe('Search', () => {
     playlistMock.channels = [chan('Alpha')];
     catalogMock.loadAllVodStreams.mockRejectedValue(new Error('offline'));
     catalogMock.loadAllSeries.mockRejectedValue(new Error('offline'));
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(account, 'alpha');
 
     await vi.waitFor(() => expect(container.querySelector('.catalog-tile[data-channel-index="0"]')).not.toBeNull());
@@ -2219,7 +2220,7 @@ describe('Search', () => {
   it('posts a source the worker cannot read in frame-sized chunks', async () => {
     const total = CONFIG.SEARCH.INDEX_CHUNK_SIZE * 2 + 5;
     playlistMock.channels = Array.from({ length: total }, (_, i) => chan(`Channel ${i}`));
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(null);
     await indexReady(view);
 
@@ -2236,7 +2237,7 @@ describe('Search', () => {
   });
 
   it('re-indexes a stale catalog once its background refresh lands', async () => {
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     const refreshed = catalogMock.onCatalogListRefreshed.mock.calls[0][0] as (key: string) => void;
     catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() - 1);
     catalogMock.loadAllVodStreams.mockResolvedValue([vod('10', 'Old Movie')]);
@@ -2253,7 +2254,7 @@ describe('Search', () => {
   });
 
   it('rebuilds the index when a background catalog refresh fails to reach the worker', async () => {
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     const refreshed = catalogMock.onCatalogListRefreshed.mock.calls[0][0] as (key: string) => void;
     catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() - 1);
     catalogMock.loadAllVodStreams.mockResolvedValue([vod('10', 'Old Movie')]);
@@ -2285,7 +2286,7 @@ describe('Search', () => {
 
   it('maps a query answered mid-refresh onto the catalog the worker ranked', async () => {
     const handlers = mkHandlers();
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     const refreshed = catalogMock.onCatalogListRefreshed.mock.calls[0][0] as (key: string) => void;
     catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() - 1);
     catalogMock.loadAllVodStreams.mockResolvedValue([vod('10', 'Alpha Movie')]);
@@ -2331,7 +2332,7 @@ describe('Search', () => {
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const view = new Search(container, mkHandlers());
+      const view = mkSearch(mkHandlers());
       await view.open(null);
       await indexReady(view);
       expect(diagEvents(warn, 'search.index.lost')).toEqual([
@@ -2366,7 +2367,7 @@ describe('Search', () => {
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const view = new Search(container, mkHandlers());
+      const view = mkSearch(mkHandlers());
       await view.open(null, 'report');
       await vi.waitFor(() => expect(held).toHaveLength(1));
       void view.setQuery('evening');
@@ -2420,7 +2421,7 @@ describe('Search', () => {
     const handlers = mkHandlers();
     handlers.onRevealTabBar.mockImplementation(() => box.focus());
     handlers.onReleaseTabBar.mockImplementation(() => box.blur());
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     Focus.setBase(() => view.focusScope);
     const opening = view.open(account);
     view.scheduleQuery('movie');
@@ -2447,7 +2448,7 @@ describe('Search', () => {
     document.body.appendChild(box);
     const handlers = mkHandlers();
     handlers.onRevealTabBar.mockImplementation(() => box.focus());
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     Focus.setBase(() => view.focusScope);
     const opening = view.open(account);
     view.scheduleQuery('movie');
@@ -2693,8 +2694,7 @@ describe('Search', () => {
       catalogMock.loadAllSeries.mockResolvedValue([]);
       const catalog = holdWorkerTask((task, payload) => task === 'search.index'
         && (payload.chunk?.source === 'movies' || !!payload.cachedMovies));
-      const view = new Search(container, mkHandlers());
-      openViews.push(view);
+      const view = mkSearch(mkHandlers());
       await view.open(account);
       await vi.waitFor(() => expect(catalog.held).toBe(true));
       epgMock.published = { ...programmes, Bravo: [prog('Bravo Report', later(2), later(3))] };
@@ -2707,7 +2707,7 @@ describe('Search', () => {
     });
 
     it('waits for the newest session before a shared catalog load lands on the page', async () => {
-      const view = new Search(container, mkHandlers());
+      const view = mkSearch(mkHandlers());
       const internals = view as unknown as { catalogGate: Promise<unknown>; awaitCatalogGate(): Promise<void> };
       let first!: () => void;
       let second!: () => void;
@@ -2785,6 +2785,50 @@ describe('Search', () => {
       await vi.waitFor(() =>
         expect(container.querySelector('.search-program-row')?.textContent).toContain('Bravo Report'));
       workerMock.run.mockImplementation(run);
+    });
+
+    it('settles the programmes when the recovery that superseded the worker match fails', async () => {
+      const { programmes } = guideSetup();
+      matchAll(programmes);
+      const { view } = await openWith();
+      view.deactivate();
+      epgMock.programmes = { ...programmes };
+      const run = workerMock.run.getMockImplementation()!;
+      onTestFinished(() => { workerMock.run.mockImplementation(run); });
+      let release!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      let matching = false;
+      let failed = false;
+      let reset = false;
+      let rejected = false;
+      workerMock.run.mockImplementation(async (task: string, payload: SearchIndexRequest) => {
+        if (task === 'search.query' && !failed) {
+          failed = true;
+          throw new Error('worker query failed');
+        }
+        // The worker restarts mid-rebuild: it refuses the rebuild's channels.
+        if (failed && task === 'search.index' && payload.reset) reset = true;
+        if (reset && !rejected && payload.chunk?.source === 'channels') {
+          rejected = true;
+          return { accepted: false };
+        }
+        const result = await run(task, payload);
+        if (task === 'search.index' && payload.guideProgrammes && !matching) {
+          matching = true;
+          await released;
+        }
+        return result;
+      });
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      // The lost index ranks on the page, which searches the channels itself.
+      Object.assign(playlistMock, { searchLocalRanked: vi.fn(() => ({ items: [] })) });
+      onTestFinished(() => { Reflect.deleteProperty(playlistMock, 'searchLocalRanked'); });
+      void view.open(account, 'bravo report');
+      await vi.waitFor(() => expect(rejected).toBe(true));
+      release();
+      await indexReady(view);
+      await vi.waitFor(() =>
+        expect(container.querySelector('.search-program-row')?.textContent).toContain('Bravo Report'));
     });
 
     it('carries a recovery on when a newer page program build replaces its own', async () => {
@@ -2903,8 +2947,7 @@ describe('Search', () => {
         catalogMock.loadAllVodStreams.mockResolvedValue([vod('10', 'Alpha Movie')]);
         catalogMock.loadAllSeries.mockResolvedValue([]);
         const held = holdWorkerTask((task, payload) => task === 'search.index' && !!payload.guideProgrammes);
-        const view = new Search(container, mkHandlers());
-        openViews.push(view);
+        const view = mkSearch(mkHandlers());
         void view.open(account, 'alpha');
         await vi.waitFor(() => expect(held.held).toBe(true));
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -2984,7 +3027,7 @@ describe('Search', () => {
     epgMock.programmes = {
       Alpha: Array.from({ length: total }, (_, i) => prog(`Show ${i}`, start + i * 60000, start + (i + 1) * 60000)),
     };
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(null);
     await indexReady(view);
     const internals = view as unknown as {
@@ -3016,7 +3059,7 @@ describe('Search', () => {
     try {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-      const view = new Search(container, mkHandlers());
+      const view = mkSearch(mkHandlers());
       await view.open(null, 'report');
       await vi.waitFor(() => expect(container.querySelector('.search-program-row')?.textContent)
         .toContain('Evening Report'));
@@ -3148,6 +3191,195 @@ describe('Search', () => {
     expect(row()?.getAttribute('data-key')).toBe(key);
   });
 
+  it('keeps the focused result while a catalog refresh reruns the query', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const { view } = await openWith({ vod: [vod('10', 'Alpha One')] });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    Focus.setBase(() => view.focusScope);
+    await view.setQuery('alpha');
+    view.focusFirstResult();
+    Focus.flush();
+    const focused = (): Element | null => container.querySelector('.catalog-tile.focused');
+    expect(focused()?.getAttribute('data-key')).toBe('v:10');
+
+    const hold = holdWorkerTask(task => task === 'search.query');
+    try {
+      catalogMock.loadAllVodStreams.mockResolvedValue([vod('10', 'Alpha One'), vod('11', 'Alpha Two')]);
+      refreshed('x1|vod_all');
+      await vi.waitFor(() => expect(hold.held).toBe(true));
+      Focus.flush();
+      expect(view.focusScope.focusKey).toBe('v:10');
+      expect(focused()?.getAttribute('data-key')).toBe('v:10');
+      hold.release();
+      await vi.waitFor(() => expect(container.textContent).toContain('Alpha Two'));
+    } finally {
+      hold.restore();
+    }
+    Focus.flush();
+    expect(view.focusScope.focusKey).toBe('v:10');
+    expect(focused()?.getAttribute('data-key')).toBe('v:10');
+  });
+
+  it('moves focus to the first remaining result when a catalog refresh removes the focused one', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const { view } = await openWith({ vod: [vod('10', 'Alpha One'), vod('11', 'Alpha Two')] });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    Focus.setBase(() => view.focusScope);
+    await view.setQuery('alpha');
+    view.focusFirstResult();
+    Focus.flush();
+    expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:10');
+
+    catalogMock.loadAllVodStreams.mockResolvedValue([vod('11', 'Alpha Two')]);
+    refreshed('x1|vod_all');
+    await vi.waitFor(() => expect(container.querySelector('[data-key="v:10"]')).toBeNull());
+    Focus.flush();
+    expect(view.focusScope.focusKey).toBe('v:11');
+    expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:11');
+  });
+
+  it('does not paint a focus ring when a catalog refresh removes a result while the ring is concealed', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const { view, handlers } = await openWith({ vod: [vod('10', 'Alpha One'), vod('11', 'Alpha Two')] });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    Focus.setBase(() => view.focusScope);
+    await view.setQuery('alpha');
+    view.focusFirstResult();
+    Focus.flush();
+    view.focusScope.conceal();
+    Focus.flush();
+    expect(container.querySelector('.catalog-tile.focused')).toBeNull();
+
+    catalogMock.loadAllVodStreams.mockResolvedValue([vod('11', 'Alpha Two')]);
+    refreshed('x1|vod_all');
+    await vi.waitFor(() => expect(container.querySelector('[data-key="v:10"]')).toBeNull());
+    Focus.flush();
+    expect(view.focusScope.concealed).toBe(true);
+    expect(view.focusScope.focusKey).toBe('v:11');
+    expect(container.querySelector('.catalog-tile.focused')).toBeNull();
+    expect(handlers.onRevealTabBar).not.toHaveBeenCalled();
+  });
+
+  it('keeps focus in the search box when Down is pressed while a query is running', async () => {
+    const box = document.createElement('input');
+    box.className = 'tab-bar-search-input';
+    document.body.appendChild(box);
+    try {
+      const { view, handlers } = await openWith({ vod: [vod('10', 'Alpha One')] });
+      handlers.onRevealTabBar.mockImplementation(() => box.focus());
+      handlers.onReleaseTabBar.mockImplementation(() => box.blur());
+      Focus.setBase(() => view.focusScope);
+
+      const hold = holdWorkerTask(task => task === 'search.query');
+      try {
+        const querying = view.setQuery('alpha');
+        await vi.waitFor(() => expect(hold.held).toBe(true));
+
+        // Down from the search box while results are still loading keeps the ring in the box.
+        box.blur();
+        view.focusFirstResult();
+        expect(handlers.onRevealTabBar).toHaveBeenCalledTimes(1);
+        expect(document.activeElement).toBe(box);
+
+        // A second Down from the box (TabBar blurs the input before handoff) restores box focus too.
+        box.blur();
+        view.focusFirstResult();
+        expect(handlers.onRevealTabBar).toHaveBeenCalledTimes(2);
+        expect(document.activeElement).toBe(box);
+
+        // A Down routed directly to Search while the box is already active does not re-reveal.
+        view.handleAction('down');
+        expect(handlers.onRevealTabBar).toHaveBeenCalledTimes(2);
+        expect(document.activeElement).toBe(box);
+
+        hold.release();
+        await querying;
+      } finally {
+        hold.restore();
+      }
+      Focus.flush();
+      expect(handlers.onReleaseTabBar).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:10');
+    } finally {
+      box.remove();
+    }
+  });
+
+  it('resets virtual rail offsets when a catalog refresh lands before a scheduled query frame runs', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const many = Array.from({ length: 40 }, (_, i) => vod(String(i), `Alpha ${i}`));
+    const { view } = await openWith({ vod: many });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    await view.setQuery('alpha');
+
+    const rail = container.querySelector<HTMLElement>('[data-search-virtual="movies"]')!;
+    rail.scrollLeft = 2400;
+    rail.dispatchEvent(new Event('scroll', { bubbles: true }));
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(rail.scrollLeft).toBe(2400);
+
+    // Type a new query (deferred to rAF) and receive a catalog refresh before that frame fires.
+    view.scheduleQuery('alpha 1');
+    catalogMock.loadAllVodStreams.mockResolvedValue(many.slice(0, 20));
+    refreshed('x1|vod_all');
+    await vi.waitFor(() => {
+      const nextRail = container.querySelector<HTMLElement>('[data-search-virtual="movies"]');
+      expect(nextRail).not.toBeNull();
+      expect(nextRail!.scrollLeft).toBe(0);
+    });
+  });
+
+  it('keeps focus on a movie pushed outside the virtual rail window by prepended refresh results', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const { view } = await openWith({ vod: [vod('target', 'Alpha Target')] });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    Focus.setBase(() => view.focusScope);
+    await view.setQuery('alpha');
+    view.focusFirstResult();
+    Focus.flush();
+    expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:target');
+
+    // Prepend 30 higher-ranked movies so `v:target` moves past the initial virtual window.
+    const prepended = Array.from({ length: 30 }, (_, i) => vod(String(i), `Alpha ${String(i).padStart(2, '0')}`));
+    catalogMock.loadAllVodStreams.mockResolvedValue([...prepended, vod('target', 'Alpha Target')]);
+    refreshed('x1|vod_all');
+    await vi.waitFor(() => expect(container.querySelector('[data-key="v:target"]')?.classList.contains('focused')).toBe(true));
+    Focus.flush();
+    expect(view.focusScope.focusKey).toBe('v:target');
+  });
+
+  it('resets virtual rail offsets when a catalog refresh overtakes a pending query', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    const many = Array.from({ length: 40 }, (_, i) => vod(String(i), `Alpha ${i}`));
+    const { view } = await openWith({ vod: many });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    await view.setQuery('alpha');
+
+    const rail = container.querySelector<HTMLElement>('[data-search-virtual="movies"]')!;
+    rail.scrollLeft = 2400;
+    rail.dispatchEvent(new Event('scroll', { bubbles: true }));
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(rail.scrollLeft).toBe(2400);
+
+    const hold = holdWorkerTask(task => task === 'search.query');
+    try {
+      const querying = view.setQuery('alpha 1');
+      await vi.waitFor(() => expect(hold.held).toBe(true));
+
+      catalogMock.loadAllVodStreams.mockResolvedValue(many.slice(0, 20));
+      refreshed('x1|vod_all');
+      hold.release();
+      await querying;
+      await vi.waitFor(() => {
+        const nextRail = container.querySelector<HTMLElement>('[data-search-virtual="movies"]');
+        expect(nextRail).not.toBeNull();
+        expect(nextRail!.scrollLeft).toBe(0);
+      });
+    } finally {
+      hold.restore();
+    }
+  });
+
   it('lets go of a guide replaced while Search is closed, then finds the new one', async () => {
     playlistMock.channels = [chan('Alpha')];
     const replaced = prog('Old Report', Date.now() + 3600000, Date.now() + 7200000);
@@ -3222,7 +3454,7 @@ describe('Search', () => {
     };
     catalogMock.loadAllVodStreams.mockResolvedValue([]);
     catalogMock.loadAllSeries.mockResolvedValue([]);
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
 
     const opening = view.open(account);
     await view.setQuery('report');
@@ -3238,7 +3470,7 @@ describe('Search', () => {
     epgMock.programmes = {
       Alpha: [prog('Late Report', Date.now() + 3600000, Date.now() + 7200000)],
     };
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
 
     await view.refreshPrograms();
     expect(epgMock.findChannelId).not.toHaveBeenCalled();
@@ -3437,7 +3669,7 @@ describe('Search', () => {
     let finish!: (items: unknown[]) => void;
     catalogMock.loadAllVodStreams.mockReturnValue(new Promise(resolve => { finish = resolve; }));
     catalogMock.loadAllSeries.mockResolvedValue([]);
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(account);
     await vi.waitFor(() => expect(catalogMock.loadAllVodStreams).toHaveBeenCalled());
     const signal = catalogMock.loadAllVodStreams.mock.calls[0][1] as AbortSignal;
@@ -3454,7 +3686,7 @@ describe('Search', () => {
   it('aborts a catalog load when Search reopens for another account', async () => {
     catalogMock.loadAllVodStreams.mockReturnValue(new Promise(() => undefined));
     catalogMock.loadAllSeries.mockReturnValue(new Promise(() => undefined));
-    const view = new Search(container, mkHandlers());
+    const view = mkSearch(mkHandlers());
     await view.open(account);
     await vi.waitFor(() => expect(catalogMock.loadAllVodStreams).toHaveBeenCalled());
     const signal = catalogMock.loadAllVodStreams.mock.calls[0][1] as AbortSignal;
@@ -3481,8 +3713,7 @@ describe('Search', () => {
       .mockReturnValueOnce(new Promise((r) => { resolveA1Series = r; }))
       .mockReturnValueOnce(new Promise((r) => { resolveA2Series = r; }));
 
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
 
     // The catalog starts after channels and programs; neither load has resolved yet.
     await view.open(a1);
@@ -3530,8 +3761,7 @@ describe('Search', () => {
   it('keeps movie search available when the series catalog fails', async () => {
     catalogMock.loadAllVodStreams.mockResolvedValue([vod('v1', 'Alpha Movie')]);
     catalogMock.loadAllSeries.mockRejectedValue(new Error('failed'));
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
 
     await view.open(account);
     await indexReady(view);
@@ -3544,7 +3774,7 @@ describe('Search', () => {
 describe('Search (M3U-only, no account)', () => {
   async function openM3U() {
     const handlers = mkHandlers();
-    const view = new Search(container, handlers);
+    const view = mkSearch(handlers);
     await view.open(null);
     return { view, handlers };
   }
@@ -3770,8 +4000,7 @@ describe('Search with worker-held catalog records', () => {
       return new Promise(() => undefined);
     });
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const view = new Search(container, mkHandlers());
-    openViews.push(view);
+    const view = mkSearch(mkHandlers());
     await view.open(account);
     await vi.waitFor(() => expect(signal).toBeDefined());
     view.deactivate();
@@ -3983,8 +4212,7 @@ describe('Search AI search', () => {
   async function openReady(withAccount = false) {
     llmMock.isReady.mockImplementation((feature?: string) => feature === 'search-ask');
     const handlers = mkHandlers();
-    const view = new Search(container, handlers);
-    openViews.push(view);
+    const view = mkSearch(handlers);
     if (withAccount) {
       catalogMock.loadAllVodStreams.mockResolvedValue([]);
       catalogMock.loadAllSeries.mockResolvedValue([]);
@@ -4635,5 +4863,27 @@ describe('Search AI search', () => {
     await vi.waitFor(() => expect(diagEvents(info, 'search.ask.outcome')).toHaveLength(2));
     expect(diagEvents(info, 'search.ask.outcome')[1]).toContain('outcome=cancelled');
     info.mockRestore();
+  });
+
+  it('recovers focus when a catalog refresh removes the focused AI result', async () => {
+    catalogMock.getSearchCatalogExpiresAt.mockResolvedValue(Date.now() + 60000);
+    llmMock.isReady.mockImplementation((feature?: string) => feature === 'search-ask');
+    askMock.mockResolvedValue(reply({ types: ['movie'], keywords: ['alpha'] }));
+    const { view } = await openWith({ vod: [vod('10', 'Alpha One'), vod('11', 'Alpha Two')] });
+    const refreshed = catalogMock.onCatalogListRefreshed.mock.calls.at(-1)![0] as (key: string) => void;
+    Focus.setBase(() => view.focusScope);
+    await view.setQuery('alpha movies');
+    pressAsk(view);
+    await asked(view, 'shown');
+    view.focusFirstResult();
+    Focus.flush();
+    expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:10');
+
+    catalogMock.loadAllVodStreams.mockResolvedValue([vod('11', 'Alpha Two')]);
+    refreshed('x1|vod_all');
+    await vi.waitFor(() => expect(container.querySelector('[data-key="v:10"]')).toBeNull());
+    Focus.flush();
+    expect(view.focusScope.focusKey).toBe('v:11');
+    expect(container.querySelector('.catalog-tile.focused')?.getAttribute('data-key')).toBe('v:11');
   });
 });

@@ -53,7 +53,10 @@ Procedural workflows live in `.agents/skills/` (open Agent Skills format;
   every key, pointer move, push/pop, and `morph()`, so a re-render or a
   virtualized list never loses it. A new modal or overlay registers a
   scope at the right `Tier`, which both routes keys and picks the ring: a
-  prompt pushes itself while shown (as `ConfirmationPrompt` does). A
+  prompt pushes itself while shown (as `ConfirmationPrompt` does). Its id,
+  and the modes of a scope that shows different surfaces by turns, go in
+  `src/navigation/scope-ids.ts`; the `ui-design` skill covers the sweep
+  and fuzz coverage each then needs. A
   pushed modal keeps the pointer's hover outside it from the surfaces below.
   A `SpatialNav` only picks and hands its pick to its scope; it never
   paints. ESLint keeps the class behind
@@ -105,9 +108,9 @@ and `tsc` strictness are real gates.
 
 `.github/workflows/build.yml` runs a `check` job (`typecheck:all` —
 app, `tests`, `service`, **and** `benchmarks`; `npm run lint` and the
-compat gate; `vitest run`) in parallel with Playwright E2E split across
-five `e2e` jobs, three shards plus two for the slow `@sweep` navigation
-sweeps; once both pass, `package` runs the esbuild bundle,
+compat gate; `vitest run`) in parallel with sharded Playwright `e2e`
+jobs (main shards plus separate shards for the slow `@sweep` navigation
+sweeps); once both pass, `package` runs the esbuild bundle,
 `service:smoke:matrix`, and packages the IPK. Pushes/PRs to `main`
 build; tagged `v*` pushes publish a GitHub release with the `.ipk`.
 
@@ -177,11 +180,19 @@ build constant; `scripts/sync-version.mjs` runs on `npm version`.
 - **Config** (`src/config.ts`) — `CONFIG` holds key codes, refresh
   intervals, and player/EPG/storage constants. Prefer it over magic numbers.
 - **Bundled service** (`bundled-service/`) — Node.js 0.12.2 CommonJS service
-  `com.lennylxx.iptv.service` for LAN setup/uploads, dev-mode reminder
+  `com.lennylxx.iptv.service` for LAN setup/uploads, the phone remote
+  relay (`src/services/companion/` in the app), dev-mode reminder
   alerts, the Luna path's header-carrying manifest fetch, the Local
   proxy that plays header channels over loopback, and the TV's per-app
   aspect ratio, which settingsservice denies the app itself. See
   `bundled-service/AGENTS.md` and `docs/http-header-playback.md`.
+- **Shared** (`shared/`) — the contracts and helpers that at least two of
+  the app, the bundled service, and the phone page use: routes, setup,
+  upload, reminder, aspect ratio, phone remote, and volume messages, plus
+  the locale table and AI server URLs. A file there imports only its
+  siblings and stays ES5; the service compiles it through the
+  `bundled-service/src/shared` symlink. Import from it rather than
+  redeclaring a wire type, route, or method name.
 
 ## Conventions
 

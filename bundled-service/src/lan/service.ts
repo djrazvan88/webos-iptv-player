@@ -9,7 +9,9 @@
 import * as http from 'http';
 import { SetupActionStore } from '../setup/actions';
 import { SetupStateStore } from '../setup/state';
-import { startServer, type ServiceChangeEvent } from './server';
+import { CompanionBridge } from '../companion/bridge';
+import { createVolumeControl, type VolumeControl } from '../companion/audio';
+import { newSetupCredentials, startServer, type ServiceChangeEvent } from './server';
 import { createKeepAlive, type ActivityManagerLike } from '../keep-alive';
 import { createLogger } from '../logger';
 
@@ -39,24 +41,29 @@ export function startLanStandalone(dataDir: string): void {
 }
 
 // Wire the shared LAN feature onto the Luna service.
-export function registerLanService(service: LunaService, dataDir: string): void {
+export function registerLanService(
+  service: LunaService,
+  dataDir: string,
+  volume: VolumeControl = createVolumeControl(null),
+): void {
   let server: http.Server | null = null;
   let actualPort: number | null = null;
-  // Buffer for `start` messages that arrive before the HTTP server has finished
-  // binding. We respond synchronously once the bind resolves to avoid using
-  // `await` inside the Luna handler — async handlers break the message/activity
-  // scoping in webos-service and cause the service process to exit after the
-  // first respond().
+  // `start` messages that arrive while the HTTP server is binding; each is
+  // answered once the bind settles.
   const pendingStarts: Array<{ respond: (r: unknown) => void }> = [];
   // Subscribers to the `serviceEvents` push channel. Each entry is a Luna msg
   // retained from a subscribe request; the service calls msg.respond() to push.
   const subscribers: LunaMsg[] = [];
   const setupActions = new SetupActionStore();
   const setupState = new SetupStateStore();
-  // The HTTP server is bound eagerly at wire-up AND lazily on `start` after a
-  // `stop`, since the service process stays alive across the cycle (webos-service
-  // holds the Luna bus connection, keeping Node's event loop running even after
-  // we close the HTTP server and complete the keepAlive activity).
+  const companion = new CompanionBridge();
+  // Kept across stop and start, with the last port, so a phone page open on
+  // the setup URL reconnects when the app returns to the foreground.
+  const credentials = newSetupCredentials();
+  let lastPort = 0;
+  // The HTTP server binds only on `start`, never at wire-up: other methods
+  // (e.g. a dev-mode reminder at air time) spawn this process with the app
+  // closed, and must not open a LAN port.
   const keepAlive = createKeepAlive(() => service.activityManager, 'keepAlive', log);
   let bindInProgress = false;
 
@@ -79,10 +86,17 @@ export function registerLanService(service: LunaService, dataDir: string): void 
     if (server || bindInProgress) return;
     bindInProgress = true;
     log.info('(re)binding HTTP server');
-    startServer(0, dataDir, broadcastChange, setupActions, setupState).then((r) => {
+    const bind = (port: number): Promise<{ server: http.Server; port: number }> =>
+      startServer(port, dataDir, broadcastChange, setupActions, setupState, companion, volume, credentials);
+    bind(lastPort).catch((err: NodeJS.ErrnoException) => {
+      if (!lastPort || err.code !== 'EADDRINUSE') throw err;
+      log.info('previous port ' + lastPort + ' is taken; binding a new one');
+      return bind(0);
+    }).then((r) => {
       bindInProgress = false;
       server = r.server;
       actualPort = r.port;
+      lastPort = r.port;
       log.info('HTTP server ready on port ' + actualPort);
       keepAlive.hold();
       // Drain any `start` calls that arrived before this bind finished.
@@ -96,10 +110,6 @@ export function registerLanService(service: LunaService, dataDir: string): void 
       pendingStarts.length = 0;
     });
   }
-
-  // Eager bind at wire-up — keeps cold-start latency low for the first
-  // `start` call (most common case).
-  ensureServer();
 
   service.register('start', (msg) => {
     log.info('start method invoked');
@@ -130,6 +140,8 @@ export function registerLanService(service: LunaService, dataDir: string): void 
     const droppedSubs = subscribers.length;
     subscribers.length = 0;
     keepAlive.release();
+    // Held phone requests would keep the closing server's sockets open.
+    companion.reset();
     const wasRunning = !!server;
     if (server) {
       const s = server;

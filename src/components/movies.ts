@@ -19,7 +19,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
   protected get kicker(): string { return t('common.movies'); }
   protected readonly resumeKind: ResumeKind = 'vod';
   protected readonly parentalKind = 'vod' as const;
-  protected scopeName(): string { return 'movies'; }
+  protected scopeName(): 'movies' { return 'movies'; }
   protected get emptyMessage(): string { return t('catalog.noMovies'); }
   protected get gridEmptyMessage(): string { return t('catalog.noMoviesCategory'); }
   protected itemCount(count: number): string { return tp('catalog.movieCount', count); }
@@ -208,6 +208,22 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     if (this.mode === 'detail' && this.currentVod === vod) this.renderDetail();
   }
 
+  // The phone remote's "play on TV": the detail, as Search opens it, then
+  // playback from where it was left, once the detail's info has loaded.
+  // `stillOpen` says whether the TV still shows Movies: any way it moved on
+  // while the detail loaded, or a play already started, cancels this play.
+  async openAndPlay(
+    account: PlaylistEntry,
+    vod: VodItem,
+    onDetailBack: () => void,
+    stillOpen: () => boolean = () => true,
+  ): Promise<void> {
+    await this.openItem(account, vod, onDetailBack);
+    // Leaving Movies while the detail loaded drops its request: nothing to play.
+    const current = !!this.detailController && !this.detailController.signal.aborted && stillOpen();
+    if (current && this.mode === 'detail' && this.currentVod === vod && this.account?.id === account.id) this.play(true);
+  }
+
   private play(resume: boolean): void {
     const vod = this.currentVod;
     const a = this.account;
@@ -278,6 +294,8 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     return source && text ? { source, text } : null;
   }
 
+  protected trailerId(): string { return this.currentInfo?.trailer ?? ''; }
+
   protected renderDetail(): void {
     const vod = this.currentVod;
     const a = this.account;
@@ -319,6 +337,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
               <span class="detail-btn-icon">${raw(PLAY_ICON)}</span><span>${t(saved ? 'catalog.playFromStart' : 'catalog.play')}</span>
             </button>
             ${this.detailIconRow('actions', [
+              this.trailerButton(),
               this.detailIconButton('watchlist', watchlistIcon(watchlisted),
                 t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist'), watchlisted ? 'on' : ''),
               this.detailIconButton('watched', CHECK_ICON,

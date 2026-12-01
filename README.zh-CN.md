@@ -28,15 +28,15 @@
 
 | 播放浮层 | 字幕 |
 | --- | --- |
-| ![播放浮层](https://github.com/user-attachments/assets/212bb843-fe74-4cd3-be2a-c91d797bd170) | ![字幕](https://github.com/user-attachments/assets/5d1fab57-1087-414b-9a20-f900589eac4a) |
+| ![播放浮层](https://github.com/user-attachments/assets/212bb843-fe74-4cd3-be2a-c91d797bd170) | ![字幕](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
 
 | 字幕搜索 | 电影 |
 | --- | --- |
-| ![字幕搜索](https://github.com/user-attachments/assets/4ef9c97e-131b-4e4f-bf9a-c753d66f2956) | ![电影](https://github.com/user-attachments/assets/58292e7a-7c64-4eaa-bbb0-0ac4e0bb6486) |
+| ![字幕搜索](https://github.com/user-attachments/assets/4ef9c97e-131b-4e4f-bf9a-c753d66f2956) | ![电影](https://github.com/user-attachments/assets/d7f96e75-6e9c-433e-8281-77932ebddb66) |
 
 | 电影详情 | 剧集详情 |
 | --- | --- |
-| ![电影详情](https://github.com/user-attachments/assets/51231a97-9fc2-4f17-9512-7f4d1cdc0731) | ![剧集详情](https://github.com/user-attachments/assets/d773b92d-26c0-4b37-893e-95810a146ea6) |
+| ![电影详情](https://github.com/user-attachments/assets/5ca33557-a326-4bf8-ad44-7d722546bd4c) | ![剧集详情](https://github.com/user-attachments/assets/46d324de-0671-42cf-809b-8e238d693a32) |
 
 | 搜索 | 设置 |
 | --- | --- |
@@ -46,9 +46,9 @@
 | --- | --- |
 | ![主题选择器](https://github.com/user-attachments/assets/80b0daa3-cdef-4335-bdcc-8689386b76fd) | ![节目提醒](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
 
-| 家长控制 | 局域网设置 |
+| 家长控制 | 手机遥控器 |
 | --- | --- |
-| ![家长控制](https://github.com/user-attachments/assets/4ad9c1fe-df4c-4820-b180-903b0c44f612) | ![局域网设置](https://github.com/user-attachments/assets/23f59103-d638-483e-a2c1-cc181f6118b9) |
+| ![家长控制](https://github.com/user-attachments/assets/4ad9c1fe-df4c-4820-b180-903b0c44f612) | ![手机遥控器](https://github.com/user-attachments/assets/11c38098-d1b9-468f-999f-87463c3727f3) |
 
 ## 功能
 
@@ -56,7 +56,8 @@
 
 - **M3U 播放列表** — 支持加载多个 M3U/M3U8 播放列表并自动去重；播放源可临时停用，无需删除原有配置
 - **Xtream Codes 账号** — 支持添加、临时停用账号，并可通过顶部栏头像快速切换；播放列表和 EPG 数据将根据账号凭据自动获取
-- **局域网设置** — 扫描二维码后，即可通过同一局域网内的手机配置播放源和在线字幕，或上传 `.m3u` 文件（[局域网服务](docs/lan-service.md)）
+- **局域网设置** — 扫描二维码后，即可通过同一局域网内的手机或电脑配置播放列表、Xtream 账号、XMLTV 节目单、在线字幕和 AI 服务器，或上传 `.m3u` 文件（[局域网服务](docs/lan-service.md)）
+- **手机遥控器** — 扫描同一个二维码，即可把手机当作遥控器：方向键、分区直达键、音量和静音、换台、切换音轨和字幕、最近观看和收藏的频道；搜索结果可直接在电视上播放、回看或设置提醒（[手机遥控器](docs/lan-service.md#phone-remote)）
 - **定时刷新** — 频道列表、节目指南和 Xtream 电影/剧集目录可分别设置刷新周期，频道列表和节目指南也可关闭自动刷新；还可通过“刷新所有数据”随时手动重新加载
 
 **直播与视频点播**
@@ -70,6 +71,7 @@
 - **电影和剧集** — 浏览 Xtream 账号提供的视频点播（VOD）内容，并按账号分别维护“继续观看”和“稍后观看”列表
 - **片库排序** — 电影和剧集可按名称、加入日期、评分或年份升序或降序排列，两个分区分别记住各自的排序方式
 - **分类筛选、已看和隐藏** — 可按类型筛选分类，或在分类中搜索；电影或分集播放到结尾后自动标记为已观看，也可以手动标记电影、整部剧、整季或单集（绿色键）；电影和剧集可从浏览中隐藏，在“显示：已隐藏”中找回
+- **预告片** — Xtream 服务商提供 YouTube 预告片时，可在电影或剧集详情页用电视上的 YouTube 应用观看
 - **管理“继续观看”和“稍后观看”** — 可逐个移除影片、清空整个列表，或在电影详情页清除观看进度
 - **视频点播自动连播队列** — 自动接续播放后续剧集或“稍后观看”中的电影，并在播放完成后将其移出列表；“即将播放”卡片会倒计时进入下一部，播放器菜单还可直接切换到上一集或下一集
 - **回看与直播时移** — 播放已播出的节目；观看直播时可暂停、回退或一键返回直播点；M3U 回看支持 `default`、`append`、`shift`、`archive`、`timeshift`、`vod`（XMLTV `catchup-id`）、Flussonic 及 Xtream（`xc`）格式（[详情](docs/catchup-formats.md)）
@@ -81,14 +83,14 @@
 - **原生 HDR 与 Dolby 直通** — 视频流直接交由电视的原生解码器处理，完整保留 HDR10、HLG、Dolby Vision® 和 Dolby Atmos® — **[为何选择原生播放而非 hls.js？查看真机对比](docs/native-vs-hls.js.md)**
 - **MPEG-DASH 播放** — 明文和 PlayReady `.mpd` 频道使用 webOS 原生媒体管线，Widevine/ClearKey 频道按需启用 Shaka MSE/EME；支持 MPD 轨道元数据、直播时移和字幕（[详情](docs/mpeg-dash.md)）
 - **原生 PlayReady DRM** — 在兼容的 webOS 电视上，通过 LG DRM 服务和原生硬件媒体管线播放受保护的 MPEG-DASH 频道，并从 Kodi 风格的 M3U 属性读取授权设置（[详情](docs/mpeg-dash.md)）
-- **Widevine / ClearKey DRM** — 按需加载 Shaka DASH-only 引擎，支持 Kodi 风格的授权地址、请求头和经过校验的 ClearKey 内联密钥（[详情](docs/mpeg-dash.md)）
-- **频道 HTTP 请求头** — M3U 中设置了 Referer、User-Agent、Cookie 或 Authorization 的频道，会携带这些请求头通过电视的媒体服务播放，也可选择通过本地代理播放（[详情](docs/http-header-playback.md)）
+- **Widevine / ClearKey DRM** — 按需加载 Shaka DASH-only 引擎，支持 Kodi 风格的授权地址、请求头和经过校验的 ClearKey 内联密钥；Shaka 会在 MPD 及其分片请求中携带频道的自定义请求头（如令牌）（[详情](docs/mpeg-dash.md#channel-http-headers-on-shaka)）
+- **频道 HTTP 请求头** — M3U 中设置了 Referer、User-Agent、Cookie、Authorization 或自定义请求头（`#EXTVLCOPT`、`#KODIPROP` 的 `stream_headers`/`manifest_headers`、`#EXTHTTP`，或 Kodi 风格的 `URL|Name=value&Name2=value2` 后缀）的频道，会携带这些请求头通过电视的媒体服务播放，也可选择通过本地代理播放（[详情](docs/http-header-playback.md)）
 - **音轨与字幕轨道** — 可从播放器菜单中选择，并按频道或点播项目分别记忆。直播字幕支持 HLS 清单内的 WebVTT 和 CEA-608/708；点播字幕支持内封字幕及外挂 SRT、WebVTT、ASS。还可通过 SubDL、OpenSubtitles 和 Assrt 在线搜索，或手动输入片名；即使媒体自带字幕，在线搜索仍然可用，并支持播放期间实时调整字幕同步
 - **播放速度** — 电影和剧集可选择 0.5×–2×，适用于 MP4、MKV 等文件格式；直播、回看及 HLS/DASH 流始终以正常速度播放，因为 webOS 原生播放管线会忽略这些内容的变速请求
 - **画面比例** — 可在播放器菜单中选择自动、16:9、4:3 或缩放，并按频道、电影或剧集分别记忆；在电视上会直接设置电视为本应用保存的画面比例，更细致的调整仍可在电视自带的画面比例菜单中完成
 - **画质** — 可在设置中选择默认画质（自动、最高画质、最高 4K、最高 1080p、最高 720p 或最低画质），也可在播放器菜单中为频道、电影或剧集单独指定一档；适用于所有播放路径下的 HLS 和 DASH，包括需要 HTTP 请求头的频道和 DRM 加密流
 - **OSD（屏幕显示）** — 显示节目名称、播放进度及码流信息，包括分辨率、HDR、帧率、编解码器和音频声道；控制栏自动隐藏时间和频道号码输入超时均可调整
-- **自动播放故障恢复** — 检测无法开始播放或播放卡住的流，自动重新加载临时故障；达到可设置的重连次数后，自动切换至下一个直播频道
+- **自动播放故障恢复** — 检测无法开始播放或播放卡住的流，按带上限的递增间隔自动重新加载临时故障；可设为“无限制”持续重试，或达到设定的重连次数后停在当前频道并显示错误，按 OK 键重试
 - **音视频重新同步**（🔄）— 长时间播放回看或点播内容后若出现音画不同步，可通过播放控制栏一键重新同步
 
 **导航**
@@ -113,6 +115,7 @@
 - **翻译** — 字幕（SRT、WebVTT 和 ASS，保留原有样式）、节目指南/直播/搜索/播放器中的节目信息，以及电影和剧集简介
 - **AI 搜索** — 用“今晚的足球”这类描述查找频道、节目、电影和剧集，并支持 AI 增强多语言搜索和 AI 节目类型
 - **AI 推荐** — 用于 EPG 映射和家长控制，以及为在线字幕搜索提取更准确的片名
+- **手机遥控器 AI 指令** — 用自己的话查找并播放内容、设置提醒、回看已播出的节目、快进快退或从头播放、切换剧集，或加入收藏和稍后观看；大部分操作都可以撤销（[手机遥控器](docs/lan-service.md#phone-remote)）
 - **隐私** — 每项功能只发送所需的文本，不会发送观看记录、登录信息、播放网址，以及已隐藏或已锁定的内容；每日上限可控制用量
 
 **开发**
@@ -275,11 +278,11 @@ mpegts.js 和 Shaka 播放相应格式的视频。
 各项功能如下：
 
 - **语言** — 默认跟随电视的系统语言，也可手动指定界面语言。
-- **使用手机或电脑设置** — 扫描二维码后通过手机配置应用，或在电脑上打开页面并输入配对码。
+- **用手机或电脑遥控和设置** — 扫描二维码后，即可把手机当作遥控器或设置播放源；也可在电脑上打开页面并输入配对码。
 - **家长控制** — 设置 PIN；锁定直播分组、电影和剧集分类或单个节目；锁定的内容可带锁显示或隐藏，并可设置何时再次要求输入 PIN。
 - **Xtream 账号** — 添加、编辑、删除或临时停用账号；检查登录信息、连接占用和到期时间；为直播流选择 TS、HLS 或自动格式；还可在**直播分类**中只加载选中的分类，并可选择自动显示新分类。保存后，应用会根据账号信息自动获取播放列表和 EPG。
 - **播放列表** — 添加、编辑、删除或临时停用 M3U 播放列表地址；更改将在保存后生效。
-- **上传播放列表** — 显示通过“使用手机或电脑设置”上传的播放列表，并可临时停用或删除。新的上传会通过 Luna 消息自动同步到列表中。
+- **上传播放列表** — 显示通过“用手机或电脑遥控和设置”上传的播放列表，并可临时停用或删除。新的上传会通过 Luna 消息自动同步到列表中。
 - **频道** — 检查直播流健康状态；调整频道顺序，隐藏、重命名或重新分组频道；手动匹配 XMLTV 频道（搜索不到时列出相似名称，开启 AI 功能后 AI 推荐排在最前），或校正单个频道的 EPG 时间；还可显示隐藏频道或重置所有自定义设置。
 - **手动 XMLTV 源** — 可添加多个节目指南地址，按从上到下的顺序确定优先级，并为每个源选择适用于所有播放列表或指定播放列表。应用也会自动读取 M3U 播放列表中的 `url-tvg`、`x-tvg-url` 或 `tvg-url`。
 - **节目指南布局** — **频道节目单**显示一个频道全天的节目；**时间轴**同时显示多个频道在同一时段的节目。

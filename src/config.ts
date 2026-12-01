@@ -122,14 +122,15 @@ export const CONFIG = {
     SEEK_PREVIEW_DEBOUNCE: 150, // ms between preview image requests while the target moves
     SEEK_PREVIEW_FETCH_TIMEOUT: 8000, // ms for a thumbnail manifest or sidecar
     SUBTITLE_FETCH_TIMEOUT: 10000, // ms for one self-rendered subtitle playlist or segment
-    HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before giving up → next channel
+    HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before the stream fails
     STALL_POLL_MS: 2000,        // native stall watchdog: currentTime poll interval
     STALL_FREEZE_TICKS: 5,      // ~10s frozen before the first in-place reload
-    DEFAULT_LIVE_RECONNECT_ATTEMPTS: 3, // reconnect attempts before switching channels
-    VOD_RECONNECT_ATTEMPTS: 3, // reopen a VOD file at the reached position before giving up
-    VOD_RECONNECT_DELAY_MS: 1500,
-    VOD_RECONNECT_RESET_SECS: 60, // played this far past the last retry -> retry budget restored
-    VOD_RECONNECT_REWIND_SECS: 2,
+    DEFAULT_LIVE_RECONNECT_ATTEMPTS: 3, // reconnect attempts before stopping on the channel
+    LIVE_RECONNECT_UNLIMITED: -1, // sentinel persisted in storage for continuous live reconnect
+    LIVE_RECONNECT_BASE_DELAY_MS: 2000, // initial delay before a live error reconnect
+    LIVE_RECONNECT_MAX_DELAY_MS: 15000, // backoff cap for repeated live error reconnects
+    LIVE_RECONNECT_STABLE_MS: 10000, // sustained forward playback before resetting the reconnect budget
+    VOD_RECONNECT_WINDOW_MS: 300000, // how long a movie or episode that played keeps reconnecting after an error
     STARTUP_POLL_MS: 500,       // startup watchdog: readyState/networkState poll interval
     STARTUP_TIMEOUT: 15000,     // ms a stream may load without a frame before it counts as failed
     DVR_MIN_WINDOW: 10,         // live DVR: a seekable window must exceed this (s) to offer timeshift
@@ -178,6 +179,11 @@ export const CONFIG = {
     // Retention ceiling for one XMLTV parse. A five-figure channel count
     // otherwise retains hundreds of MB, which a 1 GB TV cannot survive.
     MAX_RETAINED_PROGRAMMES: 120_000,
+    // Past the ceiling the guide keeps the programmes nearest now. An ended
+    // one counts twice as far as an upcoming one, so a full guide keeps about
+    // twice as many hours ahead, for browsing and reminders, as behind, for
+    // replay, which is mostly of the last hours.
+    RETAINED_PAST_WEIGHT: 2,
     // Visibility and mapping edits arrive one per keypress; coalesce them.
     CHANNEL_CHANGE_RELOAD_DELAY: 2000,
     // AI program genres stopped by a channel or lock edit start over once edits pause this long.
@@ -188,10 +194,20 @@ export const CONFIG = {
     // unless forced: a feed that always ends early would otherwise reload on
     // every Guide visit.
     INCOMPLETE_RETRY_MS: 30 * 60 * 1000,
+    // A guide trimmed to the ceiling covers only the hours around its fetch;
+    // it is fetched again this long before the last of them, so the next
+    // program is still there when the refresh lands.
+    TRUNCATED_REFRESH_LEAD_MS: 60 * 60 * 1000,
+    // ...but never sooner than this after its fetch: a feed of 20,000+
+    // channels keeps only an hour or two, and fetching, parsing, and
+    // re-indexing it that often would stall playback and hold two guides at
+    // once. Its now and next may go blank for a while before the refetch.
+    TRUNCATED_REFRESH_MIN_MS: 2 * 60 * 60 * 1000,
   },
 
   // Xtream Movies/Series catalog + resume tuning.
   XTREAM: {
+    YOUTUBE_CHECK_TIMEOUT_MS: 3000,      // an unanswered YouTube app check then shows the trailer anyway
     DEFAULT_CATALOG_REFRESH_INTERVAL_MS: 6 * 60 * 60 * 1000,
     CATALOG_RETRY_DELAY_MS: 60 * 1000,
     CATALOG_LOAD_BUDGET_MS: 60 * 1000,

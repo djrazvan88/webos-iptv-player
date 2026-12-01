@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vite
 import { AccountSwitcher } from './account-switcher';
 import { Focus } from '../navigation/focus-scope';
 import type { PlaylistEntry } from '../types';
+import { scopeId } from '../test/scope-id';
 
 type OnSelect = ConstructorParameters<typeof AccountSwitcher>[1]['onSelect'];
 
@@ -53,16 +54,19 @@ describe('AccountSwitcher', () => {
     expect(slot.querySelector('.account-menu-item.current .account-menu-name')?.textContent).toBe('Bravo');
   });
 
-  it('down/up move the highlighted row; select fires onSelect and closes', () => {
+  it('down/up move the highlighted row, stopping at the ends; select fires onSelect and closes', () => {
+    const focused = () => slot.querySelector('.account-menu-item.focused .account-menu-name')?.textContent;
     sw.setAccounts(A, 'a1'); // highlight starts on the current row (index 0)
     sw.openMenu();
-    sw.handleAction('down'); // -> a2
-    expect(slot.querySelector('.account-menu-item.focused .account-menu-name')?.textContent).toBe('Bravo');
-    // Test up wrap-around: from index 0 (a1) to last row (a3/Charlie)
-    sw.setAccounts(A, 'a1');
-    sw.openMenu();
-    sw.handleAction('up'); // wraps from index 0 to index 2
-    expect(slot.querySelector('.account-menu-item.focused .account-menu-name')?.textContent).toBe('Charlie');
+    sw.handleAction('down');
+    expect(focused()).toBe('Bravo');
+    sw.handleAction('up');
+    sw.handleAction('up');
+    expect(focused()).toBe('Alpha');
+    sw.handleAction('down');
+    sw.handleAction('down');
+    sw.handleAction('down');
+    expect(focused()).toBe('Charlie');
     // Test select fires onSelect and closes
     sw.handleAction('select');
     expect(onSelect).toHaveBeenCalledWith('a3');
@@ -141,9 +145,9 @@ describe('AccountSwitcher with a focus scope', () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="below"><div data-key="b1">b1</div></div><div id="slot2"></div>';
     slot = document.getElementById('slot2')!;
-    below = Focus.register({ id: 'test.below', root: document.getElementById('below')!, defaultKey: () => 'b1' });
+    below = Focus.register({ id: scopeId('test.below'), root: document.getElementById('below')!, defaultKey: () => 'b1' });
     Focus.setBase(() => below);
-    scoped = new AccountSwitcher(slot, { onSelect }, 'test.accounts');
+    scoped = new AccountSwitcher(slot, { onSelect }, scopeId('test.accounts'));
     scoped.init();
     scoped.setAccounts(A, 'a2');
   });

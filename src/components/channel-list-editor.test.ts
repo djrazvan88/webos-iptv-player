@@ -131,6 +131,7 @@ import { channelKey } from '../utils/channel';
 import { ChannelCustomizationService, groupKeyOf } from '../services/channel-customization';
 import { Focus } from '../navigation/focus-scope';
 import { CONFIG } from '../config';
+import { scopeId } from '../test/scope-id';
 
 playlistMock.indexOfKey = (key: string): number => data.channels
   .findIndex(ch => channelKey(ch) === key);
@@ -788,6 +789,7 @@ describe('ChannelList edit mode', () => {
     list.handleAction('select');
 
     expect(container.querySelector('.epg-offset-current')?.textContent).toBe('+1 h');
+    expect(list.focusScope.surface).toBe('live.channels:guide-offset');
     expect(container.querySelector('.channel-edit-overlay-back')?.textContent)
       .toContain('Back');
     expect(container.querySelector('[data-epg-offset-reset]')?.textContent)
@@ -831,6 +833,7 @@ describe('ChannelList edit mode', () => {
     }));
     document.elementFromPoint = originalElementFromPoint;
     expect(container.querySelector('.edit-text-input')).not.toBeNull();
+    expect(list.focusScope.surface).toBe('live.channels:rename');
   });
 
   it('maps a selected channel to a searched XMLTV candidate and can restore automatic matching',
@@ -889,6 +892,75 @@ describe('ChannelList edit mode', () => {
 
     await waitForEpgSearch();
     expect(input.dataset.searchQuery).toBe('Guide B');
+  });
+
+  // Regression: a hover on a footer hint behind the open guide picker lit
+  // it beside the picker's search box, which kept the caret.
+  it('keeps a hover behind the open guide picker from lighting the list', async () => {
+    enterEdit();
+    hover(channelItems()[1]);
+    list.handleAction('select');
+    hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+    list.handleAction('select');
+    await waitForEpgSearch();
+    expect(list.focusScope.surface).toBe('live.channels:guide-picker');
+    const focusedBefore = container.querySelector('.focused');
+
+    const hint = container.querySelector<HTMLElement>('.edit-hints [data-focusable]')!;
+    expect(hint.closest('.epg-mapping-picker')).toBeNull();
+    hover(hint);
+    Focus.flush();
+
+    expect(hint.classList.contains('focused')).toBe(false);
+    expect(container.querySelector('.focused')).toBe(focusedBefore);
+    expect(list.focusScope.surface).toBe('live.channels:guide-picker');
+  });
+
+  it('blurs the search input when hovering an EPG option so only one focus indicator shows', async () => {
+    enterEdit();
+    hover(channelItems()[1]);
+    list.handleAction('select');
+    hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+    list.handleAction('select');
+    await waitForEpgSearch();
+    const input = container.querySelector<HTMLInputElement>('.epg-mapping-search')!;
+    input.focus();
+    const option = container.querySelector<HTMLElement>('.epg-mapping-option')!;
+    hover(option);
+    Focus.flush();
+    expect(document.activeElement).not.toBe(input);
+    expect(option.classList.contains('focused')).toBe(true);
+  });
+
+  it('scrolls a grabbed channel back into view when Back closes the group picker', () => {
+    const savedRaw = data.raw;
+    try {
+      // Long enough list that scrollOffset 500 stays scrolled without refocus.
+      data.raw = Array.from({ length: 30 }, (_, i) => ({
+        id: `c${String(i)}`, name: `Ch ${String(i)}`, url: `http://host/${String(i)}`, group: 'News',
+        logo: '', tvgId: '', tvgName: '', index: i, extras: null, playlistIds: ['p1'],
+        catchup: '', catchupSource: '', catchupDays: 0,
+      }));
+      playlistMock.applyCustomization();
+      enterEdit();
+      hover(channelItems()[0]);
+      list.handleAction('select');
+      list.handleAction('red');
+      expect(container.querySelector('.group-picker')).not.toBeNull();
+      const main = container.querySelector<HTMLElement>('.channel-main')!;
+      Object.defineProperty(main, 'clientHeight', { configurable: true, value: 400 });
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number; setScrollOffset(n: number): void } })
+        .channelVirtualizer;
+      virtualizer.setScrollOffset(500);
+      main.scrollTop = 500;
+      expect(list.handleBack()).toBe(true);
+      Focus.flush();
+      expect(virtualizer.scrollOffset).toBe(0);
+      expect(channelItems()[0].classList.contains('focused')).toBe(true);
+    } finally {
+      data.raw = savedRaw;
+      playlistMock.applyCustomization();
+    }
   });
 
   it('logs the fallback for a failing worker once, not again while the retry is pending', async () => {
@@ -1527,7 +1599,7 @@ describe('ChannelList edit mode', () => {
       promptRoot = document.createElement('div');
       promptRoot.innerHTML = '<button data-key="ok" data-focusable>OK</button>';
       document.body.appendChild(promptRoot);
-      prompt = Focus.register({ id: 'test.prompt', root: promptRoot, restrict: 'self-only' });
+      prompt = Focus.register({ id: scopeId('test.prompt'), root: promptRoot, restrict: 'self-only' });
     });
 
     afterEach(() => {
@@ -1653,15 +1725,110 @@ describe('ChannelList edit mode', () => {
     expect(container.querySelector('.group-picker')).toBeNull();
   });
 
+  it('rings only the new-group field while it is open', () => {
+    enterEdit();
+    hover(channelItems()[0]);
+    list.handleAction('select');
+    list.handleAction('red');
+    hover(Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'))
+      .find(el => el.dataset.groupChoice === 'new')!);
+    list.handleAction('select');
+    Focus.flush();
+    const input = container.querySelector('.edit-text-input');
+    expect(Array.from(container.querySelectorAll('.focused'))).toEqual([input]);
+  });
+
+  describe('D-pad lines', () => {
+    const place = (el: Element, left: number, top: number, width: number, height: number): void => {
+      (el as HTMLElement).getBoundingClientRect = () => ({
+        x: left, y: top, left, top, right: left + width, bottom: top + height, width, height,
+        toJSON: () => ({}),
+      });
+    };
+    const focusedKey = (): string | undefined => {
+      Focus.flush();
+      return container.querySelector<HTMLElement>('.focused')?.dataset.key;
+    };
+    // jsdom has no layout: rows fill the list, and the footer covers its
+    // bottom from y 200, over the third row.
+    const layout = (): void => {
+      const main = container.querySelector<HTMLElement>('.channel-main')!;
+      place(main, 380, 0, 1400, 300);
+      Object.defineProperty(main, 'clientHeight', { configurable: true, value: 300 });
+      channelItems().forEach((item, i) => place(item, 400, i * 88, 1360, 84));
+      place(container.querySelector('.edit-hints')!, 380, 200, 1400, 100);
+      Array.from(container.querySelectorAll('.edit-hints [data-focusable]'))
+        .forEach((el, i) => place(el, 400 + i * 150, 230, 120, 40));
+    };
+
+    it('keeps Right on a channel row instead of jumping to the footer', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[1]);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('ch:1');
+    });
+
+    it('keeps Right on Done instead of jumping up to a row', () => {
+      data.favorites = data.channels.map(channelKey);
+      list.render();
+      hover(container.querySelector<HTMLElement>('[data-group="builtin:favorites"]')!);
+      list.handleAction('select');
+      hover(container.querySelector<HTMLElement>('[data-favorite-manage]')!);
+      list.handleAction('select');
+      layout();
+      hover(container.querySelector<HTMLElement>('[data-favorite-action="yellow"]')!);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('favorite:yellow');
+    });
+
+    it('scrolls a row the footer covers into view', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[1]);
+      list.handleAction('down');
+      expect(focusedKey()).toBe('ch:2');
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+
+    it('scrolls a remembered row the footer covers when Right enters from a group', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[2]);
+      const group = container.querySelector<HTMLElement>('.group-item[data-group="builtin:all"]')!;
+      place(group, 0, 0, 300, 60);
+      hover(group);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('ch:2');
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+
+    it('accounts for the footer when render ensures a focused row is visible', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[2]);
+      list.render(true);
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+  });
+
   it('keeps new-group input open when its name already exists', () => {
     enterEdit();
     hover(channelItems()[0]);
     list.handleAction('select');
     list.handleAction('red');
+    expect(list.focusScope.surface).toBe('live.channels:group-picker');
     const newOption = Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'))
       .find(el => el.dataset.groupChoice === 'new');
     hover(newOption!);
     list.handleAction('select');
+    expect(list.focusScope.surface).toBe('live.channels:new-group');
     container.querySelector<HTMLInputElement>('.edit-text-input')!.value = 'sports';
 
     list.handleAction('select');

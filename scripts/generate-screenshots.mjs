@@ -16,7 +16,8 @@
 //   reminder-manager.png  date-grouped upcoming reminders with removal controls
 //   parental-controls.png  lock manager — Live groups on Xtream accounts, Suggested
 //                      adult groups, and a locked group with one channel set separately
-//   setup-page.png     authorized LAN setup page for a phone or laptop
+//   phone-remote.png   the phone page: remote, an AI conversation in Search,
+//                      and the Setup tab
 //   player.png         playback overlays: channel switcher + action menu
 //   channel-info.png   channel info bar (the OSD) — live DVR (timeshift) view,
 //                      scrubbing back with a seek-bar preview frame
@@ -43,14 +44,12 @@ import { execSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { join, extname } from 'node:path';
+import { buildPhonePage } from './build-phone-page.mjs';
 
 const ROOT = process.cwd();
 const SHOTS = join(ROOT, 'screenshots');
 const SCALE = 1; // device pixel ratio — 1 = native 1920x1080 (no upsampling)
-const SETUP_PAGE_HTML = await readFile(
-  join(ROOT, 'bundled-service/src/setup/setup-page.html'),
-  'utf8',
-);
+const SETUP_PAGE_HTML = buildPhonePage();
 
 // Radial "video frame" backdrop for the player shots (the fake stream can't decode
 // headless). One color pair, used as both a CSS gradient and a canvas gradient.
@@ -334,6 +333,8 @@ const SERIESES = [];
   SERIESES.push({ series_id: String(id), name: catTitle(id + 3), category_id: cat, hue: hueFor(id + 11) }); }
 
 const CAST = 'Ava Sterling, Marcus Vale, Lena Hoffmann, Diego Cruz';
+// Any well-formed video ID shows Watch trailer; off webOS no YouTube check runs.
+const TRAILER_ID = 'abcDEF12_-z';
 const DIRECTORS = ['R. Callahan', 'T. Okafor', 'M. Lindqvist', 'S. Nakamura'];
 const PLOTS = [
   'A reluctant courier is pulled into a citywide conspiracy after a routine drop goes wrong.',
@@ -362,7 +363,7 @@ function playerApiJson(url) {
         plot: PLOTS[n % PLOTS.length], cast: CAST, director: DIRECTORS[n % DIRECTORS.length],
         genre: catName(VOD_CATS, m.category_id), releasedate: `${2014 + (n % 11)}-06-12`,
         duration_secs: 5400 + (n % 4) * 900, movie_image: poster(m.hue), cover_big: poster(m.hue),
-        backdrop_path: [backdrop(MOVIE_BACKDROP)],
+        backdrop_path: [backdrop(MOVIE_BACKDROP)], youtube_trailer: TRAILER_ID,
       } };
     }
     case 'get_series_categories':
@@ -392,6 +393,7 @@ function playerApiJson(url) {
           cover: poster(s.hue),
           backdrop_path: [backdrop(s.hue)],
           rating: `${7 + (n % 3)}.0`,
+          youtube_trailer: TRAILER_ID,
         },
         episodes: { 1: mkEps(1, 8), 2: mkEps(2, 6) },
       };
@@ -552,7 +554,7 @@ const UPLOADS = [
 const SERVICE_INFO = {
   ip: '192.168.1.42',
   port: UPLOAD_PORT,
-  setupUrl: `http://192.168.1.42:${UPLOAD_PORT}/setup?token=0123456789ab`,
+  setupUrl: `http://192.168.1.42:${UPLOAD_PORT}/?token=0123456789ab`,
   manualUrl: `http://192.168.1.42:${UPLOAD_PORT}`,
   pairingCode: '6993',
 };
@@ -1248,90 +1250,120 @@ try {
     await context.close();
   }
 
-  // 3d) LAN setup page — two views of the real authorized phone/laptop UI.
-  // Side-by-side 480x540 CSS panels at 2x DPR produce one 1920x1080 image.
+  // 3d) Phone page — three phones of the real paired UI: the remote, an AI
+  // conversation in Search, and the Setup tab. Each panel is its own host, so
+  // each keeps its own saved tab, at the page's widest (480 CSS px), tall
+  // enough for the whole remote. 1536x864 CSS at 1.25x DPR gives one
+  // 1920x1080 image.
   {
     const context = await browser.newContext({
-      viewport: { width: 960, height: 540 },
-      deviceScaleFactor: 2,
+      viewport: { width: 1536, height: 864 },
+      deviceScaleFactor: 1.25,
+      timezoneId: TZ,
     });
+    await context.clock.setFixedTime(NOW);
+    const panels = [
+      ['remote', 'remote'],
+      ['search', 'search'],
+      ['setup', 'setup'],
+    ];
+    await context.addCookies(panels.map(([host, tab]) => ({
+      name: 'iptv_setup_tab', value: tab, domain: `${host}.demo.local`, path: '/', sameSite: 'Lax',
+    })));
+    const hour = 60 * 60_000;
+    const tonight = (h, m = 0) => new Date(new Date(NOW).setHours(h, m, 0, 0)).getTime();
+    const tomorrow = (h) => tonight(h) + 24 * hour;
+    const row = (key, name, detail) => ({ key, name, detail });
+    const program = (key, channel, title, start) => ({
+      key, channel, title, start, stop: start + 2 * hour, live: start <= NOW, reminder: false,
+    });
+    const PHONE_STATE = {
+      section: 'live',
+      playing: { kind: 'live', title: 'Apex Sports 1', detail: 'Weekend Matchday', paused: false },
+      audio: [
+        { index: 0, label: 'English', active: true, available: true },
+        { index: 1, label: 'Spanish', active: false, available: true },
+      ],
+      subtitles: [{ index: 0, label: 'English', active: false, available: true }],
+      recent: [row('ch24', 'Apex Sports 1', 'Weekend Matchday'), row('ch0', 'Metro One', 'The Late Edition')],
+      favorites: [row('ch1', 'Metro Two', 'The Night Desk')],
+      catalog: true,
+      ai: true,
+    };
+    const ASKS = {
+      'Switch to channel 12': { ok: true, done: { kind: 'tune', title: 'Apex Sports 1', detail: 'Weekend Matchday' } },
+      'Remind me about the next match': {
+        ok: true,
+        done: {
+          kind: 'reminder', title: 'Harbor City vs Northgate', detail: 'Stadium TV', start: tomorrow(17),
+          undo: { type: 'unremind', key: 'ch27', start: tomorrow(17) },
+        },
+        results: {
+          channels: [],
+          programs: [
+            program('ch25', 'Apex Sports 2', 'Riverside vs Eastport', tomorrow(19) + 30 * 60_000),
+            program('ch30', 'Pitchside', 'Lakeshore vs Westfield', tomorrow(19) + 24 * hour),
+          ],
+          titles: [],
+        },
+      },
+    };
     const page = await context.newPage();
-    await page.route('http://setup.demo.local/**', (route) => {
+    await page.route(/^http:\/\/\w+\.demo\.local\//, (route) => {
       const url = new URL(route.request().url());
-      if (url.pathname === '/collage') {
+      if (url.hostname === 'collage.demo.local') {
+        const frames = panels.map(([host]) => `<iframe src="http://${host}.demo.local/?token=0123456789ab" title="${host}"></iframe>`).join('');
         return route.fulfill({
           status: 200,
           contentType: 'text/html',
-          body: `<!DOCTYPE html>
-            <html>
-              <head>
-                <style>
-                  * { box-sizing: border-box; }
-                  html, body { width: 100%; height: 100%; margin: 0; }
-                  body {
-                    display: grid;
-                    grid-template-columns: 1fr 1fr;
-                    gap: 12px;
-                    padding: 12px;
-                    background: linear-gradient(180deg, #f6f7fb 0%, #eef0f7 100%);
-                  }
-                  iframe {
-                    width: 100%;
-                    height: 100%;
-                    background: transparent;
-                    border: 0;
-                  }
-                </style>
-              </head>
-              <body>
-                <iframe src="/setup?token=0123456789ab&amp;panel=sources"
-                        title="Source setup"></iframe>
-                <iframe src="/setup?token=0123456789ab&amp;panel=uploads"
-                        title="Playlist upload"></iframe>
-              </body>
-            </html>`,
+          body: `<!DOCTYPE html><html><head><style>
+            * { box-sizing: border-box; }
+            html, body { width: 100%; height: 100%; margin: 0; }
+            body {
+              display: grid;
+              grid-template-columns: repeat(3, 480px);
+              column-gap: 24px;
+              justify-content: center;
+              background: linear-gradient(180deg, #f6f7fb 0%, #eef0f7 100%);
+            }
+            iframe { width: 100%; height: 100%; background: transparent; border: 0; }
+          </style></head><body>${frames}</body></html>`,
         });
       }
-      if (url.pathname === '/setup') {
-        return route.fulfill({
-          status: 200,
-          contentType: 'text/html',
-          body: SETUP_PAGE_HTML,
-        });
+      const json = body => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+      if (url.pathname === '/') return route.fulfill({ status: 200, contentType: 'text/html', body: SETUP_PAGE_HTML });
+      if (url.pathname === '/setup-state') return json(SETUP_PAGE_STATE);
+      if (url.pathname === '/uploads') return json(UPLOADS);
+      if (url.pathname === '/companion/state') {
+        // The first read answers; the long-poll after it stays open.
+        if (url.searchParams.has('since')) return;
+        return json({ version: 1, state: PHONE_STATE });
       }
-      if (url.pathname === '/setup-state') {
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(SETUP_PAGE_STATE),
-        });
-      }
-      if (url.pathname === '/uploads') {
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(UPLOADS),
-        });
+      if (url.pathname === '/companion/command') {
+        const command = route.request().postDataJSON();
+        if (command.type === 'volume') return json({ ok: true, volume: { available: true, volume: 18, muted: false } });
+        if (command.type === 'ask') return json(ASKS[command.text] || { ok: true, results: { channels: [], programs: [], titles: [] } });
+        return json({ ok: true });
       }
       return route.fulfill({ status: 404, body: '' });
     });
-    await page.goto('http://setup.demo.local/collage');
-    const sources = page.frameLocator('iframe[title="Source setup"]');
-    const uploads = page.frameLocator('iframe[title="Playlist upload"]');
-    await sources.locator('.configured-item').nth(1).waitFor({ state: 'visible' });
-    await sources.locator('.epg-source-row').first().waitFor({ state: 'attached' });
-    await uploads.locator('.item').nth(1).waitFor({ state: 'visible' });
-    await Promise.all([
-      sources.locator('body').evaluate(element => { element.style.background = 'transparent'; }),
-      uploads.locator('body').evaluate(element => { element.style.background = 'transparent'; }),
-    ]);
-    await uploads.locator('.upload-heading').evaluate((element) => {
-      element.scrollIntoView({ block: 'start' });
-      element.ownerDocument.defaultView?.scrollBy(0, -32);
-    });
-    await page.waitForTimeout(300);
-    await shoot(page, 'setup-page.png');
-    console.log('  setup-page.png');
+    await page.goto('http://collage.demo.local/');
+    const frame = host => page.frameLocator(`iframe[title="${host}"]`);
+    await frame('remote').locator('#now-card').getByText('Weekend Matchday').waitFor({ state: 'visible' });
+    const search = frame('search');
+    await search.locator('.ask-example').first().waitFor({ state: 'visible' });
+    for (const text of Object.keys(ASKS)) {
+      await search.locator('#search-input').fill(text);
+      await search.locator('#search-input').press('Enter');
+      await search.locator('.ai-turn').last().locator('.ai-reply, .result-section').first().waitFor({ state: 'visible' });
+    }
+    await search.locator('#search-input').evaluate(element => element.blur());
+    await frame('setup').locator('.configured-item').nth(1).waitFor({ state: 'visible' });
+    await Promise.all(panels.map(([host]) => frame(host).locator('body')
+      .evaluate((element) => { element.style.background = 'transparent'; })));
+    await page.waitForTimeout(400);
+    await shoot(page, 'phone-remote.png');
+    console.log('  phone-remote.png');
     await context.close();
   }
 
@@ -1608,8 +1640,8 @@ try {
     await page.keyboard.press('Enter'); // open the focused movie's detail
     await page.locator('#view-movies .movies-detail .detail-plot').waitFor({ state: 'visible', timeout: 15_000 });
     await page.keyboard.press('ArrowRight'); // Play from start
-    await page.keyboard.press('ArrowRight'); // Add to Watchlist
-    for (let n = 0; n < 3; n++) await page.keyboard.press('ArrowRight'); // Watched, Hide, Translate
+    await page.keyboard.press('ArrowRight'); // Watch trailer
+    for (let n = 0; n < 4; n++) await page.keyboard.press('ArrowRight'); // Add to Watchlist, Watched, Hide, Translate
     await page.locator('#view-movies .detail-icon-btn[data-key="translate"].focused').waitFor({ state: 'visible' });
     await page.keyboard.press('Enter'); // translate the plot
     // The label reads "Translating…" until the reply lands.
@@ -1628,7 +1660,7 @@ try {
   // 10) Series detail — the season selector over the episode list, opened from the
   //     first series poster.
   {
-    const { context, page } = await newPage({ xtream: true });
+    const { context, page } = await newPage({ xtream: true, ai: true });
     await gotoChannels(page, base);
     await enterTab(page, 'series');
     // The first focusable is a Continue-Watching tile (resumes an episode directly),
@@ -1639,6 +1671,8 @@ try {
     await seriesTile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
     await page.keyboard.press('Enter'); // open the focused series' detail
     await page.locator('#view-series .series-detail .episode-row').first().waitFor({ state: 'visible', timeout: 15_000 });
+    await page.keyboard.press('ArrowRight'); // Watch trailer, its name slid out
+    await page.locator('#view-series .detail-icon-btn[data-key="trailer"].focused').waitFor({ state: 'visible' });
     await page.waitForTimeout(600);
     await clearToasts(page);
     await shoot(page, 'series-detail.png');
