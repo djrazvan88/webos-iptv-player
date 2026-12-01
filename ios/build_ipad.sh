@@ -32,7 +32,10 @@ export TEAM_ID APP_VERSION APP_BUILD
 echo "== IPTV iPad $APP_VERSION ($APP_BUILD), team $TEAM_ID"
 
 (cd "$FORK" && [ -d node_modules ] || npm ci --no-audit --no-fund --loglevel=error)
-(cd "$FORK" && node esbuild.config.mjs)
+# --preview: aggiunge js/preview-libs.js (hls.js + mpegts.js). Senza, fuori da webOS live HLS e .ts
+# finiscono in riproduzione diretta e falliscono; la Fire non ne ha bisogno (ExoPlayer nativo).
+(cd "$FORK" && node esbuild.config.mjs --preview)
+[ -f "$FORK/dist/js/preview-libs.js" ] || { echo "Manca dist/js/preview-libs.js"; exit 1; }
 rm -rf www && cp -R "$FORK/dist" www
 cp web/ipad-shim.js www/js/
 HB="${HA_BACKUP:-}"; [ $IPA = 1 ] && HB=/nessuno; [ -n "$HB" ] || { [ -f "$FORK/ha-backup.json" ] && HB="$FORK/ha-backup.json" || HB="$FORK/../ha-backup.json"; }
