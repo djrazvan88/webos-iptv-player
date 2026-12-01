@@ -10,6 +10,12 @@ set -e
 cd "$(dirname "$0")"
 FORK=..
 command -v xcodegen >/dev/null || { echo "Manca XcodeGen: brew install xcodegen"; exit 1; }
+if ! xcodebuild -version >/dev/null 2>&1; then
+  X=$(ls -d /Applications/Xcode*.app 2>/dev/null | head -1)
+  if [ -n "$X" ]; then echo "Xcode c'e' ma non e' attivo: sudo xcode-select -s \"$X/Contents/Developer\" && sudo xcodebuild -license accept"
+  else echo "Manca Xcode: installalo dall'App Store, aprilo una volta, poi rilancia"; fi
+  exit 1
+fi
 xcodebuild -version | head -1
 
 TEAM_ID="${TEAM_ID:-$(security find-certificate -c "Apple Development" -p 2>/dev/null \
