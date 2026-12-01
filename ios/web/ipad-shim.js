@@ -2,8 +2,8 @@
  * 1) scala l'interfaccia 1920×1080 sulla larghezza dell'iPad
  * 2) fetch/XHR verso altri host passano dal proxy dell'app (/__p/...): niente CORS né blocchi HTTP
  * 3) SHA-256 per il PIN se crypto.subtle manca
- * 4) fascia comandi in basso (sotto l'interfaccia 16:9): frecce, OK, Indietro, tasti colore,
- *    con ripetizione tenendo premuto, come il telecomando
+ * 4) interfaccia centrata in verticale; telecomando a schermo (frecce, OK, Indietro, CH, tasti colore,
+ *    ripetizione tenendo premuto) nascosto: compare toccando lo schermo, sparisce dopo 4 s; stile Liquid Glass
  * 5) barra di avanzamento: si trascina col dito e al rilascio salta al punto
  */
 (function () {
@@ -160,28 +160,50 @@
   ];
 
   function buildBar() {
-    var band = Math.round(H / SCALE - 1080);   // px CSS liberi sotto l'interfaccia
-    var bar = document.createElement('div');
-    bar.id = 'ipad-remote';
-    var height = Math.max(96, Math.min(band - 16, 150));
+    var band = Math.round(H / SCALE - 1080);   // px CSS liberi sotto l'interfaccia 16:9
+    var offset = Math.max(0, Math.floor(band / 2));
+    var height = 104;
     var css = document.createElement('style');
     css.textContent =
-      'html,body{background:#000;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none}' +
+      'html{background:#000}body{background:#000;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none}' +
+      // interfaccia centrata in verticale: la trasformazione sposta anche gli elementi fixed dell'app
+      'body{transform:translateY(' + offset + 'px)}' +
       'body *:not(input):not(textarea){-webkit-user-select:none;user-select:none}' +
-      '#ipad-remote{position:fixed;left:0;right:0;top:' + (1080 + Math.max(0, (band - height) / 2)) + 'px;height:' + height + 'px;' +
-      'display:flex;align-items:center;justify-content:center;gap:18px;z-index:2147483646;' +
-      'font:600 34px/1 -apple-system,system-ui,sans-serif;touch-action:none}' +
-      '#ipad-remote button{height:' + height + 'px;min-width:' + height + 'px;padding:0 28px;border:0;border-radius:24px;' +
-      'background:rgba(255,255,255,.12);color:#eee;font:inherit}' +
-      '#ipad-remote button.pressed{background:rgba(255,255,255,.35)}' +
-      '#ipad-remote button.wide{min-width:260px}' +
-      '#ipad-remote button.ok{background:rgba(255,255,255,.22)}' +
-      '#ipad-remote button.dot{min-width:0;width:' + Math.round(height * 0.62) + 'px;height:' + Math.round(height * 0.62) + 'px;padding:0;border-radius:50%}' +
-      '#ipad-remote .red{background:#c62828}#ipad-remote .green{background:#2e7d32}' +
-      '#ipad-remote .yellow{background:#f9a825}#ipad-remote .blue{background:#1565c0}' +
-      '#ipad-remote .gap{width:40px}';
+      '#ipad-remote{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom));height:' + height + 'px;' +
+      'display:flex;align-items:center;justify-content:center;gap:16px;z-index:2147483646;' +
+      'font:600 34px/1 -apple-system,system-ui,sans-serif;touch-action:none;' +
+      'opacity:0;transform:translateY(24px);pointer-events:none;transition:opacity .25s ease,transform .25s ease}' +
+      '#ipad-remote.show{opacity:1;transform:none;pointer-events:auto}' +
+      // Liquid Glass: niente fondo pieno, vetro sfocato con bordo luminoso; solo simboli e scritte bianchi
+      '#ipad-remote button{height:' + height + 'px;min-width:' + height + 'px;padding:0 30px;border-radius:' + (height / 2) + 'px;' +
+      'color:#fff;font:inherit;text-shadow:0 1px 3px rgba(0,0,0,.55);' +
+      'background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.04));' +
+      '-webkit-backdrop-filter:blur(22px) saturate(180%);backdrop-filter:blur(22px) saturate(180%);' +
+      'border:1px solid rgba(255,255,255,.28);' +
+      'box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 -1px 0 rgba(255,255,255,.08),0 8px 24px rgba(0,0,0,.25);' +
+      'transition:transform .12s ease,background .12s ease}' +
+      '#ipad-remote button.pressed{transform:scale(.94);background:linear-gradient(180deg,rgba(255,255,255,.30),rgba(255,255,255,.12))}' +
+      '#ipad-remote button.wide{min-width:250px}' +
+      '#ipad-remote button.dot{min-width:0;width:' + Math.round(height * 0.6) + 'px;height:' + Math.round(height * 0.6) + 'px;padding:0}' +
+      '#ipad-remote button.dot::after{content:"";display:block;width:34%;height:34%;margin:auto;border-radius:50%;box-shadow:0 0 10px currentColor}' +
+      '#ipad-remote .red{color:#ff5a5a}#ipad-remote .red::after{background:#ff5a5a}' +
+      '#ipad-remote .green{color:#4cd97b}#ipad-remote .green::after{background:#4cd97b}' +
+      '#ipad-remote .yellow{color:#ffd54a}#ipad-remote .yellow::after{background:#ffd54a}' +
+      '#ipad-remote .blue{color:#5aa9ff}#ipad-remote .blue::after{background:#5aa9ff}' +
+      '#ipad-remote .gap{width:34px}';
     document.head.appendChild(css);
-    if (band < 60) return;   // niente spazio sotto (schermo 16:9): niente fascia
+
+    var bar = document.createElement('div');
+    bar.id = 'ipad-remote';
+    var hideTimer = null;
+    function show() {
+      bar.classList.add('show');
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(function () { bar.classList.remove('show'); }, 4000);
+    }
+    // qualsiasi tocco sullo schermo la fa comparire (e il tocco arriva comunque all'app)
+    document.addEventListener('touchstart', show, { passive: true, capture: true });
+
     KEYS.forEach(function (k) {
       if (k.gap) { var g = document.createElement('div'); g.className = 'gap'; bar.appendChild(g); return; }
       var b = document.createElement('button');
@@ -195,11 +217,13 @@
       };
       b.addEventListener('touchstart', function (e) {
         e.preventDefault();   // niente click/mouse simulati: per l'app è un tasto, non il puntatore
+        if (!bar.classList.contains('show')) return;
+        show();
         b.classList.add('pressed');
         key(k.code, k.name);
         if (k.repeat) {
           timer = setTimeout(function () {
-            timer = setInterval(function () { key(k.code, k.name); }, 110);
+            timer = setInterval(function () { key(k.code, k.name); show(); }, 110);
           }, 420);
         }
       }, { passive: false });
@@ -207,7 +231,8 @@
       b.addEventListener('touchcancel', stop);
       bar.appendChild(b);
     });
-    document.body.appendChild(bar);
+    // fuori dal <body>: non segue la traslazione dell'interfaccia
+    document.documentElement.appendChild(bar);
   }
 
   // --- trascinamento sulla barra di avanzamento ----------------------------------
