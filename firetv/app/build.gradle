@@ -6,8 +6,8 @@ android {
     applicationId 'org.frengineering.iptvtest'
     minSdk 22
     targetSdk 30
-    versionCode 16
-    versionName '1.21.0-fire'
+    versionCode 17
+    versionName '1.21.1-fire'
   }
   signingConfigs {
     test { storeFile rootProject.file('test.keystore'); storePassword 'frtest'; keyAlias 'fr'; keyPassword 'frtest' }
