@@ -198,14 +198,22 @@ final class LocalServer: NSObject, URLSessionDataDelegate {
         let task = session.dataTask(with: upstream)
         let id = newId()
         let exchange = ProxyExchange(client: client, task: task, target: url, head: request.method == "HEAD",
-                                     id: id, server: self)
+                                     id: id, server: self, request: upstream, range: request.headers["range"])
         exchanges[task.taskIdentifier] = exchange
         log("#\(id) \(request.method) \(Self.label(url))\(request.headers["range"].map { " range " + $0 } ?? "") (attivi \(exchanges.count))")
-        client.onClose = { [weak task, weak exchange] in
+        client.onClose = { [weak exchange] in
             exchange?.clientClosed()
-            task?.cancel()
+            exchange?.task?.cancel()
         }
         client.onDrain = { [weak exchange] in exchange?.drained() }
+        task.resume()
+    }
+
+    /// Riapre una richiesta interrotta dal provider (vedi ProxyExchange.completed).
+    func reopen(_ exchange: ProxyExchange, with request: URLRequest) {
+        let task = session.dataTask(with: request)
+        exchange.task = task
+        exchanges[task.taskIdentifier] = exchange
         task.resume()
     }
 
@@ -480,6 +488,12 @@ final class ProxyExchange {
     let id: Int
     unowned let server: LocalServer
     private let t0 = Date()
+    private let request: URLRequest
+    private let rangeStart: Int64
+    private let rangeEnd: Int64?
+    private var finite = false        // file con lunghezza nota: si può riprendere da dove si è interrotto
+    private var retries = 0
+    private var resuming = false
     private var bytes = 0
     private var status = 0
     private var byClient = false
@@ -489,13 +503,27 @@ final class ProxyExchange {
     private var body = Data()
     private var suspended = false
 
-    init(client: Client, task: URLSessionDataTask, target: URL, head: Bool, id: Int, server: LocalServer) {
+    init(client: Client, task: URLSessionDataTask, target: URL, head: Bool, id: Int, server: LocalServer,
+         request: URLRequest, range: String?) {
         self.client = client
         self.task = task
         self.target = target
         self.head = head
         self.id = id
         self.server = server
+        self.request = request
+        // "bytes=a-b" o "bytes=a-": da dove riprendere se il provider chiude a metà
+        var start: Int64 = 0
+        var end: Int64? = nil
+        if let range = range, range.hasPrefix("bytes="), !range.contains(",") {
+            let parts = range.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2, let a = Int64(parts[0]) {
+                start = a
+                end = Int64(parts[1])
+            }
+        }
+        rangeStart = start
+        rangeEnd = end
     }
 
     func clientClosed() {
@@ -503,9 +531,18 @@ final class ProxyExchange {
     }
 
     func received(_ response: HTTPURLResponse?) {
-        self.response = response
         guard let r = response else { return }
+        if resuming {
+            // ripresa dopo un'interruzione: le intestazioni la WebView le ha già avute
+            resuming = false
+            server.log("#\(id) ripresa \(retries): http \(r.statusCode)")
+            if r.statusCode != 206 { task?.cancel() }
+            return
+        }
+        self.response = response
         status = r.statusCode
+        finite = (r.statusCode == 200 || r.statusCode == 206)
+            && (r.value(forHTTPHeaderField: "Content-Range") != nil || r.expectedContentLength > 0)
         let moved = r.url.map { $0.host != target.host ? " → " + LocalServer.label($0) : "" } ?? ""
         server.log("#\(id) \(r.statusCode) \(r.mimeType ?? "-") len \(r.value(forHTTPHeaderField: "Content-Length") ?? "-")\(moved)")
         let finalURL = r.url ?? target
@@ -556,6 +593,24 @@ final class ProxyExchange {
     }
 
     func completed(_ error: Error?) {
+        // Il server video del provider a volte chiude a metà ("La connessione è stata persa"): il player
+        // di iOS non la regge, quindi riapro dallo stesso byte, fino a 5 volte, senza che la WebView se ne accorga.
+        if let error = error, !byClient, headSent, !rewrite, !head, finite, retries < 5,
+           (error as NSError).code != NSURLErrorCancelled {
+            let next = rangeStart + Int64(bytes)
+            if rangeEnd == nil || next <= rangeEnd! {
+                retries += 1
+                resuming = true
+                var again = request
+                again.setValue("bytes=\(next)-\(rangeEnd.map { String($0) } ?? "")", forHTTPHeaderField: "Range")
+                server.log(String(format: "#%ld interrotta (%@) a %ld KB: riprendo da %lld", id,
+                                  error.localizedDescription, bytes / 1024, next))
+                server.queue.asyncAfter(deadline: .now() + 0.3) { [self] in
+                    if !byClient { server.reopen(self, with: again) }
+                }
+                return
+            }
+        }
         let why = byClient ? "chiusa dalla WebView" : (error.map { "errore: " + $0.localizedDescription } ?? "fine")
         server.log(String(format: "#%ld %@ dopo %.1f s, %ld KB, http %ld", id, why, Date().timeIntervalSince(t0), bytes / 1024, status))
         if rewrite, let r = response {
