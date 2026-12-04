@@ -82,6 +82,11 @@ public class NativePlayer implements Player.Listener {
       .setAudioAttributes(new AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
       .build();
+    // Audio: italiano prima della traccia marcata "default" dal provider (spesso inglese);
+    // se manca, ExoPlayer ripiega sulla scelta normale. La scelta salvata per canale (JS) vince comunque.
+    player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+      .setPreferredAudioLanguages("it")
+      .build());
     player.setVideoSurfaceView(surface);
     player.addListener(this);
     main.post(tick);
@@ -97,6 +102,9 @@ public class NativePlayer implements Player.Listener {
       session++;
       firstFrame = false;
       lastState = -1;
+      // una scelta manuale del video precedente non deve bloccare la lingua preferita del nuovo
+      p.setTrackSelectionParameters(p.getTrackSelectionParameters().buildUpon()
+        .clearOverridesOfType(C.TRACK_TYPE_AUDIO).build());
       MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url));
       String m = mapMime(mime, url);
       if (m != null) b.setMimeType(m);
@@ -138,6 +146,9 @@ public class NativePlayer implements Player.Listener {
         if (g.getType() != C.TRACK_TYPE_AUDIO) continue;
         for (int i = 0; i < g.length; i++) {
           if (n == index) {
+            Format f = g.getMediaTrackGroup().getFormat(i);
+            Log.i(TAG, "{\"ev\":\"native.audio\",\"detail\":\"select " + index + " lang=" + f.language
+              + " codec=" + f.sampleMimeType + " ok=" + g.isTrackSupported(i) + "\"}");
             player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
               .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), i)).build());
             return;
