@@ -144,9 +144,32 @@
     var s = S(this); s.rate = Number(v) || 1; N.setRate(s.rate); fire(this, 'ratechange');
   });
   prop('audioTracks', function () { var s = S(this); if (!s.audio) s.audio = new TrackList(this); return s.audio; });
-  prop('src', function () { return this.getAttribute('src') || ''; }, function (v) {
-    this.setAttribute('src', v); this.load();
+  // L'URL non deve mai arrivare all'attributo src vero (né del <video> né dei <source>): Chromium avvierebbe
+  // la sua selezione risorsa e, con autoplay, riprodurrebbe il file da solo in parallelo ad ExoPlayer.
+  // Con gli MKV ITA AC3 + ENG AAC suonava la traccia inglese (unica che sa decodificare) — 1.21.3.
+  var FSRC = 'data-fire-src';
+  prop('src', function () { return this.getAttribute(FSRC) || ''; }, function (v) {
+    HTMLMediaElement.prototype.removeAttribute.call(this, 'src');
+    this.setAttribute(FSRC, v); this.load();
   });
+  var rmAttr = Element.prototype.removeAttribute;
+  P.removeAttribute = function (name) {
+    if (String(name).toLowerCase() === 'src') rmAttr.call(this, FSRC);
+    return rmAttr.call(this, name);
+  };
+  try {
+    Object.defineProperty(HTMLSourceElement.prototype, 'src', {
+      configurable: true, enumerable: true,
+      get: function () { return this.getAttribute(FSRC) || ''; },
+      set: function (v) { this.removeAttribute('src'); this.setAttribute(FSRC, v); },
+    });
+  } catch (e) { /* */ }
+  var realPause = HTMLMediaElement.prototype.pause;
+  var realMuted = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+  function silenceReal(el) {
+    // rete di sicurezza: se un URL arrivasse comunque all'elemento vero, che resti muto e fermo
+    try { realMuted.set.call(el, true); realPause.call(el); } catch (e) { /* */ }
+  }
 
   P.getVideoPlaybackQuality = function () {
     var st = this === active && stats ? stats : null;
@@ -160,10 +183,11 @@
   // ---------------------------------------------------------------- metodi
   P.load = function () {
     var el = this, s = S(el);
-    var url = el.getAttribute('src'), type = '';
+    silenceReal(el);
+    var url = el.getAttribute(FSRC) || el.getAttribute('src'), type = '';
     if (!url) {
       var so = el.querySelector('source');
-      if (so) { url = so.getAttribute('src'); type = so.getAttribute('type') || ''; }
+      if (so) { url = so.getAttribute(FSRC) || so.getAttribute('src'); type = so.getAttribute('type') || ''; }
     }
     var had = !!s.src;
     s.ct = 0; s.dur = NaN; s.ready = 0; s.bufEnd = 0; s.vw = 0; s.vh = 0; s.err = null; s.ended = false;
