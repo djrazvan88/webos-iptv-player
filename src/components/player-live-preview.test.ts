@@ -8,7 +8,7 @@ const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
     currentLoadToken: vi.fn(() => 1), videoLabel: vi.fn(() => 'video'),
     isLunaActive: vi.fn(() => false), isLunaPending: vi.fn(() => false), isSourcePending: vi.fn(() => false), isProxyPending: vi.fn(() => false),
     canEscalate: vi.fn(() => false),
-    isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false),
+    isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false), retryTsOnPlex: vi.fn(() => false), noteTsFailure: vi.fn(() => false),
     notePlaying: vi.fn(), isProxied: vi.fn(() => false),
   },
   tracks: {
@@ -31,6 +31,12 @@ const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
   },
 }));
 
+// The DVR tests drive the window mechanics with minute-long windows, which
+// the real five-minute floor would treat as a plain live buffer.
+vi.mock('../config', async (importOriginal) => {
+  const { CONFIG } = await importOriginal<typeof import('../config')>();
+  return { CONFIG: { ...CONFIG, PLAYER: { ...CONFIG.PLAYER, DVR_MIN_WINDOW: 10 } } };
+});
 vi.mock('./player-pipeline', () => ({
   PlayerPipeline: vi.fn(function () { return pipeline; }),
 }));

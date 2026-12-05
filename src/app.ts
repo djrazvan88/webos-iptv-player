@@ -29,7 +29,7 @@ import type { CompanionSection, NavSection } from '../shared/companion';
 import { SearchIndexPrewarmer } from './services/search-index-store';
 import { CATALOG_STORE, EPG_STORE } from './services/idb-schema';
 import type { SearchPrewarmSource } from './workers/tasks';
-import { setServicePort } from './services/service-http';
+import { serviceBase, setServicePort } from './services/service-http';
 import { isLunaAvailable, lunaRequest, type LunaRequestHandle } from './services/luna';
 import { ChannelList } from './components/channel-list';
 import { Player } from './components/player';
@@ -142,6 +142,7 @@ class App {
   private enterChannelsAfterUploadSync = false;
   private remindersInitialized = false;
   private bundledServiceStarting = false;
+  private restartBundledServiceAfterStart = false;
   private serviceEventsSubscription: LunaRequestHandle | null = null;
   private deviceSetupSync = Promise.resolve();
   private playlistRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -341,6 +342,8 @@ class App {
       (target) => this.player.translateSubtitles(target),
       () => this.player.refreshOsd(),
       () => this.player.subtitleTranslationLanguages(),
+      () => serviceBase() !== null,
+      () => SetupClient.getInfo(),
       {
         state: () => {
           const state = this.sleepTimer.state();
@@ -517,18 +520,24 @@ class App {
       if (document.visibilityState === 'hidden') {
         void this.flushUserData('background');
         log.info('App backgrounded — stopping bundled service');
+        // The service closes what a start in flight opens: start again once it settles.
+        if (this.bundledServiceStarting) this.restartBundledServiceAfterStart = true;
         this.stopBundledService();
       } else if (document.visibilityState === 'visible') {
         if (this.bundledServiceStarting) {
           log.info('App foregrounded while bundled service start is pending');
           return;
         }
-        log.info('App foregrounded — restarting bundled service');
-        void this.startBundledService()
-          .then((started) => started ? this.finishBundledServiceInit() : undefined)
-          .catch(err => log.error('Bundled service restart failed:', err));
+        this.restartBundledService();
       }
     });
+  }
+
+  private restartBundledService(): void {
+    log.info('App foregrounded — restarting bundled service');
+    void this.startBundledService()
+      .then((started) => started ? this.finishBundledServiceInit() : undefined)
+      .catch(err => log.error('Bundled service restart failed:', err));
   }
 
   private async flushUserData(reason: 'background' | 'exit'): Promise<boolean> {
@@ -625,6 +634,10 @@ class App {
         this.bundledServiceStarting = false;
         log.info('startBundledService settled:', why);
         resolve(started);
+        if (this.restartBundledServiceAfterStart) {
+          this.restartBundledServiceAfterStart = false;
+          if (document.visibilityState === 'visible') setTimeout(() => this.restartBundledService(), 0);
+        }
       };
       const timer = setTimeout(() => finish(false, 'timeout after 3s'), 3000);
       // NOTE: no trailing '/' on the URI — the Luna client appends '/' + method,
@@ -643,11 +656,14 @@ class App {
               finish(false, 'stopped after app hidden');
               return;
             }
-            if (resp && typeof resp === 'object' && 'port' in resp) {
-              const p = (resp as { port?: unknown }).port;
-              if (typeof p === 'number') setServicePort(p);
-            }
+            const reply = (resp && typeof resp === 'object' ? resp : {}) as { running?: unknown; port?: unknown };
             log.info('Bundled service start onSuccess:', JSON.stringify(resp));
+            // A stop that landed mid-bind answers with the server closed.
+            if (reply.running !== true || typeof reply.port !== 'number') {
+              finish(false, 'not running');
+              return;
+            }
+            setServicePort(reply.port);
             finish(true, 'onSuccess');
             if (lateSuccess) {
               void this.finishBundledServiceInit()

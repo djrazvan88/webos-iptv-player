@@ -57,6 +57,7 @@ const SWEEP_GAPS: Partial<Record<SurfaceId, Gap>> = {
   'player.menu:sleep': { todo: 'the fork\'s sleep timer submenu' },
   'prompt.sleep': { todo: 'the fork\'s sleep timer prompt' },
   'tabbar:tabs': { elsewhere: 'every screen reaches it with Up, and e2e/tab-bar.spec.ts walks it' },
+  'player.menu:phone': { elsewhere: 'needs a faked bundled service; e2e/phone-remote.spec.ts walks its one row and Back' },
   'view.player': { elsewhere: 'the player has no focus ring; arrows switch channels or open the sidebar and menu, walked in e2e/player.spec.ts' },
 };
 

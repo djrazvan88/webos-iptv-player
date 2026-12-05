@@ -2,7 +2,9 @@ import type { Action, AudioTrackOption, Channel, SubtitleTrackOption, Translatio
 import { CONFIG } from '../config';
 import { $, html, inShownView, onceTransitionEnd, raw, withInstantScroll, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
-import { AI_ICON, ASPECT_ICON, AUDIO_ICON, MOON_ICON, QUALITY_ICON, SPEED_ICON, SUBTITLE_ICON } from './icons';
+import { AI_ICON, ASPECT_ICON, AUDIO_ICON, MOON_ICON, PHONE_ICON, QUALITY_ICON, SPEED_ICON, SUBTITLE_ICON } from './icons';
+import { qrDataUrl } from '../utils/qr';
+import type { ServiceInfo } from '../../shared/setup';
 import { t } from '../i18n';
 import {
   PLAYBACK_RATES,
@@ -37,6 +39,8 @@ export interface QualityMenuState {
 }
 
 const AUTO_HIDE_MS = 5000;
+// Long enough to fetch a phone and scan, short enough to spare an OLED panel.
+const PHONE_HIDE_MS = 60000;
 
 const MENU_ITEMS = [
   { action: 'red', color: 'red', labelKey: 'player.guide' },
@@ -69,6 +73,7 @@ const OPEN_QUALITY = '__quality_open__';
 const PICK_QUALITY = '__quality_pick__';
 const OPEN_SLEEP = '__sleep_open__';
 const PICK_SLEEP = '__sleep_choice__';
+const OPEN_PHONE = '__phone_open__';
 
 function qualityValue(state: QualityMenuState): string {
   if (state.override === 'auto') return t('player.qualityAuto');
@@ -125,7 +130,12 @@ export class PlayerMenu {
   private isVisible = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private focusIdx = 0;
-  private mode: 'main' | 'audio' | 'subtitles' | 'translate' | 'speed' | 'aspect' | 'quality' | 'sleep' = 'main';
+  private mode: 'main' | 'audio' | 'subtitles' | 'translate' | 'speed' | 'aspect' | 'quality' | 'sleep' | 'phone' = 'main';
+  // The phone remote's setup info: undefined until the first answer, null if
+  // the service is away. Kept between openings, so the QR code shows at once
+  // while a fresh answer loads.
+  private phoneInfo: ServiceInfo | null | undefined;
+  private phoneRequest = 0;
   private sleep: SleepMenuHooks | null;
   private cancelHide: (() => void) | null = null;
   // Registered on the first show; focusIdx stays the model, the scope paints it.
@@ -157,6 +167,9 @@ export class PlayerMenu {
     private onVisibilityChange: () => void = () => {},
     // null hides the row that opens the translation language list.
     private getTranslateLanguages: () => TranslationLanguageOption[] | null = () => null,
+    // false hides the Phone Remote row.
+    private phoneRemoteAvailable: () => boolean = () => false,
+    private getPhoneRemote: () => Promise<ServiceInfo | null> = () => Promise.resolve(null),
     // null hides the Sleep Timer row.
     sleep: SleepMenuHooks | null = null,
   ) {
@@ -293,7 +306,7 @@ export class PlayerMenu {
         return;
       }
       this.hide();
-    }, AUTO_HIDE_MS);
+    }, this.mode === 'phone' ? PHONE_HIDE_MS : AUTO_HIDE_MS);
   }
 
   /** Back inside the menu: leave a sub-menu without closing. Returns whether it
@@ -413,6 +426,8 @@ export class PlayerMenu {
         this.hide();
         this.sleep?.select(choice);
       }
+    } else if (action === OPEN_PHONE) {
+      this.openPhone();
     } else if (action === BACK) {
       this.handleBack();
     } else if (action === PICK_AUDIO) {
@@ -525,6 +540,21 @@ export class PlayerMenu {
     this.resetTimer();
   }
 
+  private openPhone(): void {
+    this.mode = 'phone';
+    this.render();
+    this.openAt(0);
+    this.resetTimer();
+    // A slower earlier answer would bring back a code a reset replaced.
+    const request = ++this.phoneRequest;
+    void this.getPhoneRemote().then((info) => {
+      if (request !== this.phoneRequest) return;
+      const changed = JSON.stringify(info) !== JSON.stringify(this.phoneInfo);
+      this.phoneInfo = info;
+      if (changed && this.mode === 'phone') this.render();
+    });
+  }
+
   private qualityActiveKey(state: QualityMenuState): string {
     // With the setting on Auto, an Auto pick is the Default row.
     if (state.override === 'auto') return state.setting === 'auto' ? 'quality:default' : 'quality:auto';
@@ -567,6 +597,7 @@ export class PlayerMenu {
     else if (this.mode === 'aspect') this.renderAspect();
     else if (this.mode === 'quality') this.renderQuality();
     else if (this.mode === 'sleep') this.renderSleep();
+    else if (this.mode === 'phone') this.renderPhone();
     else this.renderMain();
   }
 
@@ -657,6 +688,14 @@ export class PlayerMenu {
               ? t('common.off') : sleepRemainingLabel(sleep.remainingMs)}</span>
           </div>
         ` : ''}
+        ${this.phoneRemoteAvailable() ? html`
+          <div class="menu-item"
+               data-key="${OPEN_PHONE}"
+               data-focusable data-menu-action="${OPEN_PHONE}">
+            <span class="menu-icon phone">${raw(PHONE_ICON)}</span>
+            <span class="menu-item-label">${t('player.phoneRemote')}</span>
+          </div>
+        ` : ''}
       </div>
     `);
   }
@@ -686,6 +725,39 @@ export class PlayerMenu {
                 : t('catalog.minutes', { count: Number(value) })}</span>
           </div>
         `)}
+      </div>
+    `);
+  }
+
+  private renderPhone(): void {
+    const el = this.el;
+    if (!el) return;
+    const info = this.phoneInfo;
+    const body = info === undefined
+      ? html`<div class="menu-phone-status">${t('settings.checkingSetup')}</div>`
+      : info === null
+        ? html`<div class="menu-phone-status">${t('settings.setupUnavailable')}</div>`
+        : html`
+          <img class="setup-qr menu-phone-qr" alt="${t('settings.qrAlt', { url: info.setupUrl })}"
+               src="${qrDataUrl(info.setupUrl)}">
+          <div class="menu-phone-text">${t('settings.setupScanQr')}</div>
+          <div class="menu-phone-text">${t('settings.setupOpenInBrowser')}</div>
+          <div class="menu-phone-value">${info.manualUrl}</div>
+          <div class="menu-phone-text">${t('settings.setupPairingPrompt')}</div>
+          <div class="menu-phone-value menu-phone-code">${info.pairingCode}</div>
+        `;
+
+    morph(el, html`
+      <div class="menu-header">
+        <h2>${t('player.phoneRemote')}</h2>
+      </div>
+      <div class="menu-items">
+        <div class="menu-item" data-key="${BACK}"
+             data-focusable data-menu-action="${BACK}">
+          <span class="menu-check menu-back">‹</span>
+          <span class="menu-item-label">${t('common.back')}</span>
+        </div>
+        <div class="menu-phone" data-key="phone-info">${body}</div>
       </div>
     `);
   }

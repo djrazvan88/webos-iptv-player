@@ -130,13 +130,18 @@ export const CONFIG = {
     LIVE_RECONNECT_BASE_DELAY_MS: 2000, // initial delay before a live error reconnect
     LIVE_RECONNECT_MAX_DELAY_MS: 15000, // backoff cap for repeated live error reconnects
     LIVE_RECONNECT_STABLE_MS: 10000, // sustained forward playback before resetting the reconnect budget
+    TS_EARLY_END_MS: 10000,     // webOS 26 TS on URI that ends or fails this soon after its first frame switches to PLEX
     VOD_RECONNECT_WINDOW_MS: 300000, // how long a movie or episode that played keeps reconnecting after an error
     STARTUP_POLL_MS: 500,       // startup watchdog: readyState/networkState poll interval
     STARTUP_TIMEOUT: 15000,     // ms a stream may load without a frame before it counts as failed
-    DVR_MIN_WINDOW: 10,         // live DVR: a seekable window must exceed this (s) to offer timeshift
+    DVR_EDGE_HOLD: 60,          // live DVR: a window end held still this long (s) while playing no longer marks now
+    DVR_MIN_WINDOW: 300,        // live DVR: a seekable window must exceed this (s) to offer timeshift; a shorter one is only a live buffer
+    DVR_KEEP_RATIO: 0.8,        // live DVR: a window that reached the floor stays one down to this share of it
     DVR_LIVE_EDGE: 10,          // within this many seconds of the window end counts as "at live"
     DVR_GO_LIVE_PAD: 3,         // Go-to-Live seeks to seekable.end minus this (s), avoiding a stall at the edge
     DVR_OLDEST_PAD: 3,          // Rewind stays inside the sliding window so its next refresh cannot strand playback
+    START_OVER_LIVE_GAP: 30,    // a catch-up of the program on air this close (s) to now goes back to live
+    START_OVER_ARCHIVE_RETRY: 60_000, // ms before an Xtream archive listing that failed is asked for again
     RESYNC_SEEK_BACK: 0.5,      // manual A/V resync: seconds to seek back to force a native-pipeline flush
     RESYNC_TIMEOUT: 8000,       // ms safety cap to clear the "Resyncing…" message if `playing` never fires
     PLAYBACK_RATE_MEDIA_POLL_MS: 250, // wait cadence for the native pipeline's video.mediaId

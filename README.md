@@ -24,11 +24,11 @@
 
 | Catch-up resume | Channel info |
 | --- | --- |
-| ![Catch-up resume](https://github.com/user-attachments/assets/cd0ea029-4442-45d5-a2aa-5be8f8866d7a) | ![Channel info](https://github.com/user-attachments/assets/b6a469ff-8a57-4d8a-895f-48d44963c672) |
+| ![Catch-up resume](https://github.com/user-attachments/assets/5c621701-63e7-489c-8183-5bbfdbd35fa1) | ![Channel info](https://github.com/user-attachments/assets/a10818cc-551e-445e-b980-1b4e8a1d31d5) |
 
 | Playback overlays | Subtitles |
 | --- | --- |
-| ![Playback overlays](https://github.com/user-attachments/assets/212bb843-fe74-4cd3-be2a-c91d797bd170) | ![Subtitles](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
+| ![Playback overlays](https://github.com/user-attachments/assets/86a7c6f8-4036-4b1e-a5de-bdbd21dbc16a) | ![Subtitles](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
 
 | Subtitle search | Movies |
 | --- | --- |
@@ -40,11 +40,11 @@
 
 | Search | Settings |
 | --- | --- |
-| ![Search](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![Settings](https://github.com/user-attachments/assets/b4933b0f-b64a-427d-a612-539cf4c099a1) |
+| ![Search](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![Settings](https://github.com/user-attachments/assets/73f3c171-3f79-4886-aedb-46b877bc1d02) |
 
 | Theme picker | Reminder manager |
 | --- | --- |
-| ![Theme picker](https://github.com/user-attachments/assets/80b0daa3-cdef-4335-bdcc-8689386b76fd) | ![Reminder manager](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
+| ![Theme picker](https://github.com/user-attachments/assets/0b8202c9-ff20-483e-ac41-b3fd6ecba920) | ![Reminder manager](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
 
 | Parental controls | Phone remote |
 | --- | --- |
@@ -74,7 +74,7 @@
 - **Trailers** — when the Xtream panel lists a YouTube trailer, a movie's or series' details page opens it in the TV's YouTube app
 - **Continue Watching & Watchlist management** — remove individual titles, clear a whole list, or clear a movie's saved progress from its details page
 - **Automatic VOD queues** — continue through series episodes or remaining Watchlist movies, removing completed titles from the Watchlist; an Up Next card counts down to the next title, and the player menu jumps to the previous or next episode
-- **Catch-up & Live DVR** — replay past programs, and pause / rewind / return to the live edge on live streams; M3U catch-up supports the `default`, `append`, `shift`, `archive`, `timeshift`, `vod` (XMLTV `catchup-id`), Flussonic, and Xtream (`xc`) formats ([details](docs/catchup-formats.md))
+- **Catch-up & Live DVR** — replay past programs, start the program on air over from its archive, and pause / rewind / return to the live edge on live streams; M3U catch-up supports the `default`, `append`, `shift`, `archive`, `timeshift`, `vod` (XMLTV `catchup-id`), Flussonic, and Xtream (`xc`) formats ([details](docs/catchup-formats.md))
 - **Seek-bar previews** — press or hold Left/Right to move a seek target in steps that grow while held, then seek once; the bubble shows a preview frame when the server publishes thumbnails (OTT Navigator `seek_preview`, Flussonic, Nimble, HLS/DASH image tracks) ([details](docs/seek-preview.md))
 - **Parental controls** — lock Live TV groups, movie and series categories, or individual titles with a PIN, with adult groups suggested for locking; locked content can stay listed with a lock or be hidden, and you choose when the PIN is asked again
 
@@ -283,7 +283,7 @@ Opens at http://localhost:3000. Video playback uses HLS.js, mpegts.js, and Shaka
 Open with the **Blue** key or the **Settings** tab in the top bar. Sections:
 
 - **Language** — follow the TV's system language when supported, or choose a language explicitly.
-- **Remote and setup from your phone or computer** — scan the QR code to use a phone as a remote or set up sources, or open the shown URL on a computer and enter the pairing code.
+- **Remote and setup from your phone or computer** — scan the QR code to use a phone as a remote or set up sources, or open the shown URL on a computer and enter the pairing code. A phone stays paired, so a bookmark of the page keeps working; **Reset pairing** makes every phone and computer pair again. The player menu's **Phone Remote** row shows the same QR code during playback.
 - **Parental controls** — set a PIN; lock Live TV groups, movie and series categories, or individual titles; show locked content with a lock or hide it; and choose when the PIN is asked again.
 - **Xtream Accounts** — add, edit, remove, or temporarily disable accounts; check credentials, connection usage, and expiry; choose TS, HLS, or Auto for live streams; and pick the **Live categories** to load, optionally showing new ones automatically. The playlist and EPG are derived from the account credentials on Save.
 - **Playlists** — add, edit, remove, or temporarily disable M3U URLs. Re-applied on Save.
@@ -336,6 +336,7 @@ some of the features above:
 - [`docs/audio-track-selection.md`](docs/audio-track-selection.md) — how audio-track switching works on the native webOS player
 - [`docs/hls-subtitles.md`](docs/hls-subtitles.md) — how live HLS subtitles are handled on webOS (in-manifest types and their render paths)
 - [`docs/mpeg-dash.md`](docs/mpeg-dash.md) — how DASH detection, native playback, subtitles, and live DVR work
+- [`docs/mpeg-ts.md`](docs/mpeg-ts.md) — how MPEG-TS plays on webOS, and how webOS 26 keeps it playing on providers that allow one connection
 - [`docs/http-header-playback.md`](docs/http-header-playback.md) — how channels that need a Referer, User-Agent, Cookie, or Authorization play through the TV's media service or the local proxy
 - [`docs/catchup-formats.md`](docs/catchup-formats.md) — the M3U catch-up attributes and formats, and how each builds its archive URL
 - [`docs/seek-preview.md`](docs/seek-preview.md) — how the seek target and its acceleration work, and which servers' preview thumbnails are supported

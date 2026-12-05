@@ -25,7 +25,9 @@ html.q-scroll-end-padding .playlist-tabs.epg-playlist-tabs::after { content: '';
 html.q-scroll-end-padding .playlist-tabs.parental-tabs::after { content: none; }
 html.q-scroll-end-padding #view-series [data-rail-key="continue"] .catalog-rail-track::after { content: ''; flex: 0 0 1px; width: 1px; height: 1px; margin-left: -21px; margin-right: -12px; }
 html.q-no-flex-gap .live-badge > * + * { margin-left: 6px; }
-html.q-no-flex-gap .reminder-buttons > * + *, html.q-no-flex-gap .catchup-resume-buttons > * + *, html.q-no-flex-gap .confirmation-buttons > * + *, html.q-no-flex-gap .sleep-buttons > * + * { margin-left: 24px; }
+html.q-no-flex-gap .reminder-buttons > * + *, html.q-no-flex-gap .confirmation-buttons > * + *, html.q-no-flex-gap .sleep-buttons > * + * { margin-left: 24px; }
+html.q-no-flex-gap .catchup-resume-buttons { margin-bottom: -24px; }
+html.q-no-flex-gap .catchup-resume-buttons > * { margin-bottom: 24px; margin-left: 12px; margin-right: 12px; }
 html.q-no-flex-gap .playlist-tabs > * + * { margin-left: 4px; }
 html.q-no-flex-gap .group-item > * + * { margin-left: 12px; }
 html.q-no-flex-gap .channel-list-scroll.recent-list > * + * { margin-top: 4px; }
@@ -52,7 +54,6 @@ html.q-no-flex-gap .osd-stream-info > * + * { margin-left: 8px; }
 html.q-no-flex-gap .osd-programme-detail > * + * { margin-left: 16px; }
 html.q-no-flex-gap .osd-programme-time > * + * { margin-left: 16px; }
 html.q-no-flex-gap .osd-progress-row > * + * { margin-left: 12px; }
-html.q-no-flex-gap .osd-dvr-live > * + * { margin-left: 8px; }
 html.q-no-flex-gap .osd-next > * + * { margin-left: 12px; }
 html.q-no-flex-gap .osd-next-episode > * + * { margin-left: 24px; }
 html.q-no-flex-gap .osd-next-episode-actions > * + * { margin-left: 12px; }

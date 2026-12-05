@@ -24,11 +24,11 @@
 
 | 回看续播 | 频道信息 |
 | --- | --- |
-| ![回看续播](https://github.com/user-attachments/assets/cd0ea029-4442-45d5-a2aa-5be8f8866d7a) | ![频道信息](https://github.com/user-attachments/assets/b6a469ff-8a57-4d8a-895f-48d44963c672) |
+| ![回看续播](https://github.com/user-attachments/assets/5c621701-63e7-489c-8183-5bbfdbd35fa1) | ![频道信息](https://github.com/user-attachments/assets/a10818cc-551e-445e-b980-1b4e8a1d31d5) |
 
 | 播放浮层 | 字幕 |
 | --- | --- |
-| ![播放浮层](https://github.com/user-attachments/assets/212bb843-fe74-4cd3-be2a-c91d797bd170) | ![字幕](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
+| ![播放浮层](https://github.com/user-attachments/assets/86a7c6f8-4036-4b1e-a5de-bdbd21dbc16a) | ![字幕](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
 
 | 字幕搜索 | 电影 |
 | --- | --- |
@@ -40,11 +40,11 @@
 
 | 搜索 | 设置 |
 | --- | --- |
-| ![搜索](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![设置](https://github.com/user-attachments/assets/b4933b0f-b64a-427d-a612-539cf4c099a1) |
+| ![搜索](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![设置](https://github.com/user-attachments/assets/73f3c171-3f79-4886-aedb-46b877bc1d02) |
 
 | 主题选择器 | 节目提醒 |
 | --- | --- |
-| ![主题选择器](https://github.com/user-attachments/assets/80b0daa3-cdef-4335-bdcc-8689386b76fd) | ![节目提醒](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
+| ![主题选择器](https://github.com/user-attachments/assets/0b8202c9-ff20-483e-ac41-b3fd6ecba920) | ![节目提醒](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
 
 | 家长控制 | 手机遥控器 |
 | --- | --- |
@@ -74,7 +74,7 @@
 - **预告片** — Xtream 服务商提供 YouTube 预告片时，可在电影或剧集详情页用电视上的 YouTube 应用观看
 - **管理“继续观看”和“稍后观看”** — 可逐个移除影片、清空整个列表，或在电影详情页清除观看进度
 - **视频点播自动连播队列** — 自动接续播放后续剧集或“稍后观看”中的电影，并在播放完成后将其移出列表；“即将播放”卡片会倒计时进入下一部，播放器菜单还可直接切换到上一集或下一集
-- **回看与直播时移** — 播放已播出的节目；观看直播时可暂停、回退或一键返回直播点；M3U 回看支持 `default`、`append`、`shift`、`archive`、`timeshift`、`vod`（XMLTV `catchup-id`）、Flussonic 及 Xtream（`xc`）格式（[详情](docs/catchup-formats.md)）
+- **回看与直播时移** — 播放已播出的节目，或通过回看存档从头播放正在播出的节目；观看直播时可暂停、回退或一键返回直播点；M3U 回看支持 `default`、`append`、`shift`、`archive`、`timeshift`、`vod`（XMLTV `catchup-id`）、Flussonic 及 Xtream（`xc`）格式（[详情](docs/catchup-formats.md)）
 - **进度条预览** — 按下或按住左/右键移动跳转目标，按住越久步长越大，停止操作后一次性跳转；服务器提供缩略图时，气泡中会显示预览画面（支持 OTT Navigator `seek_preview`、Flussonic、Nimble 及 HLS/DASH 图像轨道）（[详情](docs/seek-preview.md)）
 - **家长控制** — 使用 PIN 锁定直播分组、电影和剧集分类或单个节目，并建议锁定疑似成人内容的分组；锁定的内容可带锁显示或隐藏，并可设置何时再次要求输入 PIN
 
@@ -278,7 +278,7 @@ mpegts.js 和 Shaka 播放相应格式的视频。
 各项功能如下：
 
 - **语言** — 默认跟随电视的系统语言，也可手动指定界面语言。
-- **用手机或电脑遥控和设置** — 扫描二维码后，即可把手机当作遥控器或设置播放源；也可在电脑上打开页面并输入配对码。
+- **用手机或电脑遥控和设置** — 扫描二维码后，即可把手机当作遥控器或设置播放源；也可在电脑上打开页面并输入配对码。配对一次后会一直保持，收藏的页面可以直接打开；**重置配对**会让所有手机和电脑重新配对。播放时，在播放菜单的 **手机遥控器** 中也能看到同一个二维码。
 - **家长控制** — 设置 PIN；锁定直播分组、电影和剧集分类或单个节目；锁定的内容可带锁显示或隐藏，并可设置何时再次要求输入 PIN。
 - **Xtream 账号** — 添加、编辑、删除或临时停用账号；检查登录信息、连接占用和到期时间；为直播流选择 TS、HLS 或自动格式；还可在**直播分类**中只加载选中的分类，并可选择自动显示新分类。保存后，应用会根据账号信息自动获取播放列表和 EPG。
 - **播放列表** — 添加、编辑、删除或临时停用 M3U 播放列表地址；更改将在保存后生效。
@@ -330,6 +330,7 @@ mpegts.js 和 Shaka 播放相应格式的视频。
 - [`docs/audio-track-selection.md`](docs/audio-track-selection.md) — 原生 webOS 播放器的音轨切换机制
 - [`docs/hls-subtitles.md`](docs/hls-subtitles.md) — webOS 上的直播 HLS 字幕处理方式，包括清单内字幕格式及其渲染路径
 - [`docs/mpeg-dash.md`](docs/mpeg-dash.md) — DASH 格式检测、原生播放、字幕和直播 DVR 的实现
+- [`docs/mpeg-ts.md`](docs/mpeg-ts.md) — webOS 上 MPEG-TS 的播放方式，以及 webOS 26 在只允许一个连接的服务商上如何保持播放
 - [`docs/http-header-playback.md`](docs/http-header-playback.md) — 需要 Referer、User-Agent、Cookie 或 Authorization 的频道如何通过电视的媒体服务或本地代理播放
 - [`docs/catchup-formats.md`](docs/catchup-formats.md) — M3U 回看的属性和格式，以及各格式如何生成回看地址
 - [`docs/seek-preview.md`](docs/seek-preview.md) — 跳转目标及其加速机制的实现，以及支持哪些服务器的预览缩略图

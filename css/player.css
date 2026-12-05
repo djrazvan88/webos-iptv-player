@@ -331,6 +331,17 @@
   position: relative;
 }
 
+/* A catch-up of the program on air: how much of it has aired so far. */
+.osd-progress-aired {
+  position: absolute;
+  top: 15px;
+  left: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--text-muted);
+  opacity: 0.35;
+}
+
 .osd-progress[data-seekbar] .osd-progress-bar {
   position: relative;
   overflow: visible;
@@ -490,26 +501,50 @@
   display: block;
 }
 
-.osd-dvr-behind {
+.osd-dvr-behind,
+.osd-live-row .osd-time-current {
   min-width: 72px;
+}
+
+/* Live without a DVR window keeps the DVR row's box, so its bar stays put
+   when a window fills in. */
+.osd-live-row .osd-progress {
+  height: 36px;
+  padding: 15px 0;
+  background-clip: content-box;
+}
+
+/* Beside the playhead's clock time on the program bar: how far behind live. */
+.osd-dvr-offset {
+  color: var(--text-muted);
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.osd-dvr-offset:empty {
+  display: none;
 }
 
 .osd-dvr-live {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
   padding: 0;
   border: none;
   background: none;
   color: var(--text-muted);
   font: inherit;
   cursor: pointer;
+  will-change: transform;
 }
 
+/* A margin, not flex gap: webOS 4's gap fallback spaces child elements only,
+   and the dot is a pseudo-element beside a text node. */
 .osd-dvr-live::before {
   content: '';
   width: 12px;
   height: 12px;
+  margin-right: 8px;
   border-radius: 50%;
   background: currentColor;
 }
@@ -1190,6 +1225,7 @@
 .menu-icon.sleep { color: #8fa8ff; }
 .menu-icon.aspect { color: #f06292; }
 .menu-icon.quality { color: #5dade2; }
+.menu-icon.phone { color: #58d68d; }
 .menu-icon svg { display: block; width: 22px; height: 22px; }
 /* Deeper shades for the light Frosted panel; the row label carries the meaning. */
 [data-overlay="frosted"] .menu-icon.audio { color: #8e44ad; }
@@ -1198,6 +1234,50 @@
 [data-overlay="frosted"] .menu-icon.sleep { color: #3f51b5; }
 [data-overlay="frosted"] .menu-icon.aspect { color: #c2185b; }
 [data-overlay="frosted"] .menu-icon.quality { color: #1f6fa8; }
+[data-overlay="frosted"] .menu-icon.phone { color: #1e8449; }
+
+/* Phone Remote: the setup QR code and how to connect, under the Back row.
+   The QR code and address set the panel's width; the instructions wrap. */
+.player-menu .menu-phone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 16px;
+  text-align: center;
+}
+
+/* Shrinks as the text grows, so the pairing code stays on screen at 150%. */
+.player-menu .menu-phone-qr {
+  width: calc(280px / var(--font-scale));
+  height: calc(280px / var(--font-scale));
+  margin-bottom: 16px;
+}
+
+/* Zero intrinsic width: the text fills the width the QR code and address set. */
+.player-menu .menu-phone-text,
+.player-menu .menu-phone-status {
+  align-self: stretch;
+  width: 0;
+  min-width: 100%;
+  font-size: 20px;
+  color: var(--text-secondary);
+}
+
+.player-menu .menu-phone-text + .menu-phone-text {
+  margin-top: 12px;
+}
+
+.player-menu .menu-phone-value {
+  margin-bottom: 12px;
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.player-menu .menu-phone-code {
+  font-size: 32px;
+}
 
 /* Current audio track shown on the "Audio Track" row */
 .player-menu .menu-item-value {

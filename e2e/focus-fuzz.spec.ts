@@ -59,6 +59,7 @@ const FUZZ_GAPS: Partial<Record<SurfaceId, Gap>> = {
   'player.menu:sleep': { todo: 'the fork\'s sleep timer submenu' },
   'prompt.sleep': { todo: 'the fork\'s sleep timer prompt' },
   'tabbar:tabs': { elsewhere: 'e2e/tab-bar.spec.ts walks it' },
+  'player.menu:phone': { elsewhere: 'needs a faked bundled service; e2e/phone-remote.spec.ts walks its one row and Back' },
 };
 
 type SurfaceName = string;
